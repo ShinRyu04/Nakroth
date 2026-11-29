@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/nakroth-modes.webp" width="880" alt="Nakroth switching seamlessly across its four native Rust GPUI modes: Editor (Ctrl+1), Fleet (Ctrl+2), Chat (Ctrl+3), and Creator (Ctrl+4)" />
+  <img src="docs/screenshots/nakroth-modes.webp?v=2" width="880" alt="Nakroth switching seamlessly across its four native Rust GPUI modes: Editor (Ctrl+1), Fleet (Ctrl+2), Chat (Ctrl+3), and Creator (Ctrl+4)" />
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/nakroth-fleet.webp" width="880" alt="Multi-Agent Fleet Fan-Out: one prompt dispatched to Claude Code, Google Antigravity (agy), and OpenCode in parallel isolated Git worktrees with live File-Collision Radar and native OS AI Toast notification" />
+  <img src="docs/screenshots/nakroth-fleet.webp?v=2" width="880" alt="Multi-Agent Fleet Fan-Out: one prompt dispatched to Claude Code, Google Antigravity (agy), and OpenCode in parallel isolated Git worktrees with live File-Collision Radar and native OS AI Toast notification" />
 </p>
 
 <p align="center">

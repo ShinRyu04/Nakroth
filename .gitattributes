@@ -1,0 +1,5 @@
+*.rs linguist-detectable=true
+scripts/** linguist-vendored
+vendor/** linguist-vendored
+docs/** linguist-documentation
+locales/** linguist-vendored
