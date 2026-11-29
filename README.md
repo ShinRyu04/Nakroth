@@ -1,32 +1,17 @@
-<p align="center">
-  <img src="docs/screenshots/nakroth-icon.png" width="92" height="92" alt="Nakroth logo" />
-</p>
+![Nakroth — Abyssal AI Command IDE](docs/screenshots/banner.jpg)
 
-<h1 align="center">Nakroth</h1>
+# Nakroth
 
-<p align="center">
-  <strong>Abyssal AI Command IDE &amp; Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI.</strong><br />
-  Native 120 FPS code editor, parallel agent orchestrator, fullscreen AI chat, and 16-lab Creator workbench — zero Electron, zero Chromium, open source under <strong>GNU AGPL-3.0</strong>.
-</p>
+**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.5`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
 
-<p align="center">
-  <a href="https://github.com/ShinRyu04/Nakroth/releases/latest"><img src="https://img.shields.io/github/v/release/ShinRyu04/Nakroth?display_name=tag&label=release&color=DC2626" alt="Latest Release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-DC2626" alt="GNU AGPL-3.0 License" /></a>
-  <img src="https://img.shields.io/badge/engine-Pure%20Rust%20%2B%20GPUI%20(120%20FPS)-991B1B" alt="Pure Rust + GPUI" />
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-18181B" alt="Platforms" />
-  <img src="https://img.shields.io/badge/i18n-EN%20%7C%20ID%20%7C%20%E4%B8%AD%E6%96%87%20%7C%20VI%20%7C%20TH%20%7C%20JA-27272A" alt="6 Languages" />
-  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-10B981" alt="Contributions Welcome" /></a>
-</p>
+**Abyssal AI Command IDE & Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI. Open source under GNU AGPL-3.0.**
 
-<p align="center">
-  <a href="https://shinryu04.github.io/Nakroth/">Website</a> ·
-  <a href="#download--install-v115">Download</a> ·
-  <a href="#build-from-source">Build from Source</a> ·
-  <a href="#contributing-open-for-contributors">Contribute</a> ·
-  <a href="#bahasa-indonesia">Bahasa Indonesia</a> ·
-  <a href="#中文-mandarin">中文</a> ·
-  <a href="LICENSE">AGPL-3.0 License</a>
-</p>
+[![Latest Release](https://img.shields.io/github/v/release/ShinRyu04/Nakroth?display_name=tag&label=release&color=DC2626)](https://github.com/ShinRyu04/Nakroth/releases/latest)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-DC2626)](LICENSE)
+![Engine](https://img.shields.io/badge/engine-Pure%20Rust%20%2B%20GPUI%20(120%20FPS)-991B1B)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-18181B)
+![Locales](https://img.shields.io/badge/i18n-EN%20%7C%20ID%20%7C%20%E4%B8%AD%E6%96%87%20%7C%20VI%20%7C%20TH%20%7C%20JA-27272A)
+[![Contributions Welcome](https://img.shields.io/badge/PRs-welcome-10B981)](CONTRIBUTING.md)
 
 <p align="center">
   <img src="docs/screenshots/nakroth-modes.webp?v=2" width="880" alt="Nakroth switching seamlessly across its four native Rust GPUI modes: Editor (Ctrl+1), Fleet (Ctrl+2), Chat (Ctrl+3), and Creator (Ctrl+4)" />
