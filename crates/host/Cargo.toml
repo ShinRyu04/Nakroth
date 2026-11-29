@@ -1,0 +1,15 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nakroth-remote-server"
+path = "src/bin/remote_server.rs"
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

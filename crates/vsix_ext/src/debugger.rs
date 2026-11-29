@@ -1,0 +1,499 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DebugSessionState {
+    Idle,
+    Running,
+    Stopped,
+    Terminated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Breakpoint {
+    pub id: u64,
+    pub file: PathBuf,
+    pub line: usize,
+    pub enabled: bool,
+    pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+    pub log_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackFrameItem {
+    pub id: u64,
+    pub name: String,
+    pub file: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugVariable {
+    pub name: String,
+    pub value: String,
+    pub type_name: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct DapDebugSession {
+    pub state: DebugSessionStateDefault,
+    pub breakpoints: Vec<Breakpoint>,
+    pub stack_frames: Vec<StackFrameItem>,
+    pub locals: Vec<DebugVariable>,
+    pub watches: Vec<(String, String)>,
+    pub break_on_panic: bool,
+    next_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugSessionStateDefault(pub DebugSessionState);
+impl Default for DebugSessionStateDefault {
+    fn default() -> Self {
+        Self(DebugSessionState::Idle)
+    }
+}
+
+impl DapDebugSession {
+    pub fn toggle_breakpoint(&mut self, file: PathBuf, line: usize) -> bool {
+        if let Some(pos) = self
+            .breakpoints
+            .iter()
+            .position(|b| b.file == file && b.line == line)
+        {
+            self.breakpoints.remove(pos);
+            false
+        } else {
+            let id = self.breakpoints.len() as u64 + 1;
+            self.breakpoints.push(Breakpoint {
+                id,
+                file,
+                line,
+                enabled: true,
+                condition: None,
+                hit_condition: None,
+                log_message: None,
+            });
+            true
+        }
+    }
+
+    pub fn set_condition(&mut self, file: &PathBuf, line: usize, condition: Option<String>) -> bool {
+        if let Some(bp) = self
+            .breakpoints
+            .iter_mut()
+            .find(|b| &b.file == file && b.line == line)
+        {
+            bp.condition = condition;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn build_dap_request(&mut self, command: &str, arguments: Value) -> Value {
+        self.next_seq += 1;
+        json!({
+            "seq": self.next_seq,
+            "type": "request",
+            "command": command,
+            "arguments": arguments
+        })
+    }
+
+    pub fn format_crash_state_for_ai(&self) -> String {
+        let mut out = String::from("Analyze this DAP Debugger Crash / Stopped State:\n\n### Call Stack\n");
+        for f in &self.stack_frames {
+            out.push_str(&format!("- `{}` at `{}:{}:{}`\n", f.name, f.file.display(), f.line, f.column));
+        }
+        out.push_str("\n### Local Variables\n");
+        for v in &self.locals {
+            out.push_str(&format!("- `{}` = `{}`\n", v.name, v.value));
+        }
+        out
+    }
+}
+
+/// Frames a Debug Adapter Protocol JSON message with a `Content-Length` header.
+pub fn encode_dap_message(payload: &Value) -> Vec<u8> {
+    let body = serde_json::to_vec(payload).unwrap_or_default();
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let mut out = Vec::with_capacity(header.len() + body.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decodes one complete `Content-Length`-framed DAP JSON message from `buf`,
+/// returning `(Value, consumed_bytes)` when a complete frame is available.
+pub fn decode_dap_message(buf: &[u8]) -> anyhow::Result<Option<(Value, usize)>> {
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let header_str = std::str::from_utf8(&buf[..header_end])?;
+    let mut content_len: Option<usize> = None;
+    for line in header_str.lines() {
+        if let Some(rest) = line.strip_prefix("Content-Length:") {
+            content_len = rest.trim().parse::<usize>().ok();
+        }
+    }
+    let len = content_len.ok_or_else(|| anyhow::anyhow!("missing Content-Length header"))?;
+    let body_start = header_end + 4;
+    if buf.len() < body_start + len {
+        return Ok(None);
+    }
+    let val: Value = serde_json::from_slice(&buf[body_start..body_start + len])?;
+    Ok(Some((val, body_start + len)))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DapEvent {
+    Initialized,
+    Stopped {
+        reason: String,
+        thread_id: Option<i64>,
+        description: Option<String>,
+    },
+    Continued {
+        thread_id: Option<i64>,
+    },
+    Output {
+        category: String,
+        output: String,
+    },
+    Terminated,
+    Exited {
+        exit_code: i64,
+    },
+    Response {
+        request_seq: u64,
+        command: String,
+        success: bool,
+        message: Option<String>,
+        body: Value,
+    },
+    RawEvent {
+        event: String,
+        body: Value,
+    },
+}
+
+/// Converts a decoded DAP JSON message (`event` or `response`) into a typed `DapEvent`.
+pub fn parse_dap_message(msg: &Value) -> Option<DapEvent> {
+    match msg.get("type").and_then(|v| v.as_str())? {
+        "response" => {
+            let request_seq = msg.get("request_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let command = msg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let success = msg.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+            let message = msg
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let body = msg.get("body").cloned().unwrap_or(Value::Null);
+            Some(DapEvent::Response {
+                request_seq,
+                command,
+                success,
+                message,
+                body,
+            })
+        }
+        "event" => {
+            let event = msg.get("event").and_then(|v| v.as_str())?;
+            let body = msg.get("body").cloned().unwrap_or(Value::Null);
+            match event {
+                "initialized" => Some(DapEvent::Initialized),
+                "stopped" => Some(DapEvent::Stopped {
+                    reason: body
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    thread_id: body.get("threadId").and_then(|v| v.as_i64()),
+                    description: body
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                }),
+                "continued" => Some(DapEvent::Continued {
+                    thread_id: body.get("threadId").and_then(|v| v.as_i64()),
+                }),
+                "output" => Some(DapEvent::Output {
+                    category: body
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("console")
+                        .to_string(),
+                    output: body
+                        .get("output")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                }),
+                "terminated" => Some(DapEvent::Terminated),
+                "exited" => Some(DapEvent::Exited {
+                    exit_code: body.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0),
+                }),
+                other => Some(DapEvent::RawEvent {
+                    event: other.to_string(),
+                    body,
+                }),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Pure-std stdio Debug Adapter Protocol client using `Content-Length` framing and a
+/// background reader thread.
+pub struct DapStdioClient {
+    child: std::process::Child,
+    stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
+    rx: std::sync::mpsc::Receiver<DapEvent>,
+    next_seq: u64,
+    active_thread_id: i64,
+}
+
+impl DapStdioClient {
+    pub fn start(
+        adapter_bin: impl AsRef<std::path::Path>,
+        args: &[&str],
+    ) -> anyhow::Result<Self> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let mut cmd = Command::new(adapter_bin.as_ref());
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to spawn DAP adapter `{}`: {e}",
+                adapter_bin.as_ref().display()
+            )
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("DAP adapter stdin unavailable"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("DAP adapter stdout unavailable"))?;
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("nakroth-dap-reader".into())
+            .spawn(move || {
+                let mut buf = Vec::with_capacity(8192);
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            while let Ok(Some((msg, consumed))) = decode_dap_message(&buf) {
+                                buf.drain(..consumed);
+                                if let Some(ev) = parse_dap_message(&msg) {
+                                    let _ = tx.send(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            rx,
+            next_seq: 1,
+            active_thread_id: 1,
+        })
+    }
+
+    pub fn initialize(&mut self) -> anyhow::Result<u64> {
+        self.send_request(
+            "initialize",
+            json!({
+                "clientID": "nakroth",
+                "clientName": "Nakroth IDE",
+                "adapterID": "nakroth-dap",
+                "linesStartAt1": true,
+                "columnsStartAt1": true,
+                "pathFormat": "path"
+            }),
+        )
+    }
+
+    pub fn launch(&mut self, program: &str) -> anyhow::Result<u64> {
+        self.send_request(
+            "launch",
+            json!({
+                "program": program,
+                "noDebug": false
+            }),
+        )
+    }
+
+    pub fn set_breakpoints(&mut self, file: &str, lines: &[usize]) -> anyhow::Result<u64> {
+        let bps: Vec<Value> = lines.iter().map(|&line| json!({ "line": line })).collect();
+        self.send_request(
+            "setBreakpoints",
+            json!({
+                "source": { "path": file },
+                "breakpoints": bps
+            }),
+        )
+    }
+
+    pub fn continue_exec(&mut self) -> anyhow::Result<u64> {
+        self.send_request(
+            "continue",
+            json!({ "threadId": self.active_thread_id }),
+        )
+    }
+
+    pub fn step_over(&mut self) -> anyhow::Result<u64> {
+        self.send_request("next", json!({ "threadId": self.active_thread_id }))
+    }
+
+    pub fn step_into(&mut self) -> anyhow::Result<u64> {
+        self.send_request("stepIn", json!({ "threadId": self.active_thread_id }))
+    }
+
+    pub fn step_out(&mut self) -> anyhow::Result<u64> {
+        self.send_request("stepOut", json!({ "threadId": self.active_thread_id }))
+    }
+
+    pub fn pause(&mut self) -> anyhow::Result<u64> {
+        self.send_request("pause", json!({ "threadId": self.active_thread_id }))
+    }
+
+    pub fn request_stack_trace(&mut self) -> anyhow::Result<u64> {
+        self.send_request(
+            "stackTrace",
+            json!({
+                "threadId": self.active_thread_id,
+                "startFrame": 0,
+                "levels": 20
+            }),
+        )
+    }
+
+    pub fn request_variables(&mut self, variables_reference: u64) -> anyhow::Result<u64> {
+        self.send_request(
+            "variables",
+            json!({ "variablesReference": variables_reference }),
+        )
+    }
+
+    pub fn poll_events(&self) -> Vec<DapEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn send_request(&mut self, command: &str, arguments: Value) -> anyhow::Result<u64> {
+        use std::io::Write;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let payload = json!({
+            "seq": seq,
+            "type": "request",
+            "command": command,
+            "arguments": arguments
+        });
+        let frame = encode_dap_message(&payload);
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DAP stdin mutex poisoned"))?;
+        guard.write_all(&frame)?;
+        guard.flush()?;
+        Ok(seq)
+    }
+}
+
+impl Drop for DapStdioClient {
+    fn drop(&mut self) {
+        let _ = self.send_request("disconnect", json!({ "terminateDebuggee": true }));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dap_content_length_request_and_response_framing_roundtrips() {
+        let mut session = DapDebugSession::default();
+        let req = session.build_dap_request("initialize", json!({ "adapterID": "lldb" }));
+        let resp = json!({
+            "seq": 2,
+            "type": "response",
+            "request_seq": 1,
+            "success": true,
+            "command": "initialize",
+            "body": { "supportsConfigurationDoneRequest": true }
+        });
+        let stopped = json!({
+            "seq": 3,
+            "type": "event",
+            "event": "stopped",
+            "body": { "reason": "breakpoint", "threadId": 7, "description": "Hit BP" }
+        });
+
+        let mut wire = encode_dap_message(&req);
+        wire.extend_from_slice(&encode_dap_message(&resp));
+        wire.extend_from_slice(&encode_dap_message(&stopped));
+
+        // Partial frame yields Ok(None)
+        assert!(decode_dap_message(&wire[..8]).unwrap().is_none());
+
+        let (v1, c1) = decode_dap_message(&wire).unwrap().unwrap();
+        assert_eq!(v1, req);
+        assert_eq!(parse_dap_message(&v1), None);
+
+        let (v2, c2) = decode_dap_message(&wire[c1..]).unwrap().unwrap();
+        assert_eq!(
+            parse_dap_message(&v2),
+            Some(DapEvent::Response {
+                request_seq: 1,
+                command: "initialize".into(),
+                success: true,
+                message: None,
+                body: json!({ "supportsConfigurationDoneRequest": true }),
+            })
+        );
+
+        let (v3, c3) = decode_dap_message(&wire[c1 + c2..]).unwrap().unwrap();
+        assert_eq!(
+            parse_dap_message(&v3),
+            Some(DapEvent::Stopped {
+                reason: "breakpoint".into(),
+                thread_id: Some(7),
+                description: Some("Hit BP".into()),
+            })
+        );
+        assert_eq!(c1 + c2 + c3, wire.len());
+    }
+}

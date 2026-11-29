@@ -1,0 +1,57 @@
+{
+  "id": "nakroth-abyssal-crimson",
+  "name": "Nakroth Abyssal Crimson",
+  "appearance": "dark",
+  "surfaces": {
+    "bg_void": "#08080a",
+    "bg_panel": "#0d0d10",
+    "bg_editor": "#121216",
+    "bg_elevated": "#18181e",
+    "bg_popover": "#1e1e26",
+    "bg_glass": "#121216c2",
+    "glass_blur_radius": 18.0
+  },
+  "borders": {
+    "border_hairline": "#23232b",
+    "border_subtle": "#2c2c36",
+    "border_focus": "#e11d48",
+    "border_crimson_glow": "#ff1f4b59"
+  },
+  "accents": {
+    "accent_primary": "#ff1f4b",
+    "accent_button": "#e11d48",
+    "accent_button_hover": "#f43f5e",
+    "accent_subtle_bg": "#e11d4824",
+    "accent_secondary": "#f59e0b",
+    "accent_emerald": "#10b981",
+    "accent_danger": "#ef4444"
+  },
+  "text": {
+    "text_primary": "#ececef",
+    "text_secondary": "#a1a1aa",
+    "text_muted": "#63636e",
+    "text_on_accent": "#ffffff"
+  },
+  "syntax": {
+    "keyword": "#ff4d6d",
+    "function": "#fbbf24",
+    "type_name": "#fb923c",
+    "string": "#34d399",
+    "number": "#fcd34d",
+    "variable": "#ececef",
+    "property": "#f4afab",
+    "operator": "#f43f5e",
+    "macro_name": "#c084fc",
+    "comment": "#6e6a66",
+    "punctuation": "#a1a1aa",
+    "tag": "#fb7185",
+    "attribute": "#f59e0b",
+    "lifetime": "#c084fc"
+  },
+  "ansi": [
+    "#141419", "#ff1f4b", "#10b981", "#f59e0b",
+    "#c084fc", "#f43f5e", "#2dd4bf", "#d4d4d8",
+    "#52525b", "#fb7185", "#34d399", "#fbbf24",
+    "#d8b4fe", "#fda4af", "#5eead4", "#fafafa"
+  ]
+}

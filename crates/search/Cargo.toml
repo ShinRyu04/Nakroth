@@ -1,0 +1,10 @@
+[package]
+name = "search"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ignore.workspace = true
+regex.workspace = true
+serde.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "i18n"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+once_cell.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true

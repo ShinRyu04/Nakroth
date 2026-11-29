@@ -1,0 +1,23 @@
+[package]
+name = "nakroth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui-fast-windows.workspace = true
+i18n.workspace = true
+paths.workspace = true
+rust-embed.workspace = true
+serde_json.workspace = true
+storage.workspace = true
+sysinfo.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+workspace.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

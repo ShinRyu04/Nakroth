@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Nakroth Mobile</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="app-shell" id="app">
+    <div class="toast" id="toast"></div>
+
+    <!-- 01 · PAIR & LINK -->
+    <section class="screen" id="screen-pair">
+      <div class="topbar borderless">
+        <div class="brand-row">
+          <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M5 24L22 5l2.5 5.5L11.5 25.5L5 24Z" fill="#FFFFFF"/>
+            <path d="M13 27L27 11l-1.5 7.5L18.5 27H13Z" fill="#71717A"/>
+            <circle cx="8" cy="9" r="2" fill="#FFFFFF"/>
+          </svg>
+          <span class="brand-mono">NAKROTH</span>
+        </div>
+        <span class="pill" id="pair-version">v1.1.2</span>
+      </div>
+      <div class="scroll tight-bottom">
+        <h1 class="hero-h1">Control your IDE,<br/>from your pocket.</h1>
+        <p class="hero-p">Direct encrypted socket to Nakroth Desktop over LAN, with instant 4G relay failover.</p>
+
+        <div class="seg-switch">
+          <button class="seg-btn active" id="mode-lan">LAN Direct</button>
+          <button class="seg-btn" id="mode-4g">4G Relay</button>
+        </div>
+
+        <div class="qr-stage">
+          <span class="qr-corner tl"></span><span class="qr-corner tr"></span>
+          <span class="qr-corner bl"></span><span class="qr-corner br"></span>
+          <div id="pair-qr" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"></div>
+        </div>
+        <div class="qr-caption">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          <span id="pair-fp">Noise XX E2EE · Zero Cloud Logs</span>
+        </div>
+
+        <div class="hairline"></div>
+        <div class="sec-label" style="margin-bottom:8px;">PAIRING TOKEN</div>
+        <div class="token-box">
+          <input class="input" id="token-input" placeholder="Paste pairing token from desktop..." autocomplete="off" />
+        </div>
+        <button class="btn-primary" id="btn-connect">Connect DESKTOP</button>
+        <button class="btn-link" id="pair-host-meta">Detecting host...</button>
+      </div>
+    </section>
+
+    <!-- 02 · WORKSPACE HOME -->
+    <section class="screen" id="screen-home">
+      <div class="topbar borderless">
+        <div class="brand-row">
+          <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M5 24L22 5l2.5 5.5L11.5 25.5L5 24Z" fill="#FFFFFF"/>
+            <path d="M13 27L27 11l-1.5 7.5L18.5 27H13Z" fill="#71717A"/>
+            <circle cx="8" cy="9" r="2" fill="#FFFFFF"/>
+          </svg>
+          <span class="brand-title">Nakroth</span>
+          <span class="latency"><span class="dot pass" id="home-dot"></span><span id="home-ping">--ms</span></span>
+        </div>
+        <div class="topbar-right">
+          <button class="circle-btn" data-nav="alerts" aria-label="Activity Alerts">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#E5A93C" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span class="badge-dot" id="home-alert-dot"></span>
+          </button>
+          <button class="circle-btn" data-nav="relay" aria-label="Relay & Security">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="scroll">
+        <div class="bento-2">
+          <button class="kpi-card" data-nav="engine">
+            <div class="kpi-label">CONTEXT</div>
+            <div class="kpi-val" id="home-ctx">12%</div>
+            <div class="kpi-foot" id="home-cache">84% cache</div>
+            <div class="spark-wrap">
+              <span class="spark-bar" style="height:12px"></span>
+              <span class="spark-bar" style="height:18px"></span>
+              <span class="spark-bar" style="height:14px"></span>
+              <span class="spark-bar" style="height:24px"></span>
+              <span class="spark-bar" style="height:20px"></span>
+              <span class="spark-bar hi" style="height:30px"></span>
+              <span class="spark-bar hi" style="height:26px"></span>
+              <span class="spark-bar hi" style="height:34px"></span>
+            </div>
+          </button>
+          <button class="kpi-card warn" data-nav="diff">
+            <div class="kpi-label">APPROVAL</div>
+            <div class="kpi-val" id="home-diff-count">0 Files</div>
+            <div class="kpi-foot" id="home-diff-foot">Clean tree →</div>
+          </button>
+        </div>
+
+        <div class="hero-session">
+          <div class="hero-session-top">
+            <span class="hero-session-tag"><span class="dot pass"></span><span id="home-engine-tag">LIVE · ENGINE</span></span>
+            <div class="ctx-ring" id="home-ring">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="#1B1B22" stroke-width="2.6"/><circle class="ring-arc" cx="12" cy="12" r="9.5" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="25 60"/></svg>
+              <span id="home-ring-txt">12%</span>
+            </div>
+          </div>
+          <div class="hero-session-title" id="home-ws-name">Nakroth / App</div>
+          <div class="hero-session-sub" id="home-ws-branch">main · ready</div>
+          <div class="hero-actions">
+            <button class="btn-primary" data-nav="chat">Open Thread</button>
+            <button class="btn-secondary" data-nav="diff">Slide Review →</button>
+          </div>
+        </div>
+
+        <div class="sec-row">
+          <span class="sec-label">INSTALLED ENGINES</span>
+          <button class="sec-label" style="color:var(--white)" data-nav="engine">Configure →</button>
+        </div>
+        <div id="home-engines-list"></div>
+
+        <button class="term-strip" data-nav="term">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <div style="flex:1;min-width:0;">
+            <div class="list-row-title" style="font-family:var(--font-mono);font-size:12px;" id="home-term-head">PowerShell · Ready</div>
+            <div class="list-row-sub" style="color:var(--pass)" id="home-term-sub">Pull up split terminal →</div>
+          </div>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#585864" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+      </div>
+    </section>
+
+    <!-- 03 · LIVE AGENT CHAT -->
+    <section class="screen" id="screen-chat">
+      <div class="topbar">
+        <div class="topbar-left">
+          <button data-nav="home" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#90909C" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
+          <div style="min-width:0;">
+            <div class="screen-title" style="font-size:15px;" id="chat-title">Nakroth / App</div>
+            <div class="screen-sub" id="chat-branch">main</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="pill" data-nav="engine" id="chat-model-pill"><span class="dot white"></span><span>Engine</span></button>
+          <button class="ctx-ring" data-nav="engine" id="chat-ring">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="#1B1B22" stroke-width="2.6"/><circle class="ring-arc" cx="12" cy="12" r="9.5" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="25 60"/></svg>
+            <span id="chat-ring-txt">12</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="chat-feed" id="chat-feed"></div>
+
+      <div class="chat-bottom">
+        <div class="cmd-chips">
+          <button class="cmd-chip" data-cmd="/diff">/diff</button>
+          <button class="cmd-chip" data-cmd="/test">/test</button>
+          <button class="cmd-chip" data-cmd="/files">/files</button>
+          <button class="cmd-chip" data-cmd="/model">/model</button>
+          <button class="cmd-chip" data-cmd="/queue">/queue</button>
+          <button class="cmd-chip" data-cmd="/stop">/stop</button>
+          <button class="cmd-chip" data-cmd="/clear">/clear</button>
+        </div>
+        <form class="composer" id="chat-form">
+          <input id="chat-input" type="text" placeholder="Ask agent or type / ..." autocomplete="off" />
+          <button type="button" class="composer-mic" data-nav="voice" aria-label="Voice & Queue">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+          </button>
+          <button type="submit" class="composer-send" aria-label="Send">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- 04 · VOICE & QUEUE -->
+    <section class="screen" id="screen-voice">
+      <div class="topbar">
+        <div class="topbar-left">
+          <span class="dot pass" id="voice-dot"></span>
+          <div>
+            <div class="screen-title" style="font-size:15px;">Voice &amp; Queue</div>
+            <div class="screen-sub" id="voice-status">Free Native OS Speech · Tap Mic</div>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="pill" id="voice-lang-btn">ID / EN</button>
+          <button class="circle-btn" data-nav="chat" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        </div>
+      </div>
+
+      <div class="scroll tight-bottom">
+        <div class="wave-stage" id="voice-wave">
+          <span class="wave-bar"></span><span class="wave-bar"></span><span class="wave-bar"></span>
+          <span class="wave-bar"></span><span class="wave-bar"></span><span class="wave-bar"></span>
+          <span class="wave-bar"></span><span class="wave-bar"></span><span class="wave-bar"></span>
+          <span class="wave-bar"></span><span class="wave-bar"></span><span class="wave-bar"></span>
+          <span class="wave-bar"></span><span class="wave-bar"></span>
+        </div>
+
+        <div class="transcript-box">
+          <textarea id="voice-text" placeholder="Tap microphone below to dictate in Bahasa Indonesia or English — or type a queued directive..."></textarea>
+        </div>
+
+        <div class="hero-actions" style="margin-bottom:18px;">
+          <button class="btn-secondary" id="voice-add-queue">Add to Queue</button>
+          <button class="btn-primary" id="voice-send-now">Send Now</button>
+        </div>
+
+        <button class="mic-ring-btn" id="voice-mic-btn" aria-label="Toggle Microphone">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+        </button>
+
+        <div class="sec-row" style="margin-top:24px;">
+          <span class="sec-label" id="queue-count-label">PROMPT QUEUE (0)</span>
+        </div>
+        <div id="queue-list"></div>
+      </div>
+    </section>
+
+    <!-- 05 · DESKTOP ENGINE & EFFORT (Synced Directly From Nakroth Desktop — Zero API Keys On Phone) -->
+    <section class="screen" id="screen-engine">
+      <div class="topbar">
+        <div class="screen-title">Desktop Engine</div>
+        <button class="circle-btn" data-nav="chat" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="scroll tight-bottom">
+        <div class="telemetry-card" style="margin-bottom:16px;">
+          <div style="display:flex;align-items:center;gap:14px;">
+            <div class="ctx-ring lg" id="eng-ring">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="#1B1B22" stroke-width="3.2"/><circle class="ring-arc" cx="12" cy="12" r="9.5" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="25 60"/></svg>
+              <span id="eng-ring-txt">12%</span>
+            </div>
+            <div>
+              <div style="font-size:15px;font-weight:700;color:var(--white);" id="eng-active-label">Nakroth Desktop Agent</div>
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--pass);margin-top:3px;" id="eng-model-label">Synced from Desktop · No API key needed</div>
+              <div style="font-size:11.5px;color:var(--sec);margin-top:3px;">Uses your active Nakroth Desktop provider, keys &amp; thread</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sec-label" style="margin-bottom:10px;">DESKTOP PROVIDERS</div>
+        <div class="engine-grid" id="engine-grid"></div>
+
+        <div class="sec-label" style="margin-bottom:8px;">REASONING EFFORT</div>
+        <div class="effort-bar" id="effort-bar">
+          <button class="effort-btn" data-effort="Low">Low</button>
+          <button class="effort-btn" data-effort="Med">Med</button>
+          <button class="effort-btn active" data-effort="High">High</button>
+          <button class="effort-btn" data-effort="Max">Max</button>
+        </div>
+
+        <button class="btn-primary" id="btn-apply-engine" style="margin-top:16px;">Sync Back to Chat</button>
+      </div>
+    </section>
+
+    <!-- 06 · SPLIT TERMINAL (Pull-Up ConPTY Over Dimmed Live Chat) -->
+    <section class="screen" id="screen-term">
+      <div class="split-chat-peek" data-nav="chat">
+        <div class="split-peek-head">
+          <span class="sec-label" style="color:var(--sec);display:inline-flex;align-items:center;gap:6px;"><span class="dot white"></span><span id="split-chat-agent">LIVE IN BACKGROUND</span></span>
+          <span style="font-size:11.5px;font-weight:600;color:var(--white);">Expand →</span>
+        </div>
+        <div class="split-peek-pill" id="split-chat-preview">Tap to return to full agent conversation...</div>
+      </div>
+
+      <div class="split-shell">
+        <div class="sheet-grab"></div>
+        <div class="shell-head">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span style="font-weight:700;font-size:14.5px;color:var(--white);" id="term-shell-name">PowerShell</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="pill" id="term-pid-pill">IDLE</span>
+            <span class="pill pass" id="term-exit-pill">EXIT 0</span>
+          </div>
+        </div>
+
+        <div class="shell-log" id="term-log"></div>
+
+        <div class="smart-keys">
+          <button class="skey" data-key="ESC">ESC</button>
+          <button class="skey" data-key="TAB">TAB</button>
+          <button class="skey" data-key="CLEAR">CLR</button>
+          <button class="skey" data-key="UP">↑</button>
+          <button class="skey" data-key="DN">↓</button>
+          <button class="skey" data-key="/">/</button>
+          <button class="skey" data-key="|">|</button>
+          <button class="skey warn" data-key="CTRLC">^C</button>
+        </div>
+
+        <div class="shell-input-wrap">
+          <form class="composer" id="term-form">
+            <input id="term-input" type="text" style="font-family:var(--font-mono);font-size:12px;" placeholder="$ cargo test  /  git status" autocomplete="off" />
+            <button type="submit" class="composer-send" aria-label="Run">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- 07 · SLIDE APPROVAL & ZERO-RED DIFF -->
+    <section class="screen" id="screen-diff">
+      <div class="topbar">
+        <div class="topbar-left">
+          <div class="screen-title">Approve Edit</div>
+          <span class="pill warn" id="diff-count-pill">0 pending</span>
+        </div>
+        <span style="font-family:var(--font-mono);font-size:12px;font-weight:700;color:var(--pass);" id="diff-stat-pill">+0 -0</span>
+      </div>
+      <div class="scroll" id="diff-scroll">
+        <div id="tool-approvals-wrap"></div>
+        <div id="diff-file-pills" class="file-pills"></div>
+        <div id="diff-body"></div>
+      </div>
+    </section>
+
+    <!-- 08 · WORKSPACE FILES & CODE READER -->
+    <section class="screen" id="screen-files">
+      <div class="topbar">
+        <div class="screen-title">Workspace</div>
+        <span class="pill" id="files-branch">main</span>
+      </div>
+      <div class="scroll">
+        <input class="input" id="files-search" placeholder="Jump to file or path..." autocomplete="off" />
+        <div class="sec-row" style="margin-top:12px;">
+          <span class="sec-label" id="files-cwd">/</span>
+          <button class="sec-label" style="color:var(--white)" id="files-up-btn">↑ Up</button>
+        </div>
+        <div id="files-list"></div>
+
+        <div id="file-preview-wrap" style="display:none;margin-top:14px;">
+          <div class="code-viewer">
+            <div class="code-viewer-head">
+              <span id="preview-path">file.rs</span>
+              <span id="preview-meta">Rust</span>
+            </div>
+            <div class="code-viewer-body" id="preview-lines"></div>
+          </div>
+          <button class="btn-primary" id="btn-attach-file">Attach to Agent Chat</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 09 · ACTIVITY ALERTS -->
+    <section class="screen" id="screen-alerts">
+      <div class="topbar">
+        <div class="topbar-left">
+          <button data-nav="home" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#90909C" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
+          <div class="screen-title">Activity</div>
+        </div>
+        <button style="font-size:12px;font-weight:500;color:var(--sec);" id="btn-mark-read">Mark read</button>
+      </div>
+      <div class="scroll">
+        <div class="file-pills" id="alert-filters">
+          <button class="pill white" data-af="all">All</button>
+          <button class="pill" data-af="approval">Approvals</button>
+          <button class="pill" data-af="build">Builds</button>
+          <button class="pill" data-af="agent">Agents</button>
+        </div>
+        <div id="alerts-list"></div>
+      </div>
+    </section>
+
+    <!-- 10 · RELAY & SECURITY -->
+    <section class="screen" id="screen-relay">
+      <div class="topbar">
+        <div class="topbar-left">
+          <button data-nav="home" aria-label="Back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#90909C" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
+          <div class="screen-title">Relay &amp; Security</div>
+        </div>
+      </div>
+      <div class="scroll tight-bottom">
+        <div class="sec-label" style="margin-bottom:8px;">CONNECTED HOST</div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+          <span class="dot pass"></span>
+          <span style="font-size:15.5px;font-weight:700;color:var(--white);" id="relay-host">DESKTOP</span>
+        </div>
+        <div style="font-family:var(--font-mono);font-size:11px;color:var(--sec);margin-bottom:12px;" id="relay-addr">LAN Direct</div>
+        <div class="pill" style="width:100%;height:42px;border-radius:12px;justify-content:flex-start;padding:0 14px;color:var(--white);" id="relay-fp-box">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          <span id="relay-fp">SHA256 ...</span>
+        </div>
+
+        <div class="hairline"></div>
+        <div class="sec-label" style="margin-bottom:4px;">TRANSPORT &amp; HAPTICS</div>
+
+        <div class="pref-row">
+          <div><div class="pref-title">Remote Transport (LAN / 4G / VPS)</div><div class="pref-sub" id="relay-tunnel-sub">Configured in Nakroth Desktop → Settings → Phone connection</div></div>
+          <span class="pill pass" id="relay-mode-pill">LAN</span>
+        </div>
+        <div class="pref-row">
+          <div><div class="pref-title">Haptic Feedback</div><div class="pref-sub">Tactile buzz on Slide Approval &amp; Smart Keys</div></div>
+          <button class="switch on" id="sw-haptics" aria-label="Toggle Haptics"></button>
+        </div>
+        <div class="pref-row">
+          <div><div class="pref-title">Voice Language (ID / EN)</div><div class="pref-sub" id="relay-lang-sub">Current: id-ID (Bahasa Indonesia)</div></div>
+          <button class="pill" id="btn-toggle-lang">id-ID</button>
+        </div>
+
+        <div style="margin-top:20px;display:flex;flex-direction:column;gap:10px;">
+          <button class="btn-secondary" id="btn-show-qr">Show Pairing QR</button>
+          <button class="btn-secondary" id="btn-rotate-token" style="color:var(--sec);">Rotate Token &amp; Re-Pair</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- SIGNATURE FLOATING BOTTOM PILL DOCK -->
+    <nav class="floating-dock" id="dock" aria-label="Primary Navigation">
+      <button class="dock-btn active" data-nav="home" aria-label="Home">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/></svg>
+      </button>
+      <button class="dock-btn" data-nav="chat" aria-label="Agent Chat">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-2.9-.38-4.12-1.05L3 21l1.55-5.38A8.5 8.5 0 1 1 21 12z"/></svg>
+      </button>
+      <button class="dock-btn" data-nav="term" aria-label="Split Terminal">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      </button>
+      <button class="dock-btn" data-nav="diff" aria-label="Approvals & Diff">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M13 6h3a2 2 0 0 1 2 2v7.5"/><line x1="6" y1="8.5" x2="6" y2="21"/></svg>
+        <span class="dock-dot" id="dock-diff-dot" style="display:none;"></span>
+      </button>
+      <button class="dock-btn" data-nav="files" aria-label="Workspace Files">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      </button>
+    </nav>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[Desktop Entry]
+Name=Nakroth
+Comment=Abyssal AI Command IDE & Multi-Agent Cockpit
+GenericName=AI Code Editor
+Exec=nakroth %F
+Icon=nakroth
+Type=Application
+StartupNotify=true
+StartupWMClass=nakroth
+Categories=Development;IDE;TextEditor;
+MimeType=text/plain;inode/directory;application/json;text/markdown;text/x-rust;text/x-python;application/javascript;
+Keywords=ide;editor;code;ai;agent;rust;gpui;nakroth;
+Actions=new-empty-window;
+
+[Desktop Action new-empty-window]
+Name=New Empty Window
+Exec=nakroth
+Icon=nakroth

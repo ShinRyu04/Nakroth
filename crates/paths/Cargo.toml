@@ -1,0 +1,9 @@
+[package]
+name = "paths"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+once_cell.workspace = true

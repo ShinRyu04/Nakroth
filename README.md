@@ -1,23 +1,58 @@
-![Nakroth — Abyssal AI Command IDE](docs/screenshots/banner.jpg)
+<p align="center">
+  <img src="docs/screenshots/nakroth-icon.png" width="92" height="92" alt="Nakroth logo" />
+</p>
 
-# Nakroth
+<h1 align="center">Nakroth</h1>
 
-**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Download Latest (`v1.1.5`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
+<p align="center">
+  <strong>Abyssal AI Command IDE &amp; Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI.</strong><br />
+  Native 120 FPS code editor, parallel agent orchestrator, fullscreen AI chat, and 16-lab Creator workbench — zero Electron, zero Chromium, open source under <strong>GNU AGPL-3.0</strong>.
+</p>
 
-**Abyssal AI Command IDE & Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI.**
+<p align="center">
+  <a href="https://github.com/ShinRyu04/Nakroth/releases/latest"><img src="https://img.shields.io/github/v/release/ShinRyu04/Nakroth?display_name=tag&label=release&color=DC2626" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-DC2626" alt="GNU AGPL-3.0 License" /></a>
+  <img src="https://img.shields.io/badge/engine-Pure%20Rust%20%2B%20GPUI%20(120%20FPS)-991B1B" alt="Pure Rust + GPUI" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-18181B" alt="Platforms" />
+  <img src="https://img.shields.io/badge/i18n-EN%20%7C%20ID%20%7C%20%E4%B8%AD%E6%96%87%20%7C%20VI%20%7C%20TH%20%7C%20JA-27272A" alt="6 Languages" />
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-10B981" alt="Contributions Welcome" /></a>
+</p>
 
-[![Latest Release](https://img.shields.io/github/v/release/ShinRyu04/Nakroth?display_name=tag&label=release&color=DC2626)](https://github.com/ShinRyu04/Nakroth/releases/latest)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-18181B)
-![Engine](https://img.shields.io/badge/engine-Pure%20Rust%20%2B%20GPUI%20(120%20FPS)-991B1B)
-![Locales](https://img.shields.io/badge/i18n-EN%20%7C%20ID%20%7C%20%E4%B8%AD%E6%96%87%20%7C%20VI%20%7C%20TH%20%7C%20JA-27272A)
-[![License](https://img.shields.io/badge/license-All%20Rights%20Reserved-27272A)](LICENSE)
+<p align="center">
+  <a href="https://shinryu04.github.io/Nakroth/">Website</a> ·
+  <a href="#download--install-v115">Download</a> ·
+  <a href="#build-from-source">Build from Source</a> ·
+  <a href="#contributing-open-for-contributors">Contribute</a> ·
+  <a href="#bahasa-indonesia">Bahasa Indonesia</a> ·
+  <a href="#中文-mandarin">中文</a> ·
+  <a href="LICENSE">AGPL-3.0 License</a>
+</p>
 
-Nakroth is a native, GPU-rendered code editor, multi-agent orchestrator, visual design studio, and AI creator workbench for Windows, Linux, and macOS. It connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
+<p align="center">
+  <img src="docs/screenshots/nakroth-modes.webp" width="880" alt="Nakroth switching seamlessly across its four native Rust GPUI modes: Editor (Ctrl+1), Fleet (Ctrl+2), Chat (Ctrl+3), and Creator (Ctrl+4)" />
+</p>
+
+<p align="center">
+  <sub>Four native Rust GPUI workspaces (<code>Ctrl+1</code> .. <code>Ctrl+4</code>) running in one binary at 120 FPS — 2.6 MB baseline smoke RAM.</sub>
+</p>
 
 ---
 
+<p align="center">
+  <img src="docs/screenshots/nakroth-fleet.webp" width="880" alt="Multi-Agent Fleet Fan-Out: one prompt dispatched to Claude Code, Google Antigravity (agy), and OpenCode in parallel isolated Git worktrees with live File-Collision Radar and native OS AI Toast notification" />
+</p>
+
+<p align="center">
+  <sub>Multi-Agent Fleet workflow illustration: dispatch one prompt to parallel CLI agents on isolated Git worktrees, watch live diffs with 0-conflict File-Collision Radar, merge cleanly, and get notified via native OS Toast + embedded voice chime.</sub>
+</p>
+
+---
+
+Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
+
 ## What's New in `v1.1.5`
 
+- **Now Open Source (`GNU AGPL-3.0`) & Open for Contributors**: Full 31-crate Pure Rust + GPUI source code is now public — fork, build, open PRs, and evolve Nakroth together! See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **6-Language Localization (`EN` / `ID` / `中文` / `Tiếng Việt` / `ไทย` / `日本語`)**: Instant full-IDE language switching via a clean Language Dropdown in `Settings › General` and quick switcher in the sidebar.
 - **Native OS AI Completion Notifications + Full 21/27 Embedded Voice Pack**: Automatic Windows Action Center Toast / macOS / Linux OS notifications when AI finishes, errors, or awaits approval while unfocused, paired with embedded `RustEmbed` full-length **21 AoV Executioner** & **27 Yuki Kaji Dimension Breaker** voice lines & live voice preview (works out-of-the-box on installer and portable builds).
 - **Creator Mode Permanent Versioning, Inline Diff & 1-Click Rollback**: Every workspace file, skill, rule, Theme Forge look, and Icon Pack edit in Creator Mode is versioned (`v1`, `v2`, …) in `.nakroth/creator-versions.json` with inline Diff preview and instant `↺ Rollback` in Vault.
@@ -131,10 +166,36 @@ Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every rele
 
 ---
 
+## Build from Source
+
+Requires [Rust (stable)](https://rustup.rs/) and Git:
+
+```sh
+git clone https://github.com/ShinRyu04/Nakroth.git
+cd Nakroth
+cargo test --release -j 2 --workspace
+cargo build --release -j 2 -p nakroth
+./target/release/nakroth
+```
+
+On Linux, install Vulkan/Wayland/X11 build libraries first — see [CONTRIBUTING.md](CONTRIBUTING.md) for the exact one-line `apt` command.
+
+---
+
+## Contributing (Open for Contributors)
+
+**Nakroth is open for contributors!** Everyone is welcome to help build features, fix bugs, improve Linux/macOS parity, add translations, expand Creator Mode labs, and shape future updates together.
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for the crate layout, build commands, and PR checklist.
+- Open an [Issue](https://github.com/ShinRyu04/Nakroth/issues) to propose ideas or report bugs, or submit a Pull Request directly!
+
+---
+
 ## Bahasa Indonesia
 
-**Nakroth `v1.1.5`** adalah IDE AI-first dan kokpit multi-agen yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
+**Nakroth `v1.1.5`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
 
+- **Open Source (AGPL-3.0) & Open Contributors**: Seluruh source code Rust kini terbuka untuk publik — siapa saja bebas ikut berkontribusi, bikin fitur baru, memperbaiki bug, dan mengembangkan update Nakroth bareng ke depannya! Cek [CONTRIBUTING.md](CONTRIBUTING.md).
 - **4 Mode Terpadu (`Ctrl+1`–`Ctrl+4`)**: **Editor**, **Fleet** (Fleet Classic + Multi-Agent Session Lanes lintas git worktree), **Chat** (ruang AI fullscreen + Memory Bank SQLite), dan **Creator Mode** (lab kreatif tema/ikon/logo/CSS/API/skill + Diagram & Flow → Studio UI Designer + versioning permanen, inline Diff preview & 1-klik Rollback di Vault).
 - **Notifikasi OS Toast AI + Full 21/27 Suara Maskot Embedded**: Notifikasi desktop Windows Action Center / macOS / Linux otomatis saat AI selesai, error, atau butuh approval, lengkap dengan 21 voice line Executioner & 27 voice line Dimension Breaker Yuki Kaji tertanam langsung di binary.
 - **Terminal ConPTY Pro & Universal `~/.agents/skills`**: Render font monospace native Win32, kompatibel mulus dengan TUI modern (`opencode`, `omp`, PowerShell 7), SGR 1006 mouse scroll, `CSI 3 J`, plus deteksi skill global otomatis.
@@ -145,8 +206,9 @@ Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every rele
 
 ## 中文 (Mandarin)
 
-**Nakroth `v1.1.5`** 是一款使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
+**Nakroth `v1.1.5`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
 
+- **开源与欢迎贡献者（AGPL-3.0）**：完整 31 Crate Rust 源码现已公开，欢迎世界各地的开发者提交 Issue 和 Pull Request，与我们一起迭代和共建 Nakroth！详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - **四大工作区模式 (`Ctrl+1`–`Ctrl+4`)**：**编辑器**、**舰队**（经典编队 + 独立多智能体工作树通道）、**对话** 与 **创作中心**（整合可视化工作室、流程图、主题/图标/品牌/API/技能工坊，支持永久版本记录、内联 Diff 预览与一键回滚）。
 - **原生系统 AI 完成通知与内置完整语音包**：AI 完成任务、报错或等待审批时自动推送系统通知，并内置 21 条 Executioner 与 27 条 Dimension Breaker 完整语音包（安装版与便携版开箱即用）。
 - **专业 VT100 ConPTY 终端与通用 `~/.agents/skills`**：原生等宽字体解析、完美适配 `opencode` / `omp` / PowerShell 7、支持 SGR 1006 滚轮与 `CSI 3 J` 清屏。
@@ -157,5 +219,5 @@ Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every rele
 
 ## License
 
-Copyright © 2026 [ShinRyu04](https://github.com/ShinRyu04). **All Rights Reserved.**  
-Official prebuilt binaries are provided for personal and evaluation use. See [LICENSE](LICENSE) for details.
+Nakroth is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.  
+Copyright © 2026 [ShinRyu04](https://github.com/ShinRyu04) and Nakroth Contributors. See [LICENSE](LICENSE) for full terms.

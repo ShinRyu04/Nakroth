@@ -1,0 +1,11 @@
+[package]
+name = "search_ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui.workspace = true
+keymap_core.workspace = true
+search.workspace = true
+theme_core.workspace = true
+ui.workspace = true

@@ -1,0 +1,57 @@
+{
+  "id": "gruvbox-material-dark",
+  "name": "Gruvbox Material Dark",
+  "appearance": "dark",
+  "surfaces": {
+    "bg_void": "#1b1918",
+    "bg_panel": "#211f1d",
+    "bg_editor": "#282828",
+    "bg_elevated": "#32302f",
+    "bg_popover": "#3c3836",
+    "bg_glass": "#282828cc",
+    "glass_blur_radius": 16.0
+  },
+  "borders": {
+    "border_hairline": "#3c3836",
+    "border_subtle": "#504945",
+    "border_focus": "#ea6962",
+    "border_crimson_glow": "#ea696255"
+  },
+  "accents": {
+    "accent_primary": "#ea6962",
+    "accent_button": "#cc241d",
+    "accent_button_hover": "#fb4934",
+    "accent_subtle_bg": "#ea696224",
+    "accent_secondary": "#d8a657",
+    "accent_emerald": "#a9b665",
+    "accent_danger": "#fb4934"
+  },
+  "text": {
+    "text_primary": "#d4be98",
+    "text_secondary": "#a89984",
+    "text_muted": "#7c6f64",
+    "text_on_accent": "#ffffff"
+  },
+  "syntax": {
+    "keyword": "#ea6962",
+    "function": "#a9b665",
+    "type_name": "#d8a657",
+    "string": "#89b482",
+    "number": "#d3869b",
+    "variable": "#d4be98",
+    "property": "#e78a4e",
+    "operator": "#ea6962",
+    "macro_name": "#d3869b",
+    "comment": "#7c6f64",
+    "punctuation": "#a89984",
+    "tag": "#e78a4e",
+    "attribute": "#d8a657",
+    "lifetime": "#d3869b"
+  },
+  "ansi": [
+    "#282828", "#ea6962", "#a9b665", "#d8a657",
+    "#d3869b", "#e78a4e", "#89b482", "#d4be98",
+    "#7c6f64", "#fb4934", "#b8bb26", "#fabd2f",
+    "#d3869b", "#fe8019", "#8ec07c", "#fbf1c7"
+  ]
+}

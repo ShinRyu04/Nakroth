@@ -1,0 +1,57 @@
+{
+  "id": "nakroth-hellfire-gold",
+  "name": "Nakroth Hellfire Gold",
+  "appearance": "dark",
+  "surfaces": {
+    "bg_void": "#090807",
+    "bg_panel": "#100e0c",
+    "bg_editor": "#161310",
+    "bg_elevated": "#1f1a15",
+    "bg_popover": "#26201a",
+    "bg_glass": "#161310c4",
+    "glass_blur_radius": 18.0
+  },
+  "borders": {
+    "border_hairline": "#2c241d",
+    "border_subtle": "#382d24",
+    "border_focus": "#f59e0b",
+    "border_crimson_glow": "#f59e0b59"
+  },
+  "accents": {
+    "accent_primary": "#f59e0b",
+    "accent_button": "#e11d48",
+    "accent_button_hover": "#f43f5e",
+    "accent_subtle_bg": "#f59e0b24",
+    "accent_secondary": "#ff1f4b",
+    "accent_emerald": "#10b981",
+    "accent_danger": "#ef4444"
+  },
+  "text": {
+    "text_primary": "#f5efe6",
+    "text_secondary": "#b5a898",
+    "text_muted": "#73685c",
+    "text_on_accent": "#ffffff"
+  },
+  "syntax": {
+    "keyword": "#f59e0b",
+    "function": "#fbbf24",
+    "type_name": "#fb923c",
+    "string": "#34d399",
+    "number": "#fcd34d",
+    "variable": "#f5efe6",
+    "property": "#f4afab",
+    "operator": "#ff4d6d",
+    "macro_name": "#c084fc",
+    "comment": "#786e63",
+    "punctuation": "#b5a898",
+    "tag": "#f97316",
+    "attribute": "#fbbf24",
+    "lifetime": "#e879f9"
+  },
+  "ansi": [
+    "#181411", "#ef4444", "#10b981", "#f59e0b",
+    "#c084fc", "#f43f5e", "#2dd4bf", "#e7e0d6",
+    "#574f47", "#fb7185", "#34d399", "#fcd34d",
+    "#d8b4fe", "#fda4af", "#5eead4", "#fffbeb"
+  ]
+}

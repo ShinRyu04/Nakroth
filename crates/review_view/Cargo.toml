@@ -1,0 +1,9 @@
+[package]
+name = "review_view"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+git_ui.workspace = true
+serde.workspace = true

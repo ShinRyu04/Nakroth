@@ -1,0 +1,10 @@
+[package]
+name = "settings_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+paths.workspace = true
+serde.workspace = true
+serde_json.workspace = true

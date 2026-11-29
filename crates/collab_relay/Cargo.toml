@@ -1,0 +1,13 @@
+[package]
+name = "collab_relay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+qrcode.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true

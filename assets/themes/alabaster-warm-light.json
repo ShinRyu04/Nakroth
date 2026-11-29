@@ -1,0 +1,57 @@
+{
+  "id": "alabaster-warm-light",
+  "name": "Alabaster Warm Light",
+  "appearance": "light",
+  "surfaces": {
+    "bg_void": "#f2efe9",
+    "bg_panel": "#f6f3ee",
+    "bg_editor": "#faf8f5",
+    "bg_elevated": "#ffffff",
+    "bg_popover": "#ffffff",
+    "bg_glass": "#faf8f5d8",
+    "glass_blur_radius": 14.0
+  },
+  "borders": {
+    "border_hairline": "#e2dcd2",
+    "border_subtle": "#d1c9bc",
+    "border_focus": "#be123c",
+    "border_crimson_glow": "#be123c40"
+  },
+  "accents": {
+    "accent_primary": "#be123c",
+    "accent_button": "#be123c",
+    "accent_button_hover": "#e11d48",
+    "accent_subtle_bg": "#be123c1a",
+    "accent_secondary": "#b45309",
+    "accent_emerald": "#047857",
+    "accent_danger": "#dc2626"
+  },
+  "text": {
+    "text_primary": "#1c1917",
+    "text_secondary": "#57534e",
+    "text_muted": "#8a8178",
+    "text_on_accent": "#ffffff"
+  },
+  "syntax": {
+    "keyword": "#be123c",
+    "function": "#b45309",
+    "type_name": "#c2410c",
+    "string": "#047857",
+    "number": "#9a3412",
+    "variable": "#1c1917",
+    "property": "#881337",
+    "operator": "#be123c",
+    "macro_name": "#7e22ce",
+    "comment": "#8a8178",
+    "punctuation": "#57534e",
+    "tag": "#be123c",
+    "attribute": "#b45309",
+    "lifetime": "#7e22ce"
+  },
+  "ansi": [
+    "#1c1917", "#be123c", "#047857", "#b45309",
+    "#7e22ce", "#e11d48", "#0f766e", "#57534e",
+    "#78716c", "#e11d48", "#10b981", "#d97706",
+    "#9333ea", "#f43f5e", "#14b8a6", "#1c1917"
+  ]
+}

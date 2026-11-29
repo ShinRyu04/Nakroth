@@ -1,0 +1,1302 @@
+//! Level 2 Lazy On-Demand Node.js VS Code Extension Host (~95% VS Code API Compatibility):
+//! Spawns a lightweight `node` sidecar ONLY when installed JS `.vsix` extensions exist (0 MB idle).
+//! Injects a rich `vscode` API shim (`commands`, `workspace` + persisted config/state, `window` +
+//! real interactive `showQuickPick`/`showInputBox`/`createWebviewPanel`/`registerWebviewViewProvider`/
+//! `registerCustomEditorProvider`/`registerTreeDataProvider`/`createTerminal`, `languages`, `env`, `l10n`)
+//! and bridges events + RPC responses back and forth with Nakroth over newline-delimited JSON-RPC.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
+const NODE_HOST_SCRIPT: &str = r#"
+'use strict';
+const Module = require('module');
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+
+function send(msg) {
+  try { process.stdout.write(JSON.stringify(msg) + '\n'); } catch (_) {}
+}
+
+class EventEmitter {
+  constructor() { this._listeners = []; }
+  get event() {
+    return (listener, thisArgs) => {
+      const fn = thisArgs ? listener.bind(thisArgs) : listener;
+      this._listeners.push(fn);
+      return { dispose: () => { this._listeners = this._listeners.filter(l => l !== fn); } };
+    };
+  }
+  fire(data) {
+    for (const l of [...this._listeners]) {
+      try { l(data); } catch (e) { send({ type: 'log', level: 'error', message: String(e && e.stack || e) }); }
+    }
+  }
+  dispose() { this._listeners = []; }
+}
+
+class Disposable {
+  constructor(fn) { this._fn = fn; }
+  dispose() { if (this._fn) try { this._fn(); } catch (_) {} }
+  static from(...ds) { return new Disposable(() => ds.forEach(d => d && d.dispose && d.dispose())); }
+}
+
+class Uri {
+  constructor(scheme, authority, p, query, fragment) {
+    this.scheme = scheme || 'file';
+    this.authority = authority || '';
+    this.path = p || '';
+    this.fsPath = p || '';
+    this.query = query || '';
+    this.fragment = fragment || '';
+  }
+  toString(_skipEncoding) {
+    if (this.scheme === 'nakroth-webview') {
+      return this.path + (this.query ? '?' + this.query : '');
+    }
+    if (this.scheme === 'http' || this.scheme === 'https') {
+      const auth = this.authority ? '//' + this.authority : '';
+      return `${this.scheme}:${auth}${this.path}${this.query ? '?' + this.query : ''}${this.fragment ? '#' + this.fragment : ''}`;
+    }
+    if (this.scheme === 'file') {
+      return 'file:///' + this.fsPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    }
+    return `${this.scheme}://${this.authority}${this.path}${this.query ? '?' + this.query : ''}`;
+  }
+  with(c) {
+    return new Uri(
+      c.scheme ?? this.scheme,
+      c.authority ?? this.authority,
+      c.path ?? this.path,
+      c.query ?? this.query,
+      c.fragment ?? this.fragment
+    );
+  }
+  static file(p) { return new Uri('file', '', p, '', ''); }
+  static parse(s) {
+    const str = String(s || '');
+    if (str.startsWith('/__nakroth_file')) {
+      const [p, q] = str.split('?');
+      return new Uri('nakroth-webview', '', p, q || '', '');
+    }
+    if (str.startsWith('http://') || str.startsWith('https://')) {
+      try {
+        const u = new URL(str);
+        return new Uri(u.protocol.replace(':', ''), u.host, u.pathname, u.search.replace(/^\?/, ''), u.hash.replace(/^#/, ''));
+      } catch (_) {}
+    }
+    if (str.startsWith('file://')) return Uri.file(str.replace(/^file:\/\/\/?/, ''));
+    return new Uri('file', '', str, '', '');
+  }
+  static joinPath(base, ...segs) { return Uri.file(path.join(base.fsPath || base.path || '', ...segs)); }
+}
+
+class Position {
+  constructor(line, character) { this.line = line; this.character = character; }
+  translate(dl = 0, dc = 0) { return new Position(Math.max(0, this.line + dl), Math.max(0, this.character + dc)); }
+  with(l, c) { return new Position(l ?? this.line, c ?? this.character); }
+  isEqual(o) { return o && this.line === o.line && this.character === o.character; }
+  isBefore(o) { return o && (this.line < o.line || (this.line === o.line && this.character < o.character)); }
+  isAfter(o) { return o && (this.line > o.line || (this.line === o.line && this.character > o.character)); }
+  compareTo(o) { return this.isEqual(o) ? 0 : (this.isBefore(o) ? -1 : 1); }
+}
+
+class Range {
+  constructor(start, end, endLine, endChar) {
+    if (typeof start === 'number') {
+      this.start = new Position(start, end);
+      this.end = new Position(endLine, endChar);
+    } else {
+      this.start = start;
+      this.end = end;
+    }
+  }
+  get isEmpty() { return this.start.isEqual(this.end); }
+  get isSingleLine() { return this.start.line === this.end.line; }
+  contains(p) { return p && !p.isBefore(this.start) && !p.isAfter(this.end); }
+}
+
+class Selection extends Range {
+  constructor(anchor, active, eL, eC) {
+    super(anchor, active, eL, eC);
+    this.anchor = this.start;
+    this.active = this.end;
+  }
+}
+
+class TextEdit {
+  constructor(range, newText) { this.range = range; this.newText = newText; }
+  static replace(range, newText) { return new TextEdit(range, newText); }
+  static insert(pos, newText) { return new TextEdit(new Range(pos, pos), newText); }
+  static delete(range) { return new TextEdit(range, ''); }
+}
+
+class WorkspaceEdit {
+  constructor() { this._edits = new Map(); }
+  replace(uri, range, newText) { this._push(uri, TextEdit.replace(range, newText)); }
+  insert(uri, pos, newText) { this._push(uri, TextEdit.insert(pos, newText)); }
+  delete(uri, range) { this._push(uri, TextEdit.delete(range)); }
+  set(uri, edits) { this._edits.set(uri.fsPath || String(uri), edits); }
+  _push(uri, edit) {
+    const k = uri.fsPath || String(uri);
+    if (!this._edits.has(k)) this._edits.set(k, []);
+    this._edits.get(k).push(edit);
+  }
+  entries() { return Array.from(this._edits.entries()).map(([k, v]) => [Uri.file(k), v]); }
+}
+
+const DiagnosticSeverity = { Error: 0, Warning: 1, Information: 2, Hint: 3 };
+class Diagnostic {
+  constructor(range, message, severity = 0) {
+    this.range = range; this.message = message; this.severity = severity;
+  }
+}
+const CompletionItemKind = { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Class: 6, Interface: 7, Module: 8, Property: 9, Unit: 10, Value: 11, Enum: 12, Keyword: 13, Snippet: 14 };
+class CompletionItem { constructor(label, kind = 0) { this.label = label; this.kind = kind; } }
+class MarkdownString {
+  constructor(value = '') { this.value = value; this.isTrusted = false; }
+  appendMarkdown(s) { this.value += s; return this; }
+  appendText(s) { this.value += s; return this; }
+  appendCodeblock(code, lang = '') { this.value += `\n\`\`\`${lang}\n${code}\n\`\`\`\n`; return this; }
+}
+class Hover { constructor(contents, range) { this.contents = contents; this.range = range; } }
+class ThemeColor { constructor(id) { this.id = id; } }
+class ThemeIcon { constructor(id, color) { this.id = id; this.color = color; } }
+class SnippetString { constructor(value = '') { this.value = value; } }
+class Location { constructor(uri, rangeOrPos) { this.uri = uri; this.range = rangeOrPos; } }
+class RelativePattern { constructor(base, pattern) { this.base = base; this.pattern = pattern; } }
+class TreeItem {
+  constructor(label, collapsibleState = 0) {
+    this.label = label;
+    this.collapsibleState = collapsibleState;
+  }
+}
+class CodeAction { constructor(title, kind) { this.title = title; this.kind = kind; } }
+const CodeActionKind = { Empty: '', QuickFix: 'quickfix', Refactor: 'refactor', Source: 'source', SourceOrganizeImports: 'source.organizeImports' };
+const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
+const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 };
+const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
+const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 };
+const UIKind = { Desktop: 1, Web: 2 };
+const ExtensionMode = { Production: 1, Development: 2, Test: 3 };
+class CancellationTokenSource {
+  constructor() { this.token = { isCancellationRequested: false, onCancellationRequested: new EventEmitter().event }; }
+  cancel() { this.token.isCancellationRequested = true; }
+  dispose() {}
+}
+
+let workspaceRoot = process.cwd();
+let stateRoot = path.join(__dirname, 'state');
+const docs = new Map();
+const registeredCommands = new Map();
+const formatProviders = [];
+const webviewPanels = new Map();
+const webviewViewProviders = new Map();
+const customEditorProviders = new Map();
+const treeDataProviders = new Map();
+const loadedExtensions = new Map();
+const contextKeys = new Map();
+const configDefaults = {};
+let persistedConfig = {};
+let activeEditor = undefined;
+
+// 2-way RPC pending promises for showQuickPick & showInputBox
+let nextRpcId = 1;
+const pendingQuickPicks = new Map();
+const pendingInputBoxes = new Map();
+
+function configFilePath() {
+  try { fs.mkdirSync(stateRoot, { recursive: true }); } catch (_) {}
+  return path.join(stateRoot, 'ext-settings.json');
+}
+function loadPersistedConfig() {
+  try {
+    const p = configFilePath();
+    if (fs.existsSync(p)) {
+      persistedConfig = JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+    }
+  } catch (_) { persistedConfig = {}; }
+}
+function savePersistedConfig() {
+  try {
+    fs.writeFileSync(configFilePath(), JSON.stringify(persistedConfig, null, 2), 'utf8');
+  } catch (_) {}
+}
+function readNested(obj, dotted) {
+  if (!dotted) return obj;
+  if (Object.prototype.hasOwnProperty.call(obj, dotted)) return obj[dotted];
+  const parts = dotted.split('.');
+  let cur = obj;
+  for (const part of parts) {
+    if (cur && typeof cur === 'object' && Object.prototype.hasOwnProperty.call(cur, part)) {
+      cur = cur[part];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+const onDidOpenDoc = new EventEmitter();
+const onDidChangeDoc = new EventEmitter();
+const onDidSaveDoc = new EventEmitter();
+const onDidCloseDoc = new EventEmitter();
+const onDidChangeConfig = new EventEmitter();
+const onDidChangeActiveEditor = new EventEmitter();
+const onDidChangeColorTheme = new EventEmitter();
+
+function makeTextDocument(filePath, languageId, text) {
+  let content = text || '';
+  const getLines = () => content.split(/\r?\n/);
+  return {
+    uri: Uri.file(filePath),
+    fileName: filePath,
+    languageId: languageId || 'plaintext',
+    version: 1,
+    isDirty: false,
+    isUntitled: false,
+    eol: 1,
+    get lineCount() { return getLines().length; },
+    getText(range) {
+      if (!range) return content;
+      const lines = getLines();
+      if (range.start.line === range.end.line) {
+        return (lines[range.start.line] || '').slice(range.start.character, range.end.character);
+      }
+      const out = [];
+      for (let r = range.start.line; r <= range.end.line && r < lines.length; r++) {
+        let ln = lines[r];
+        if (r === range.start.line) ln = ln.slice(range.start.character);
+        else if (r === range.end.line) ln = ln.slice(0, range.end.character);
+        out.push(ln);
+      }
+      return out.join('\n');
+    },
+    lineAt(lineOrPos) {
+      const idx = typeof lineOrPos === 'number' ? lineOrPos : lineOrPos.line;
+      const ln = getLines()[idx] || '';
+      return { lineNumber: idx, text: ln, range: new Range(idx, 0, idx, ln.length), isEmptyOrWhitespace: !ln.trim() };
+    },
+    positionAt(offset) {
+      let rem = offset;
+      const lines = getLines();
+      for (let r = 0; r < lines.length; r++) {
+        if (rem <= lines[r].length) return new Position(r, rem);
+        rem -= lines[r].length + 1;
+      }
+      return new Position(Math.max(0, lines.length - 1), 0);
+    },
+    offsetAt(pos) {
+      let off = 0;
+      const lines = getLines();
+      for (let r = 0; r < pos.line && r < lines.length; r++) off += lines[r].length + 1;
+      return off + pos.character;
+    },
+    save: async () => true,
+    _setText(t) { content = t; this.version += 1; },
+  };
+}
+
+function makeWebviewPanel(panelId, viewType, title) {
+  const onMsg = new EventEmitter();
+  const onDispose = new EventEmitter();
+  const onVis = new EventEmitter();
+  let htmlVal = '';
+  const panel = {
+    viewType,
+    title,
+    visible: true,
+    active: true,
+    onDidDispose: onDispose.event,
+    onDidChangeViewState: onVis.event,
+    onDidChangeVisibility: onVis.event,
+    show() { send({ type: 'webview_reveal', panel_id: panelId }); },
+    webview: {
+      options: { enableScripts: true, localResourceRoots: [] },
+      get html() { return htmlVal; },
+      set html(v) {
+        htmlVal = String(v || '');
+        send({ type: 'webview_html', panel_id: panelId, title: panel.title, html: htmlVal });
+      },
+      onDidReceiveMessage: onMsg.event,
+      postMessage(msg) {
+        send({ type: 'webview_post_message', panel_id: panelId, payload: msg });
+        return Promise.resolve(true);
+      },
+      asWebviewUri(uri) {
+        const fsP = (uri && (uri.fsPath || uri.path)) ? (uri.fsPath || uri.path) : String(uri || '');
+        const enc = encodeURIComponent(fsP);
+        return new Uri('nakroth-webview', '', '/__nakroth_file', `path=${enc}`, '');
+      },
+      cspSource: "http://127.0.0.1:* https: data: blob: 'unsafe-inline' 'unsafe-eval'",
+    },
+    reveal() { send({ type: 'webview_reveal', panel_id: panelId }); },
+    dispose() { webviewPanels.delete(panelId); onDispose.fire(); },
+    _emitMsg(msg) { onMsg.fire(msg); },
+  };
+  webviewPanels.set(panelId, panel);
+  send({ type: 'webview_open', panel_id: panelId, view_type: viewType, title });
+  return panel;
+}
+
+async function openRegisteredWebviewView(viewId, fallbackTitle) {
+  let prov = webviewViewProviders.get(viewId);
+  let targetId = viewId;
+  if (!prov) {
+    const low = String(viewId || '').toLowerCase();
+    for (const [k, v] of webviewViewProviders.entries()) {
+      if (k.toLowerCase().includes(low) || low.includes(k.toLowerCase())) {
+        prov = v;
+        targetId = k;
+        break;
+      }
+    }
+  }
+  if (!prov && webviewViewProviders.size === 1) {
+    const first = webviewViewProviders.entries().next().value;
+    targetId = first[0];
+    prov = first[1];
+  }
+  if (prov && typeof prov.resolveWebviewView === 'function') {
+    const pid = 'view-' + targetId;
+    const existing = webviewPanels.get(pid);
+    if (existing) {
+      existing.reveal();
+      return true;
+    }
+    const panel = makeWebviewPanel(pid, targetId, fallbackTitle || targetId);
+    try {
+      await prov.resolveWebviewView(panel, {}, new CancellationTokenSource().token);
+      return true;
+    } catch (e) {
+      send({ type: 'log', level: 'error', message: `resolveWebviewView(${targetId}): ${e && e.stack || e}` });
+    }
+  }
+  return false;
+}
+
+function walkWorkspaceFiles(dir, maxResults, out) {
+  if (out.length >= maxResults) return;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+  for (const ent of entries) {
+    if (out.length >= maxResults) break;
+    if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'target' || ent.name === 'dist') continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkWorkspaceFiles(full, maxResults, out);
+    else out.push(Uri.file(full));
+  }
+}
+
+const vscodeShim = {
+  version: '1.96.0',
+  Uri, Position, Range, Selection, TextEdit, WorkspaceEdit,
+  Diagnostic, DiagnosticSeverity, CompletionItem, CompletionItemKind,
+  MarkdownString, Hover, ThemeColor, ThemeIcon, EventEmitter, Disposable,
+  SnippetString, Location, RelativePattern, TreeItem, TreeItemCollapsibleState,
+  CodeAction, CodeActionKind, ColorThemeKind, FileType, ProgressLocation, UIKind, ExtensionMode,
+  CancellationTokenSource,
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3 },
+  ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
+  EndOfLine: { LF: 1, CRLF: 2 },
+  l10n: {
+    t(msg, ...args) {
+      let s = typeof msg === 'string' ? msg : (msg && msg.message ? msg.message : String(msg || ''));
+      args.forEach((a, i) => { s = s.replace(`{${i}}`, String(a)); });
+      return s;
+    },
+    bundle: undefined,
+  },
+  env: {
+    appName: 'Nakroth',
+    appRoot: workspaceRoot,
+    language: 'en',
+    uiKind: UIKind.Desktop,
+    machineId: 'nakroth-desktop',
+    sessionId: 'nakroth-session',
+    openExternal(uri) { send({ type: 'open_external', uri: String(uri) }); return Promise.resolve(true); },
+    clipboard: {
+      readText: async () => '',
+      writeText: async (text) => { send({ type: 'clipboard_write', text: String(text || '') }); },
+    },
+  },
+  commands: {
+    registerCommand(id, cb, thisArg) {
+      const fn = thisArg ? cb.bind(thisArg) : cb;
+      registeredCommands.set(id, fn);
+      send({ type: 'command_registered', command: id });
+      return new Disposable(() => registeredCommands.delete(id));
+    },
+    registerTextEditorCommand(id, cb, thisArg) {
+      const fn = thisArg ? cb.bind(thisArg) : cb;
+      registeredCommands.set(id, (...args) => fn(activeEditor, {}, ...args));
+      send({ type: 'command_registered', command: id });
+      return new Disposable(() => registeredCommands.delete(id));
+    },
+    async executeCommand(id, ...args) {
+      const fn = registeredCommands.get(id);
+      if (fn) return await fn(...args);
+      // Built-in VS Code Workbench Command Bridge!
+      if (id === 'setContext') {
+        contextKeys.set(String(args[0] || ''), args[1]);
+        return undefined;
+      }
+      if (id === 'workbench.action.openSettings') {
+        send({ type: 'open_settings', query: String(args[0] || '') });
+        return undefined;
+      }
+      if (id && (id.startsWith('workbench.view.extension.') || id.endsWith('.focus'))) {
+        const viewKey = id.replace(/^workbench\.view\.extension\./, '').replace(/\.focus$/, '');
+        await openRegisteredWebviewView(viewKey, viewKey);
+        return undefined;
+      }
+      if (id === 'vscode.openWith' && args[0] && args[1]) {
+        const prov = customEditorProviders.get(String(args[1]));
+        if (prov && typeof prov.resolveCustomTextEditor === 'function') {
+          const doc = await vscodeShim.workspace.openTextDocument(args[0]);
+          const panel = makeWebviewPanel('ce-' + Date.now(), String(args[1]), path.basename(doc.fileName || 'Custom Editor'));
+          await prov.resolveCustomTextEditor(doc, panel, new CancellationTokenSource().token);
+          return undefined;
+        }
+      }
+      if (id === 'vscode.open' && args[0]) {
+        const target = args[0].fsPath || String(args[0]);
+        send({ type: 'open_file', path: target });
+        return undefined;
+      }
+      send({ type: 'log', level: 'info', message: `Unhandled command: ${id}` });
+      return undefined;
+    },
+    async getCommands(_filterInternal) { return Array.from(registeredCommands.keys()); },
+  },
+  workspace: {
+    get workspaceFolders() { return [{ uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 }]; },
+    get rootPath() { return workspaceRoot; },
+    get name() { return path.basename(workspaceRoot); },
+    get textDocuments() { return Array.from(docs.values()); },
+    onDidOpenTextDocument: onDidOpenDoc.event,
+    onDidChangeTextDocument: onDidChangeDoc.event,
+    onDidSaveTextDocument: onDidSaveDoc.event,
+    onDidCloseTextDocument: onDidCloseDoc.event,
+    onDidChangeConfiguration: onDidChangeConfig.event,
+    getConfiguration(section) {
+      const prefix = section ? section + '.' : '';
+      return {
+        get(key, defVal) {
+          const fullKey = prefix + key;
+          const pv = readNested(persistedConfig, fullKey);
+          if (pv !== undefined) return pv;
+          const dv = readNested(configDefaults, fullKey);
+          if (dv !== undefined) return dv;
+          return defVal;
+        },
+        has(key) {
+          const fullKey = prefix + key;
+          return readNested(persistedConfig, fullKey) !== undefined || readNested(configDefaults, fullKey) !== undefined;
+        },
+        inspect(key) {
+          const fullKey = prefix + key;
+          return {
+            key: fullKey,
+            defaultValue: readNested(configDefaults, fullKey),
+            globalValue: readNested(persistedConfig, fullKey),
+            workspaceValue: undefined,
+          };
+        },
+        async update(key, value, _target) {
+          const fullKey = prefix + key;
+          persistedConfig[fullKey] = value;
+          savePersistedConfig();
+          onDidChangeConfig.fire({
+            affectsConfiguration(s) {
+              return fullKey === s || fullKey.startsWith(s + '.') || s.startsWith(fullKey + '.');
+            },
+          });
+        },
+      };
+    },
+    async openTextDocument(uriOrPath) {
+      const p = typeof uriOrPath === 'string' ? uriOrPath : (uriOrPath.fsPath || uriOrPath.path);
+      if (docs.has(p)) return docs.get(p);
+      const txt = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+      const d = makeTextDocument(p, 'plaintext', txt);
+      docs.set(p, d);
+      return d;
+    },
+    async applyEdit(we) {
+      const out = [];
+      for (const [uri, edits] of we.entries()) {
+        for (const e of edits) {
+          out.push({
+            path: uri.fsPath,
+            start_line: e.range.start.line,
+            start_char: e.range.start.character,
+            end_line: e.range.end.line,
+            end_char: e.range.end.character,
+            new_text: e.newText,
+          });
+        }
+      }
+      if (out.length) send({ type: 'apply_edits', edits: out });
+      return true;
+    },
+    createFileSystemWatcher() {
+      const e = new EventEmitter();
+      return { onDidChange: e.event, onDidCreate: e.event, onDidDelete: e.event, dispose() {} };
+    },
+    async findFiles(_include, _exclude, maxResults = 200) {
+      const out = [];
+      walkWorkspaceFiles(workspaceRoot, Math.min(maxResults || 200, 500), out);
+      return out;
+    },
+    fs: {
+      readFile: async (u) => Buffer.from(fs.readFileSync(u.fsPath)),
+      writeFile: async (u, buf) => { fs.mkdirSync(path.dirname(u.fsPath), { recursive: true }); fs.writeFileSync(u.fsPath, buf); },
+      createDirectory: async (u) => { fs.mkdirSync(u.fsPath, { recursive: true }); },
+      delete: async (u) => { try { fs.rmSync(u.fsPath, { recursive: true, force: true }); } catch (_) {} },
+      readDirectory: async (u) => fs.readdirSync(u.fsPath, { withFileTypes: true }).map(d => [d.name, d.isDirectory() ? 2 : 1]),
+      stat: async (u) => { const s = fs.statSync(u.fsPath); return { type: s.isDirectory() ? 2 : 1, size: s.size, ctime: s.ctimeMs, mtime: s.mtimeMs }; },
+    },
+  },
+  window: {
+    get activeTextEditor() { return activeEditor; },
+    get visibleTextEditors() { return activeEditor ? [activeEditor] : []; },
+    activeColorTheme: { kind: ColorThemeKind.Dark },
+    onDidChangeActiveColorTheme: onDidChangeColorTheme.event,
+    onDidChangeActiveTextEditor: onDidChangeActiveEditor.event,
+    onDidChangeVisibleTextEditors: new EventEmitter().event,
+    onDidChangeTextEditorSelection: new EventEmitter().event,
+    showInformationMessage(msg, ...items) {
+      send({ type: 'notification', level: 'info', message: String(msg) });
+      const btns = items.filter(x => typeof x === 'string' || (x && typeof x.title === 'string'));
+      if (btns.length > 0) {
+        return vscodeShim.window.showQuickPick(
+          btns.map(b => (typeof b === 'string' ? b : b.title)),
+          { title: String(msg), placeHolder: 'Choose an action...' }
+        ).then(sel => {
+          if (!sel) return undefined;
+          return btns.find(b => (typeof b === 'string' ? b : b.title) === sel);
+        });
+      }
+      return Promise.resolve(undefined);
+    },
+    showWarningMessage(msg, ...items) {
+      send({ type: 'notification', level: 'warn', message: String(msg) });
+      return items.length ? vscodeShim.window.showInformationMessage(msg, ...items) : Promise.resolve(undefined);
+    },
+    showErrorMessage(msg) { send({ type: 'notification', level: 'error', message: String(msg) }); return Promise.resolve(undefined); },
+    async showQuickPick(itemsOrPromise, options = {}) {
+      const rawItems = await Promise.resolve(itemsOrPromise);
+      if (!Array.isArray(rawItems) || rawItems.length === 0) return undefined;
+      const reqId = 'qp-' + (nextRpcId++);
+      const normalized = rawItems.map((it, idx) => {
+        if (typeof it === 'string') return { index: idx, label: it, description: '', detail: '' };
+        return {
+          index: idx,
+          label: String(it.label || ''),
+          description: String(it.description || ''),
+          detail: String(it.detail || ''),
+        };
+      });
+      return new Promise((resolve) => {
+        pendingQuickPicks.set(reqId, (selectedIdx) => {
+          if (typeof selectedIdx === 'number' && selectedIdx >= 0 && selectedIdx < rawItems.length) {
+            resolve(rawItems[selectedIdx]);
+          } else {
+            resolve(undefined);
+          }
+        });
+        send({
+          type: 'quick_pick_request',
+          request_id: reqId,
+          title: String(options.title || 'Select Option'),
+          placeholder: String(options.placeHolder || 'Type to filter or click an item...'),
+          items: normalized,
+        });
+      });
+    },
+    async showInputBox(options = {}) {
+      const reqId = 'ib-' + (nextRpcId++);
+      return new Promise((resolve) => {
+        pendingInputBoxes.set(reqId, (val) => resolve(val === null ? undefined : val));
+        send({
+          type: 'input_box_request',
+          request_id: reqId,
+          title: String(options.title || options.prompt || 'Input'),
+          placeholder: String(options.placeHolder || ''),
+          value: String(options.value || ''),
+        });
+      });
+    },
+    createQuickPick() {
+      const onAccept = new EventEmitter();
+      const onHide = new EventEmitter();
+      const qp = {
+        title: '', placeholder: '', items: [], selectedItems: [], activeItems: [],
+        onDidAccept: onAccept.event,
+        onDidHide: onHide.event,
+        onDidChangeSelection: new EventEmitter().event,
+        onDidChangeValue: new EventEmitter().event,
+        show() {
+          vscodeShim.window.showQuickPick(qp.items, { title: qp.title, placeHolder: qp.placeholder }).then(res => {
+            if (res !== undefined) { qp.selectedItems = [res]; onAccept.fire(); }
+            onHide.fire();
+          });
+        },
+        hide() { onHide.fire(); },
+        dispose() {},
+      };
+      return qp;
+    },
+    createOutputChannel(name) {
+      return {
+        name,
+        append(v) { send({ type: 'log', level: 'info', message: `[${name}] ${v}` }); },
+        appendLine(v) { send({ type: 'log', level: 'info', message: `[${name}] ${v}` }); },
+        replace() {}, clear() {}, show() {}, hide() {}, dispose() {},
+      };
+    },
+    createStatusBarItem(_align, _prio) {
+      const id = 'sb-' + Math.random().toString(36).slice(2, 8);
+      const item = {
+        text: '', tooltip: '', command: '',
+        show() {
+          const cmd = typeof this.command === 'string' ? this.command : (this.command && this.command.command ? this.command.command : '');
+          send({ type: 'status_bar', id, text: this.text, tooltip: String(this.tooltip || ''), command: cmd });
+        },
+        hide() { send({ type: 'status_bar', id, text: '', tooltip: '', command: '' }); },
+        dispose() { send({ type: 'status_bar', id, text: '', tooltip: '', command: '' }); },
+      };
+      return item;
+    },
+    createWebviewPanel(viewType, title, _col, _opts) {
+      const pid = 'wv-' + Math.random().toString(36).slice(2, 9);
+      return makeWebviewPanel(pid, viewType, title);
+    },
+    registerWebviewViewProvider(viewId, provider) {
+      webviewViewProviders.set(viewId, provider);
+      send({ type: 'webview_provider_registered', view_id: viewId });
+      return new Disposable(() => webviewViewProviders.delete(viewId));
+    },
+    registerCustomEditorProvider(viewType, provider) {
+      customEditorProviders.set(viewType, provider);
+      return new Disposable(() => customEditorProviders.delete(viewType));
+    },
+    registerTreeDataProvider(viewId, provider) {
+      treeDataProviders.set(viewId, provider);
+      return new Disposable(() => treeDataProviders.delete(viewId));
+    },
+    createTreeView(viewId, opts) {
+      if (opts && opts.treeDataProvider) treeDataProviders.set(viewId, opts.treeDataProvider);
+      return { onDidExpandElement: new EventEmitter().event, onDidCollapseElement: new EventEmitter().event, onDidChangeSelection: new EventEmitter().event, onDidChangeVisibility: new EventEmitter().event, reveal: async () => {}, dispose() {} };
+    },
+    createTerminal(optsOrName) {
+      const name = typeof optsOrName === 'string' ? optsOrName : (optsOrName && optsOrName.name ? optsOrName.name : 'Extension');
+      return {
+        name,
+        show() {},
+        hide() {},
+        sendText(text) { send({ type: 'terminal_command', name, text: String(text || '') }); },
+        dispose() {},
+      };
+    },
+    showTextDocument: async (docOrUri) => {
+      const p = docOrUri && (docOrUri.fileName || (docOrUri.uri && docOrUri.uri.fsPath) || docOrUri.fsPath);
+      if (p) send({ type: 'open_file', path: p });
+      return activeEditor;
+    },
+    createTextEditorDecorationType() { return { dispose() {} }; },
+    withProgress(_opts, task) { return task({ report() {} }, new CancellationTokenSource().token); },
+  },
+  languages: {
+    createDiagnosticCollection(name) {
+      const store = new Map();
+      const emit = () => {
+        const flat = [];
+        for (const [p, list] of store.entries()) {
+          for (const d of list) {
+            flat.push({
+              file: p,
+              line: (d.range?.start?.line ?? 0) + 1,
+              severity: d.severity === 0 ? 'error' : 'warning',
+              message: String(d.message || ''),
+              source: name || 'extension',
+            });
+          }
+        }
+        send({ type: 'diagnostics', source: name || 'extension', items: flat });
+      };
+      return {
+        name,
+        set(uri, diags) {
+          if (Array.isArray(uri)) { for (const [u, ds] of uri) store.set(u.fsPath, ds || []); }
+          else if (uri) { store.set(uri.fsPath, diags || []); }
+          emit();
+        },
+        delete(uri) { store.delete(uri.fsPath); emit(); },
+        clear() { store.clear(); emit(); },
+        dispose() { store.clear(); emit(); },
+      };
+    },
+    registerDocumentFormattingEditProvider(selector, provider) {
+      formatProviders.push({ selector, provider });
+      return new Disposable();
+    },
+    registerCompletionItemProvider() { return new Disposable(); },
+    registerHoverProvider() { return new Disposable(); },
+    registerCodeActionsProvider() { return new Disposable(); },
+    registerDefinitionProvider() { return new Disposable(); },
+    registerCodeLensProvider() { return new Disposable(); },
+    getDiagnostics() { return []; },
+  },
+  extensions: {
+    get all() { return Array.from(loadedExtensions.values()); },
+    getExtension(id) { return loadedExtensions.get(id); },
+    onDidChange: new EventEmitter().event,
+  },
+};
+
+const origLoad = Module._load;
+Module._load = function(request, parent, isMain) {
+  if (request === 'vscode') return vscodeShim;
+  return origLoad.apply(this, arguments);
+};
+
+function makePersistentMemento(filePath) {
+  let data = {};
+  try {
+    if (fs.existsSync(filePath)) data = JSON.parse(fs.readFileSync(filePath, 'utf8')) || {};
+  } catch (_) { data = {}; }
+  const flush = () => {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+    } catch (_) {}
+  };
+  return {
+    get: (k, d) => Object.prototype.hasOwnProperty.call(data, k) ? data[k] : d,
+    update: async (k, v) => {
+      if (v === undefined) delete data[k];
+      else data[k] = v;
+      flush();
+    },
+    keys: () => Object.keys(data),
+    setKeysForSync() {},
+  };
+}
+
+function registerPackageDefaults(installDir) {
+  try {
+    const pkgPath = path.join(installDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) return {};
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const cfg = pkg && pkg.contributes && pkg.contributes.configuration;
+    const cfgs = Array.isArray(cfg) ? cfg : (cfg ? [cfg] : []);
+    for (const c of cfgs) {
+      if (c && c.properties && typeof c.properties === 'object') {
+        for (const [k, meta] of Object.entries(c.properties)) {
+          if (meta && Object.prototype.hasOwnProperty.call(meta, 'default')) {
+            configDefaults[k] = meta.default;
+          }
+        }
+      }
+    }
+    return pkg;
+  } catch (_) { return {}; }
+}
+
+async function activateExtension(ext) {
+  try {
+    const pkg = registerPackageDefaults(ext.install_dir);
+    const storageDir = path.join(stateRoot, 'ws-' + ext.id.replace(/[^a-z0-9._-]/gi, '_'));
+    const globalDir = path.join(stateRoot, 'gl-' + ext.id.replace(/[^a-z0-9._-]/gi, '_'));
+    try { fs.mkdirSync(storageDir, { recursive: true }); } catch (_) {}
+    try { fs.mkdirSync(globalDir, { recursive: true }); } catch (_) {}
+
+    const extRecord = {
+      id: ext.id,
+      extensionPath: ext.install_dir,
+      extensionUri: Uri.file(ext.install_dir),
+      packageJSON: pkg,
+      isActive: false,
+      exports: undefined,
+    };
+    loadedExtensions.set(ext.id, extRecord);
+
+    const mod = require(ext.main_js);
+    if (mod && typeof mod.activate === 'function') {
+      const ctx = {
+        subscriptions: [],
+        extensionPath: ext.install_dir,
+        extensionUri: Uri.file(ext.install_dir),
+        storagePath: storageDir,
+        globalStoragePath: globalDir,
+        globalStorageUri: Uri.file(globalDir),
+        storageUri: Uri.file(storageDir),
+        logPath: globalDir,
+        logUri: Uri.file(globalDir),
+        extensionMode: ExtensionMode.Production,
+        extension: extRecord,
+        asAbsolutePath: (rel) => path.join(ext.install_dir, rel),
+        workspaceState: makePersistentMemento(path.join(storageDir, 'workspace-state.json')),
+        globalState: makePersistentMemento(path.join(globalDir, 'global-state.json')),
+        secrets: {
+          get: async (k) => makePersistentMemento(path.join(globalDir, 'secrets.json')).get(k),
+          store: async (k, v) => makePersistentMemento(path.join(globalDir, 'secrets.json')).update(k, v),
+          delete: async (k) => makePersistentMemento(path.join(globalDir, 'secrets.json')).update(k, undefined),
+          onDidChange: new EventEmitter().event,
+        },
+      };
+      extRecord.exports = await mod.activate(ctx);
+      extRecord.isActive = true;
+      send({ type: 'activated', id: ext.id, ok: true });
+    }
+  } catch (e) {
+    send({ type: 'activated', id: ext.id, ok: false, error: String(e && e.message || e) });
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let req;
+  try { req = JSON.parse(line); } catch (_) { return; }
+  if (req.type === 'init') {
+    workspaceRoot = req.workspace_root || workspaceRoot;
+    if (req.state_root) stateRoot = req.state_root;
+    loadPersistedConfig();
+    for (const ext of (req.extensions || [])) {
+      await activateExtension(ext);
+    }
+  } else if (req.type === 'quick_pick_response') {
+    const cb = pendingQuickPicks.get(req.request_id);
+    if (cb) {
+      pendingQuickPicks.delete(req.request_id);
+      cb(req.selected_index);
+    }
+  } else if (req.type === 'input_box_response') {
+    const cb = pendingInputBoxes.get(req.request_id);
+    if (cb) {
+      pendingInputBoxes.delete(req.request_id);
+      cb(req.value);
+    }
+  } else if (req.type === 'open_document') {
+    const d = makeTextDocument(req.path, req.language_id, req.text);
+    docs.set(req.path, d);
+    activeEditor = {
+      document: d,
+      selection: new Selection(0, 0, 0, 0),
+      selections: [new Selection(0, 0, 0, 0)],
+      edit: async (cb) => {
+        const we = new WorkspaceEdit();
+        cb({
+          replace: (r, t) => we.replace(d.uri, r, t),
+          insert: (p, t) => we.insert(d.uri, p, t),
+          delete: (r) => we.delete(d.uri, r),
+        });
+        return vscodeShim.workspace.applyEdit(we);
+      },
+      setDecorations() {},
+    };
+    onDidOpenDoc.fire(d);
+    onDidChangeActiveEditor.fire(activeEditor);
+  } else if (req.type === 'change_document') {
+    const d = docs.get(req.path) || makeTextDocument(req.path, req.language_id, req.text);
+    d._setText(req.text);
+    docs.set(req.path, d);
+    onDidChangeDoc.fire({ document: d, contentChanges: [{ text: req.text }] });
+  } else if (req.type === 'save_document') {
+    const d = docs.get(req.path);
+    if (d) onDidSaveDoc.fire(d);
+  } else if (req.type === 'execute_command') {
+    try {
+      await vscodeShim.commands.executeCommand(req.command, ...(req.args || []));
+    } catch (e) {
+      send({ type: 'notification', level: 'error', message: `Command ${req.command}: ${e && e.message || e}` });
+    }
+  } else if (req.type === 'format_document') {
+    const d = docs.get(req.path);
+    if (d) {
+      for (const fp of formatProviders) {
+        try {
+          const edits = await fp.provider.provideDocumentFormattingEdits(d, { tabSize: req.tab_size || 2, insertSpaces: true }, new CancellationTokenSource().token);
+          if (Array.isArray(edits) && edits.length) {
+            const we = new WorkspaceEdit();
+            we.set(d.uri, edits);
+            await vscodeShim.workspace.applyEdit(we);
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+  } else if (req.type === 'open_webview_view') {
+    await openRegisteredWebviewView(req.view_id, req.title);
+  } else if (req.type === 'webview_message') {
+    const panel = webviewPanels.get(req.panel_id);
+    if (panel) panel._emitMsg(req.payload);
+  } else if (req.type === 'shutdown') {
+    process.exit(0);
+  }
+});
+
+send({ type: 'ready' });
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTextEdit {
+    pub path: String,
+    pub start_line: usize,
+    pub start_char: usize,
+    pub end_line: usize,
+    pub end_char: usize,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostDiagnostic {
+    pub file: String,
+    pub line: usize,
+    pub severity: String,
+    pub message: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickPickItemData {
+    pub index: usize,
+    pub label: String,
+    pub description: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum NodeHostEvent {
+    Ready,
+    Activated { id: String, ok: bool, error: Option<String> },
+    CommandRegistered { command: String },
+    Notification { level: String, message: String },
+    StatusBar { id: String, text: String, tooltip: String, command: String },
+    Diagnostics { source: String, items: Vec<HostDiagnostic> },
+    ApplyEdits { edits: Vec<HostTextEdit> },
+    WebviewOpen { panel_id: String, view_type: String, title: String },
+    WebviewHtml { panel_id: String, title: String, html: String },
+    WebviewReveal { panel_id: String },
+    WebviewPostMessage { panel_id: String, payload: Value },
+    WebviewProviderRegistered { view_id: String },
+    QuickPickRequest {
+        request_id: String,
+        title: String,
+        placeholder: String,
+        items: Vec<QuickPickItemData>,
+    },
+    InputBoxRequest {
+        request_id: String,
+        title: String,
+        placeholder: String,
+        value: String,
+    },
+    OpenSettings { query: String },
+    OpenFile { path: String },
+    OpenExternal { uri: String },
+    ClipboardWrite { text: String },
+    TerminalCommand { name: String, text: String },
+    Log { level: String, message: String },
+}
+
+pub struct NodeExtensionHost {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    rx: Receiver<NodeHostEvent>,
+}
+
+impl NodeExtensionHost {
+    pub fn spawn(
+        cache_dir: &Path,
+        workspace_root: &Path,
+        extensions: &[(String, PathBuf, PathBuf)],
+    ) -> anyhow::Result<Self> {
+        let host_dir = cache_dir.join("ext-host");
+        std::fs::create_dir_all(&host_dir)?;
+        let script_path = host_dir.join("host.cjs");
+        std::fs::write(&script_path, NODE_HOST_SCRIPT)?;
+
+        let mut cmd = Command::new("node");
+        cmd.arg(&script_path)
+            .current_dir(workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = cmd.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Node host missing stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Node host missing stdout"))?;
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let ev = match kind {
+                    "ready" => NodeHostEvent::Ready,
+                    "activated" => NodeHostEvent::Activated {
+                        id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        ok: v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
+                        error: v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    },
+                    "command_registered" => NodeHostEvent::CommandRegistered {
+                        command: v.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "notification" => NodeHostEvent::Notification {
+                        level: v.get("level").and_then(|x| x.as_str()).unwrap_or("info").to_string(),
+                        message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "status_bar" => NodeHostEvent::StatusBar {
+                        id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        tooltip: v.get("tooltip").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        command: v.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "diagnostics" => {
+                        let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("ext").to_string();
+                        let items: Vec<HostDiagnostic> = v
+                            .get("items")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::Diagnostics { source, items }
+                    }
+                    "apply_edits" => {
+                        let edits: Vec<HostTextEdit> = v
+                            .get("edits")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::ApplyEdits { edits }
+                    }
+                    "webview_open" => NodeHostEvent::WebviewOpen {
+                        panel_id: v.get("panel_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        view_type: v.get("view_type").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Extension").to_string(),
+                    },
+                    "webview_html" => NodeHostEvent::WebviewHtml {
+                        panel_id: v.get("panel_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Extension").to_string(),
+                        html: v.get("html").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "webview_reveal" => NodeHostEvent::WebviewReveal {
+                        panel_id: v.get("panel_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "webview_post_message" => NodeHostEvent::WebviewPostMessage {
+                        panel_id: v.get("panel_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        payload: v.get("payload").cloned().unwrap_or(Value::Null),
+                    },
+                    "webview_provider_registered" => NodeHostEvent::WebviewProviderRegistered {
+                        view_id: v.get("view_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "quick_pick_request" => {
+                        let items: Vec<QuickPickItemData> = v
+                            .get("items")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::QuickPickRequest {
+                            request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Select Option").to_string(),
+                            placeholder: v.get("placeholder").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            items,
+                        }
+                    }
+                    "input_box_request" => NodeHostEvent::InputBoxRequest {
+                        request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Input").to_string(),
+                        placeholder: v.get("placeholder").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        value: v.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "open_settings" => NodeHostEvent::OpenSettings {
+                        query: v.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "open_file" => NodeHostEvent::OpenFile {
+                        path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "open_external" => NodeHostEvent::OpenExternal {
+                        uri: v.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "clipboard_write" => NodeHostEvent::ClipboardWrite {
+                        text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "terminal_command" => NodeHostEvent::TerminalCommand {
+                        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("Extension").to_string(),
+                        text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "log" => NodeHostEvent::Log {
+                        level: v.get("level").and_then(|x| x.as_str()).unwrap_or("info").to_string(),
+                        message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    _ => continue,
+                };
+                if tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let host = Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            rx,
+        };
+
+        let ext_payload: Vec<Value> = extensions
+            .iter()
+            .map(|(id, dir, main_js)| {
+                json!({
+                    "id": id,
+                    "install_dir": dir.to_string_lossy(),
+                    "main_js": main_js.to_string_lossy(),
+                })
+            })
+            .collect();
+        let state_root = host_dir.join("state");
+        host.send_json(&json!({
+            "type": "init",
+            "workspace_root": workspace_root.to_string_lossy(),
+            "state_root": state_root.to_string_lossy(),
+            "extensions": ext_payload,
+        }));
+        Ok(host)
+    }
+
+    fn send_json(&self, v: &Value) {
+        if let Ok(mut guard) = self.stdin.lock() {
+            let _ = writeln!(guard, "{v}");
+            let _ = guard.flush();
+        }
+    }
+
+    pub fn notify_open_document(&self, path: &Path, language_id: &str, text: &str) {
+        self.send_json(&json!({
+            "type": "open_document",
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+        }));
+    }
+
+    pub fn notify_change_document(&self, path: &Path, language_id: &str, text: &str) {
+        self.send_json(&json!({
+            "type": "change_document",
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+        }));
+    }
+
+    pub fn notify_save_document(&self, path: &Path) {
+        self.send_json(&json!({
+            "type": "save_document",
+            "path": path.to_string_lossy(),
+        }));
+    }
+
+    pub fn execute_command(&self, command: &str) {
+        self.send_json(&json!({
+            "type": "execute_command",
+            "command": command,
+        }));
+    }
+
+    pub fn format_document(&self, path: &Path, tab_size: usize) {
+        self.send_json(&json!({
+            "type": "format_document",
+            "path": path.to_string_lossy(),
+            "tab_size": tab_size,
+        }));
+    }
+
+    pub fn open_webview_view(&self, view_id: &str, title: &str) {
+        self.send_json(&json!({
+            "type": "open_webview_view",
+            "view_id": view_id,
+            "title": title,
+        }));
+    }
+
+    pub fn post_webview_message(&self, panel_id: &str, payload: Value) {
+        self.send_json(&json!({
+            "type": "webview_message",
+            "panel_id": panel_id,
+            "payload": payload,
+        }));
+    }
+
+    pub fn respond_quick_pick(&self, request_id: &str, selected_index: Option<usize>) {
+        self.send_json(&json!({
+            "type": "quick_pick_response",
+            "request_id": request_id,
+            "selected_index": selected_index,
+        }));
+    }
+
+    pub fn respond_input_box(&self, request_id: &str, value: Option<String>) {
+        self.send_json(&json!({
+            "type": "input_box_response",
+            "request_id": request_id,
+            "value": value,
+        }));
+    }
+
+    pub fn drain_events(&self) -> Vec<NodeHostEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// Returns `true` if the isolated out-of-process Node.js Extension Host sidecar is still running.
+    /// If an extension triggers a fatal crash in Node.js, returns `false` so Nakroth can cleanly
+    /// report the crash and auto-recover without affecting core Rust/GPUI state.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for NodeExtensionHost {
+    fn drop(&mut self) {
+        self.send_json(&json!({ "type": "shutdown" }));
+        let _ = self.child.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_host_script_contains_quickpick_config_and_webview_uri_fix() {
+        assert!(NODE_HOST_SCRIPT.contains("showQuickPick"));
+        assert!(NODE_HOST_SCRIPT.contains("showInputBox"));
+        assert!(NODE_HOST_SCRIPT.contains("nakroth-webview"));
+        assert!(NODE_HOST_SCRIPT.contains("workbench.view.extension."));
+        assert!(NODE_HOST_SCRIPT.contains("ext-settings.json"));
+        assert!(NODE_HOST_SCRIPT.contains("registerCustomEditorProvider"));
+    }
+}

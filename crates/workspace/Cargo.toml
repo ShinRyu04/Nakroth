@@ -1,0 +1,56 @@
+[package]
+name = "workspace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+acp_client.workspace = true
+agent_panel.workspace = true
+agent_skills.workspace = true
+anyhow.workspace = true
+chat_core.workspace = true
+chrono.workspace = true
+collab_relay.workspace = true
+computer_use.workspace = true
+editor_core.workspace = true
+editor_view.workspace = true
+explorer.workspace = true
+fleet_core.workspace = true
+flux_viewers.workspace = true
+git_ui.workspace = true
+gpui.workspace = true
+hex.workspace = true
+host.workspace = true
+i18n.workspace = true
+image.workspace = true
+keymap_core.workspace = true
+lang.workspace = true
+notify.workspace = true
+paths.workspace = true
+portable-pty.workspace = true
+power_studios.workspace = true
+regex.workspace = true
+review_view.workspace = true
+search.workspace = true
+search_ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+settings_core.workspace = true
+sha2.workspace = true
+storage.workspace = true
+sysinfo.workspace = true
+terminal_view.workspace = true
+theme_core.workspace = true
+ui.workspace = true
+uuid.workspace = true
+vsix_ext.workspace = true
+vt100.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,18 @@
+{
+  "name": "Nakroth Mobile",
+  "short_name": "Nakroth",
+  "description": "Nakroth Mobile Companion — Pure-Rust AI IDE & Terminal Cockpit",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23000000'/%3E%3Cpath d='M12 46L44 10l5 11L23 50l-11-4Z' fill='%23FFFFFF'/%3E%3Cpath d='M26 54L54 22l-3 15-14 17H26Z' fill='%2371717A'/%3E%3Ccircle cx='17' cy='18' r='4' fill='%23FFFFFF'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

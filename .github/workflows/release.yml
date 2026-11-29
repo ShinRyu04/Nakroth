@@ -1,0 +1,155 @@
+name: Release Nakroth (Windows, Linux, macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.1.5)"
+        required: false
+        default: "1.1.5"
+      target_os:
+        description: "Which OS to build (all, windows, linux, macos)"
+        required: false
+        default: "all"
+      publish_release:
+        description: "Also publish GitHub Release (to PUBLIC_RELEASE_REPO if configured, else current repo)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 (.exe + Portable .zip)
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'windows'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Build & Package Windows (.exe + .zip)
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.event.inputs.version }}") { "${{ github.event.inputs.version }}" } elseif ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}".TrimStart("v") } else { "1.0.1" }
+          .\scripts\bundle-windows.ps1 -Version $ver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nakroth-windows-x64
+          path: |
+            dist/Nakroth-Setup-*-x64.exe
+            dist/Nakroth-Windows-x64-Portable.zip
+
+  build-linux:
+    name: Linux x64 (.deb + .rpm + .AppImage)
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'linux'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GPUI & Packaging Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config clang cmake libssl-dev rpm file curl \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype6-dev libasound2-dev
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+      - name: Linux Runtime QA Gate (Tests & Parity Checks)
+        run: |
+          cargo test --release -j 2 -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p cli_shim
+      - name: Build & Package Linux (.deb + .rpm + .AppImage)
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.0.1"; fi
+          chmod +x scripts/linux/*.sh scripts/linux/nk
+          APPIMAGETOOL=/tmp/appimagetool NAKROTH_VERSION="$VER" bash scripts/linux/build-linux-packages.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nakroth-linux-x64
+          path: |
+            dist/nakroth_*_amd64.deb
+            dist/nakroth-*.x86_64.rpm
+            dist/Nakroth-*-x86_64.AppImage
+
+  build-macos:
+    name: macOS Apple Silicon (.dmg + .pkg)
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'macos'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: macOS Runtime QA Gate (Tests & Parity Checks)
+        run: |
+          cargo test --release -j 2 -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p cli_shim
+      - name: Build & Package macOS (.dmg + .pkg)
+        run: |
+          VER="${{ github.event.inputs.version }}"
+          if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.0.1"; fi
+          chmod +x scripts/macos/*.sh
+          NAKROTH_VERSION="$VER" NAKROTH_MAC_ARCH="arm64" bash scripts/macos/build-macos-packages.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nakroth-macos-arm64
+          path: |
+            dist/Nakroth-*-arm64.dmg
+            dist/Nakroth-*-arm64.pkg
+
+  publish-release:
+    name: Publish Release (Private → Public Repo Supported)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate Unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.exe *.zip *.deb *.rpm *.AppImage *.dmg *.pkg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Determine Release Tag & Target Repo
+        id: meta
+        env:
+          PUB_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            VER="${{ github.event.inputs.version }}"
+            TAG="v${VER:-1.0.1}"
+          fi
+          TARGET="${PUB_REPO:-${GITHUB_REPOSITORY}}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "repo=${TARGET}" >> "$GITHUB_OUTPUT"
+      - name: Publish Release to Target Repository
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ${{ steps.meta.outputs.repo }}
+          token: ${{ secrets.PUBLIC_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Nakroth ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.AppImage
+            release-assets/*.dmg
+            release-assets/*.pkg
+            release-assets/SHA256SUMS.txt

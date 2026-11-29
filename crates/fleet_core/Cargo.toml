@@ -1,0 +1,11 @@
+[package]
+name = "fleet_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+acp_client.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true

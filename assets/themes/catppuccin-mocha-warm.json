@@ -1,0 +1,57 @@
+{
+  "id": "catppuccin-mocha-warm",
+  "name": "Catppuccin Mocha Warm",
+  "appearance": "dark",
+  "surfaces": {
+    "bg_void": "#141218",
+    "bg_panel": "#1a1720",
+    "bg_editor": "#1e1b26",
+    "bg_elevated": "#282433",
+    "bg_popover": "#312c3f",
+    "bg_glass": "#1e1b26c8",
+    "glass_blur_radius": 18.0
+  },
+  "borders": {
+    "border_hairline": "#312c3f",
+    "border_subtle": "#413a52",
+    "border_focus": "#f38ba8",
+    "border_crimson_glow": "#f38ba855"
+  },
+  "accents": {
+    "accent_primary": "#f38ba8",
+    "accent_button": "#e64553",
+    "accent_button_hover": "#f38ba8",
+    "accent_subtle_bg": "#f38ba824",
+    "accent_secondary": "#fab387",
+    "accent_emerald": "#a6e3a1",
+    "accent_danger": "#f38ba8"
+  },
+  "text": {
+    "text_primary": "#f2e9e4",
+    "text_secondary": "#b8b0c4",
+    "text_muted": "#7b7288",
+    "text_on_accent": "#141218"
+  },
+  "syntax": {
+    "keyword": "#cba6f7",
+    "function": "#fab387",
+    "type_name": "#f9e2af",
+    "string": "#a6e3a1",
+    "number": "#eba0ac",
+    "variable": "#f2e9e4",
+    "property": "#f5c2e7",
+    "operator": "#f38ba8",
+    "macro_name": "#cba6f7",
+    "comment": "#7b7288",
+    "punctuation": "#b8b0c4",
+    "tag": "#f38ba8",
+    "attribute": "#fab387",
+    "lifetime": "#f5c2e7"
+  },
+  "ansi": [
+    "#1e1b26", "#f38ba8", "#a6e3a1", "#f9e2af",
+    "#cba6f7", "#f5c2e7", "#94e2d5", "#f2e9e4",
+    "#585268", "#f38ba8", "#a6e3a1", "#f9e2af",
+    "#cba6f7", "#f5c2e7", "#94e2d5", "#ffffff"
+  ]
+}

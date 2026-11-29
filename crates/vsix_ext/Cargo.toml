@@ -1,0 +1,12 @@
+[package]
+name = "vsix_ext"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+theme_core.workspace = true
+zip.workspace = true
