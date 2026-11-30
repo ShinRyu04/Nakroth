@@ -78,7 +78,7 @@ mod tests {
     }
 
     #[test]
-    fn context_meter_formats_necoder_ratios_and_animator_transitions() {
+    fn context_meter_formats_nakroth_ratios_and_animator_transitions() {
         let m0 = ContextMeterState::default();
         assert_eq!(m0.format_ratio_label(), "0/200k");
 

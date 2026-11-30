@@ -186,7 +186,7 @@ impl TerminalTab {
         }
     }
 
-    /// Splits the active tab up to 6 panes (Necoder/FluxCode terminal grid limit).
+    /// Splits the active tab up to 6 panes (Nakroth/FluxCode terminal grid limit).
     pub fn split_pane(&mut self, shell: ShellKind, cwd: PathBuf) -> bool {
         if self.panes.len() >= 6 {
             return false;

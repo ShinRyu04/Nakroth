@@ -641,7 +641,7 @@ impl PersistentClaudeWorker {
         cmd.env("MCP_CONNECTION_NONBLOCKING", "1");
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "nakroth");
         cmd.env_remove("NODE_OPTIONS");
-        // NeCoder preset.rs hygiene: prevent claude.ai remote connectors from injecting 100k+ tool tokens
+        // Nakroth preset.rs hygiene: prevent claude.ai remote connectors from injecting 100k+ tool tokens
         // when connectors are disabled in Settings.
         if disable_claudeai_connectors {
             cmd.env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");

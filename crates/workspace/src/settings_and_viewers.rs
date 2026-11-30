@@ -809,7 +809,7 @@ fn render_settings_general(
                 ),
         )
         .child(
-            // Exact Necoder Chat Mode settings group!
+            // Exact Nakroth Chat Mode settings group!
             v_flex()
                 .p(px(14.0))
                 .rounded(px(8.0))

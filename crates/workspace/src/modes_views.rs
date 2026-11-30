@@ -73,7 +73,7 @@ pub fn render_companion_bar_interactive(
         t.border_subtle
     };
     let fill_w = (64.0 * ratio).clamp(if meter.used_tokens > 0 { 4.0 } else { 0.0 }, 64.0);
-    // Live 15-frame GPU canvas paint_image (exact necoder MascotView path — ZERO white flash / flicker!)
+    // Live 15-frame GPU canvas paint_image (exact nakroth MascotView path — ZERO white flash / flicker!)
     let mascot_el = agent_panel::render_mascot_canvas(&ws.mascot_animator, 60.0);
     let display_label: String = if ws.mascot_animator.skin == agent_panel::idle::MascotSkin::NakrothDimensionBreaker
         && ws.mascot_animator.state == acp_client::AgentActivityState::ErrorWarning
@@ -90,7 +90,7 @@ pub fn render_companion_bar_interactive(
         }
     };
 
-    // Exact Necoder Companion Bar layout with official Chibi Hero Nakroth 15-frame RenderImage
+    // Exact Nakroth Companion Bar layout with official Chibi Hero Nakroth 15-frame RenderImage
     h_flex()
         .h(px(66.0))
         .w_full()
@@ -2214,7 +2214,7 @@ pub fn render_composer_box(
         }
     }
 
-    // 1:1 Necoder Rounded Composer Card with Prompt Queue, Permission Bar & inline @ / suggestion popover cleanly above it!
+    // 1:1 Nakroth Rounded Composer Card with Prompt Queue, Permission Bar & inline @ / suggestion popover cleanly above it!
     let mut wrapper = v_flex().w_full().p(px(10.0));
     if !ws.prompt_queue.is_empty() {
         let mut q_box = v_flex()
@@ -3275,7 +3275,7 @@ pub fn render_right_ai_panel_interactive(
         }
     }
 
-    // Exact 4 Necoder AI Header Icon Controls (Screenshots 6, 7, 8, 9):
+    // Exact 4 Nakroth AI Header Icon Controls (Screenshots 6, 7, 8, 9):
     // [Clock: Thread history] [+: New thread] [List: List view] [Expand: AI full screen Ctrl+Shift+Enter]
     let header_actions = h_flex()
         .gap(px(4.0))
@@ -6856,7 +6856,7 @@ pub fn render_project_popover(
         )
 }
 
-/// Exact Necoder `[+]` Centered Project Picker Modal (Screenshot 3: `Open or choose a recent project…`).
+/// Exact Nakroth `[+]` Centered Project Picker Modal (Screenshot 3: `Open or choose a recent project…`).
 pub fn render_rail_plus_popover(
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
@@ -7057,7 +7057,7 @@ pub fn render_rail_plus_popover(
         )
 }
 
-/// Exact Necoder Left Rail Project Badge Right-Click Context Menu (Screenshot 4):
+/// Exact Nakroth Left Rail Project Badge Right-Click Context Menu (Screenshot 4):
 /// Color swatch grid, `More colors…`, `Open in new window`, `Details…`, `Copy path`, `Copy branch name`, `Remove from rail`.
 pub fn render_rail_project_context_menu(
     ws: &NakrothRootWindow,
@@ -7791,7 +7791,7 @@ pub fn render_ssh_picker_modal(
         .child(inner_card)
 }
 
-/// Exact Necoder-style Notification History Popover (anchored under topbar Bell icon):
+/// Exact Nakroth-style Notification History Popover (anchored under topbar Bell icon):
 /// Shows AI completion ("Done: Thread ..."), failures ("Failed: ..."), extension installs, and updates.
 pub fn render_notification_history_popover(
     ws: &NakrothRootWindow,

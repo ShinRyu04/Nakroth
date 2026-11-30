@@ -3501,7 +3501,7 @@ base_url = "https://modelrouter.id/v1"
     }
 
     #[test]
-    fn formats_relative_ages_like_necoder() {
+    fn formats_relative_ages_like_nakroth() {
         let now = now_epoch_secs();
         assert_eq!(format_relative_age(now.saturating_sub(420)), "7m");
         assert_eq!(format_relative_age(now.saturating_sub(3600 * 3)), "3h");

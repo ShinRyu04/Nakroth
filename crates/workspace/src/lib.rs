@@ -436,7 +436,7 @@ pub struct NakrothRootWindow {
     pub installed_extensions: Vec<String>,
     pub active_resize: Option<(ResizeDragTarget, f32, f32)>,
 
-    // Real IDE usability state (Necoder / FluxCode / Koma full parity)
+    // Real IDE usability state (Nakroth / FluxCode / Koma full parity)
     pub recent_projects: Vec<PathBuf>,
     pub ai_threads: Vec<AgentThread>,
     pub active_thread_idx: usize,
@@ -464,7 +464,7 @@ pub struct NakrothRootWindow {
     pub fleet_news_open: bool,
     pub fleet_selected_worker: Option<usize>,
 
-    // 1:1 Necoder panel parity state (Images 1-14)
+    // 1:1 Nakroth panel parity state (Images 1-14)
     pub git_history_commits: Vec<CommitGraphNode>,
     pub threads_filter_to_check: bool,
     pub fleet_right_pane: Option<FleetRightPane>,
@@ -581,7 +581,7 @@ pub struct NakrothRootWindow {
     pub conn_fetch_in_flight: bool,
     pub conn_fetch_status: String,
 
-    // 20-Item VS Code / Necoder / FluxCode Parity Upgrades
+    // 20-Item VS Code / Nakroth / FluxCode Parity Upgrades
     pub project_color_custom: bool,
     pub settings_open: bool,
     pub standalone_page: StandalonePage,
@@ -5550,7 +5550,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             Some(std::time::Instant::now() + std::time::Duration::from_millis(3500));
     }
 
-    /// Exact `necoder` `start_celebrate`: shows Celebrate for 2400ms then auto-returns to Idle.
+    /// Exact `nakroth` `start_celebrate`: shows Celebrate for 2400ms then auto-returns to Idle.
     pub fn start_mascot_celebrate(&mut self) {
         self.mascot_agent_running = false;
         self.mascot_typing_until = None;
@@ -5560,7 +5560,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             Some(std::time::Instant::now() + std::time::Duration::from_millis(2400));
     }
 
-    /// Exact `necoder` `pending_permission` escalation: Plead -> Worry after 15s waiting.
+    /// Exact `nakroth` `pending_permission` escalation: Plead -> Worry after 15s waiting.
     pub fn start_mascot_waiting_approval(&mut self) {
         self.mascot_agent_running = false;
         self.mascot_typing_until = None;
@@ -5572,7 +5572,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn tick_animations(&mut self) -> bool {
         let now = std::time::Instant::now();
-        // Exact necoder automatic state lifecycle (no manual clicking ever required)
+        // Exact nakroth automatic state lifecycle (no manual clicking ever required)
         if let Some(since) = self.mascot_approval_since {
             if since.elapsed().as_secs() >= 15 {
                 self.mascot_animator

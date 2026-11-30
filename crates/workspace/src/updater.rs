@@ -121,7 +121,7 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
         (
             "v1.1.1",
             "2026-11-24",
-            "Consolidated Complete Edition: Necoder-grade VT100 terminal, real ISO QR mobile relay, Win32 CapsLock, smooth GPU canvas animations, and persistent CLI drivers.",
+            "Consolidated Complete Edition: Nakroth-grade VT100 terminal, real ISO QR mobile relay, Win32 CapsLock, smooth GPU canvas animations, and persistent CLI drivers.",
             vec![
                 "Full-width monospace VT100 terminal with split PTY, CLI quick-launch bar, and scrollback.",
                 "Unified 2-Pane Model Matrix with BYOK connections, Prompt Queue + Run Now steering, and stdio permission Allow/Deny.",

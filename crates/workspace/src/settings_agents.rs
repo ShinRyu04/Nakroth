@@ -1,4 +1,4 @@
-//! Necoder-parity Settings pages for:
+//! Nakroth-parity Settings pages for:
 //! 1. `AI Agents` (colored official agent brand logos, emerald pill toggle switches, Recheck,
 //!    Show other AI agents, Default permissions, real scanned SKILL.md list).
 //! 2. `Connections` + `Add connection` modal (colored AI provider logos, templates: GLM Z.ai,
@@ -15,7 +15,7 @@ use ui::{h_flex, v_flex};
 
 use crate::{InputTarget, NakrothRootWindow};
 
-/// Real emerald pill toggle switch matching Necoder Settings switches.
+/// Real emerald pill toggle switch matching Nakroth Settings switches.
 pub fn render_pill_toggle(on: bool, track_off: Rgba) -> Div {
     let track_bg = if on { rgba(0x10b981ff) } else { track_off };
     h_flex()

@@ -5,7 +5,7 @@ use gpui::{prelude::*, px, svg, Context, Div, MouseButton, Rgba};
 use theme_core::WorkspaceMode;
 use ui::{h_flex, v_flex};
 
-/// Ultra-clean Necoder-style 44px Left Rail:
+/// Ultra-clean Nakroth-style 44px Left Rail:
 /// Top `[+]` Open Project/Folder button, bottom 12 crisp monochrome outline SVG icons
 /// (active icon glows pure Crimson/Project color with zero noisy borders).
 pub fn render_left_rail(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
@@ -165,7 +165,7 @@ pub fn render_left_rail(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
         bottom_icons = bottom_icons.child(btn);
     }
 
-    // Top project monogram switcher badges (generous Necoder spacing between badges and [+])
+    // Top project monogram switcher badges (generous Nakroth spacing between badges and [+])
     let mut top_projects = v_flex().items_center().gap(px(12.0));
     for (p_idx, proj) in ws.recent_projects.iter().take(6).enumerate() {
         let proj_str = proj.to_string_lossy().into_owned();
@@ -247,7 +247,7 @@ pub fn render_left_rail(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
         .pt(px(14.0))
         .child(top_projects.flex_shrink_0())
         .child(
-            // Clean Necoder [+] Open Project Picker Modal button with clear vertical breathing gap
+            // Clean Nakroth [+] Open Project Picker Modal button with clear vertical breathing gap
             h_flex()
                 .flex_shrink_0()
                 .mt(px(14.0))

@@ -5304,7 +5304,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 pane
             };
 
-            // Necoder-style CLI quick-launcher bar inside terminal (1-click launch claude/omp/opencode/agy/codex or restart shell)
+            // Nakroth-style CLI quick-launcher bar inside terminal (1-click launch claude/omp/opencode/agy/codex or restart shell)
             let cli_chip = |lbl: &'static str, cmd: &'static str, cx: &mut Context<NakrothRootWindow>| {
                 div()
                     .px(px(7.0))

@@ -133,7 +133,7 @@ pub fn slice_horizontal_strip_file(path: &Path, expected_frames: Option<u32>) ->
 }
 
 /// Builds ONE multi-frame `Arc<gpui::RenderImage>` holding all frames of a horizontal PNG strip
-/// (exact `necoder` `load_mascot_atlas` pattern: 1 stable GPU ImageId, 0 flicker, 0 white flash).
+/// (exact `nakroth` `load_mascot_atlas` pattern: 1 stable GPU ImageId, 0 flicker, 0 white flash).
 pub fn load_mascot_atlas_bytes(
     png_bytes: &[u8],
     expected_frames: Option<u32>,
@@ -313,7 +313,7 @@ impl MascotAnimator {
     }
 
     /// Returns the multi-frame `Arc<gpui::RenderImage>` atlas and active frame index
-    /// (exact `necoder` `window.paint_image` pattern — ZERO white flash / texture churn!).
+    /// (exact `nakroth` `window.paint_image` pattern — ZERO white flash / texture churn!).
     pub fn current_atlas_and_frame(&self) -> Option<(Arc<RenderImage>, usize)> {
         let (atlas, count) = MascotRenderAtlas::global().atlas_for(self.skin, self.state)?;
         if *count == 0 {
@@ -352,7 +352,7 @@ impl MascotAnimator {
     }
 }
 
-/// Renders the animated Hero Nakroth mascot using `necoder`'s exact GPU `canvas` + `window.paint_image`
+/// Renders the animated Hero Nakroth mascot using `nakroth`'s exact GPU `canvas` + `window.paint_image`
 /// multi-frame `RenderImage` path (1 stable GPU texture per strip, 0 flicker, 0 white flash!).
 pub fn render_mascot_canvas(animator: &MascotAnimator, height: f32) -> Div {
     let width = if animator.skin == MascotSkin::NakrothAbyssalEmblem {

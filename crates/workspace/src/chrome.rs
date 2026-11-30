@@ -77,7 +77,7 @@ fn restore_maximized_window() {
 #[cfg(not(windows))]
 fn restore_maximized_window() {}
 
-/// Necoder-inspired 38px Project-Color Tinted Frameless Topbar with crisp vector SVG icons,
+/// Nakroth-inspired 38px Project-Color Tinted Frameless Topbar with crisp vector SVG icons,
 /// clean segmented mode pill, middle drag spacer, and native Windows 11 caption controls.
 pub fn render_topbar(
     ws: &NakrothRootWindow,
