@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a crash, freeze, UI glitch, or unexpected behavior in Nakroth
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **Nakroth**! Please fill out the fields below so we can reproduce and fix it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: Nakroth Version
+      placeholder: "e.g. v1.1.7"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10 (x64)
+        - Linux (x64 - .deb / .rpm / .AppImage)
+        - macOS (Apple Silicon - .dmg / .pkg)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Editor / IntelliSense / Ghost Text
+        - Fleet Mode (Ctrl+2)
+        - Chat Mode (Ctrl+3)
+        - Creator Mode (Ctrl+4)
+        - AI Agent CLI / BYOK / Context Meter
+        - Extensions / Node Extension Host
+        - Terminal / ConPTY / Run & Build
+        - Computer Use
+        - Installer / Updater
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Nakroth...
+        2. Click / run...
+        3. Observe...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots
+      description: Paste relevant lines from `%APPDATA%\Nakroth\logs\` (Windows) or `~/.config/nakroth/logs/` (Linux/macOS), or attach screenshots.
