@@ -7,7 +7,7 @@ set -euo pipefail
 #   2. dist/Nakroth-<version>-<arch>.pkg   (Installer wizard + CLI symlinks /usr/local/bin/{nakroth,nk})
 #   3. dist/SHA256SUMS-macos.txt
 
-VERSION="${NAKROTH_VERSION:-1.1.5}"
+VERSION="${NAKROTH_VERSION:-1.1.6}"
 ARCH_LABEL="${NAKROTH_MAC_ARCH:-arm64}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"

@@ -153,6 +153,31 @@ impl StateDb {
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS fleet_task_spaces (
+                project_path TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS fleet_task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_path TEXT NOT NULL,
+                task_id TEXT,
+                actor TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS fleet_captain_proposals (
+                id TEXT PRIMARY KEY,
+                project_path TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                rows_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )
         .context("failed to initialize Nakroth sqlite schema")?;
@@ -271,6 +296,111 @@ impl StateDb {
             .collect();
         Ok(rows)
     }
+
+    pub fn save_fleet_state_json(&self, project_path: &str, state_json: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO fleet_task_spaces (project_path, state_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_path) DO UPDATE SET
+               state_json = excluded.state_json,
+               updated_at = excluded.updated_at",
+            params![project_path, state_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_fleet_state_json(&self, project_path: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let val = conn
+            .query_row(
+                "SELECT state_json FROM fleet_task_spaces WHERE project_path = ?1",
+                params![project_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn append_fleet_task_event(
+        &self,
+        project_path: &str,
+        task_id: Option<&str>,
+        actor: &str,
+        kind: &str,
+        summary: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().format("%H:%M:%S").to_string();
+        conn.execute(
+            "INSERT INTO fleet_task_events (project_path, task_id, actor, kind, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project_path, task_id, actor, kind, summary, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_fleet_task_events(
+        &self,
+        project_path: &str,
+        limit: usize,
+    ) -> Result<Vec<FleetTaskEventRow>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, actor, kind, summary, created_at
+             FROM fleet_task_events
+             WHERE project_path = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let mut rows: Vec<FleetTaskEventRow> = stmt
+            .query_map(params![project_path, limit as i64], |row| {
+                Ok(FleetTaskEventRow {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    actor: row.get(2)?,
+                    kind: row.get(3)?,
+                    summary: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn save_fleet_proposal(
+        &self,
+        id: &str,
+        project_path: &str,
+        goal: &str,
+        rows_json: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO fleet_captain_proposals (id, project_path, goal, rows_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               goal = excluded.goal,
+               rows_json = excluded.rows_json,
+               updated_at = excluded.updated_at",
+            params![id, project_path, goal, rows_json, now],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FleetTaskEventRow {
+    pub id: i64,
+    pub task_id: Option<String>,
+    pub actor: String,
+    pub kind: String,
+    pub summary: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -379,5 +509,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn persists_fleet_task_spaces_events_and_captain_proposals() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("nakroth-fleet-ledger-{nanos}"));
+        let db = StateDb::open(&tmp.join("state.sqlite")).expect("db open");
+
+        db.save_fleet_state_json(r"D:\Repo", r#"{"tasks":["t1"]}"#)
+            .unwrap();
+        assert_eq!(
+            db.load_fleet_state_json(r"D:\Repo").unwrap().as_deref(),
+            Some(r#"{"tasks":["t1"]}"#)
+        );
+
+        db.append_fleet_task_event(r"D:\Repo", Some("task-1"), "Radar", "conflict_radar", "Clean")
+            .unwrap();
+        db.append_fleet_task_event(r"D:\Repo", Some("task-1"), "User", "integrated", "Merged")
+            .unwrap();
+        let evs = db.list_fleet_task_events(r"D:\Repo", 10).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].kind, "conflict_radar");
+        assert_eq!(evs[1].kind, "integrated");
+
+        db.save_fleet_proposal("prop-1", r"D:\Repo", "Ship Fleet", r#"[{"title":"A"}]"#)
+            .unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

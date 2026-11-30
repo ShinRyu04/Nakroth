@@ -1105,6 +1105,24 @@ enum AgyTransportMode {
 /// Primary transport: persistent `agy acp --stdio` JSON-RPC 2.0 (~3s warm boot, live `session/set_model`,
 /// graceful `session/cancel`, real `agent_thought_chunk` streaming, zero `--effort` conflicts).
 /// Automatic fallback: `--print= --input-format stream-json --output-format stream-json` for legacy `agy`.
+/// Loads enabled workspace `.mcp.json` stdio MCP server entries formatted for ACP `session/new`.
+fn load_workspace_acp_mcp_servers(cwd: &str) -> Vec<serde_json::Value> {
+    let broker = agent_skills::mcp::McpClientBroker::load_workspace_mcp_json(Path::new(cwd));
+    broker
+        .servers
+        .into_iter()
+        .filter(|s| s.enabled && !s.command.trim().is_empty())
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "command": s.command,
+                "args": s.args,
+                "env": []
+            })
+        })
+        .collect()
+}
+
 pub struct PersistentAgyWorker {
     child: Child,
     _tree_guard: Option<ProcessTreeGuard>,
@@ -1214,6 +1232,8 @@ impl PersistentAgyWorker {
             .map(str::to_string);
         let had_resume = resume_sid_owned.is_some();
         let cwd_for_fallback = cwd_resolved.clone();
+        let mcp_servers_acp = load_workspace_acp_mcp_servers(&cwd_resolved);
+        let mcp_servers_fallback = mcp_servers_acp.clone();
 
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -1279,7 +1299,7 @@ impl PersistentAgyWorker {
                                             "method": "session/new",
                                             "params": {
                                                 "cwd": cwd_for_fallback,
-                                                "mcpServers": []
+                                                "mcpServers": mcp_servers_fallback
                                             }
                                         })
                                         .to_string()
@@ -1370,7 +1390,7 @@ impl PersistentAgyWorker {
                 "params": {
                     "sessionId": sid,
                     "cwd": cwd_resolved,
-                    "mcpServers": []
+                    "mcpServers": mcp_servers_acp
                 }
             })
             .to_string()
@@ -1382,7 +1402,7 @@ impl PersistentAgyWorker {
                 "method": "session/new",
                 "params": {
                     "cwd": cwd_resolved,
-                    "mcpServers": []
+                    "mcpServers": mcp_servers_acp
                 }
             })
             .to_string()
@@ -2238,6 +2258,8 @@ impl PersistentProtocolWorker {
         let resume_sid_for_load = resume_sid.clone();
         let had_resume = resume_sid.is_some();
         let cwd_for_fallback = cwd_resolved.clone();
+        let mcp_servers_oc = load_workspace_acp_mcp_servers(&cwd_resolved);
+        let mcp_servers_oc_fallback = mcp_servers_oc.clone();
 
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -2294,7 +2316,7 @@ impl PersistentProtocolWorker {
                                     "method": "session/new",
                                     "params": {
                                         "cwd": cwd_for_fallback,
-                                        "mcpServers": []
+                                        "mcpServers": mcp_servers_oc_fallback
                                     }
                                 })
                                 .to_string()
@@ -2367,7 +2389,7 @@ impl PersistentProtocolWorker {
                 "params": {
                     "sessionId": sid,
                     "cwd": cwd_resolved,
-                    "mcpServers": []
+                    "mcpServers": mcp_servers_oc
                 }
             })
             .to_string()
@@ -2379,7 +2401,7 @@ impl PersistentProtocolWorker {
                 "method": "session/new",
                 "params": {
                     "cwd": cwd_resolved,
-                    "mcpServers": []
+                    "mcpServers": mcp_servers_oc
                 }
             })
             .to_string()
@@ -2882,6 +2904,9 @@ impl PersistentProtocolWorker {
             // Replace positional prompt with `-` and deliver the exact UTF-8 prompt via piped stdin
             // so Windows `cmd.exe /C codex.CMD` never mangles newlines, quotes, `&`, `|`, or long context.
             if args.pop().is_some() {
+                if self.autopilot || computer_use::is_global_computer_use_allowed() {
+                    args.push("--full-auto".into());
+                }
                 if let Some(ref eff) = self.effort {
                     args.push("-c".into());
                     args.push(format!("model_reasoning_effort=\"{eff}\""));
@@ -2893,6 +2918,10 @@ impl PersistentProtocolWorker {
                 args.push("--auto".into());
                 args.push(last);
             }
+        } else if self.protocol == PersistentCliProtocol::GeminiStreamJson && self.autopilot {
+            args.insert(0, "--yolo".into());
+        } else if self.protocol == PersistentCliProtocol::CursorStreamJson && self.autopilot {
+            args.insert(0, "--force".into());
         }
         cmd.args(&args);
         if !self.cwd.trim().is_empty() && Path::new(&self.cwd).is_dir() {
@@ -3267,27 +3296,58 @@ impl FleetWorkerRunner {
         cwd: String,
         prompt: String,
     ) {
+        self.spawn_cli_worker_with_env(task_id, bin_path, cwd, prompt, None, &[]);
+    }
+
+    /// Spawns a background CLI worker supporting ALL Nakroth CLI agents, optional model flag,
+    /// and custom connection environment overrides.
+    pub fn spawn_cli_worker_with_env(
+        &mut self,
+        task_id: String,
+        bin_path: PathBuf,
+        cwd: String,
+        prompt: String,
+        model: Option<&str>,
+        extra_env: &[(String, String)],
+    ) {
         if self.workers.contains_key(&task_id) {
             self.kill_worker(&task_id);
         }
 
         let mut cmd = build_cli_command(&bin_path);
+        for (k, v) in extra_env {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                cmd.env(k, v);
+            }
+        }
         let stem = bin_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let clean_model = model.map(str::trim).filter(|m| !m.is_empty());
 
         match stem.as_str() {
             "codex" => {
-                cmd.args(["exec", &prompt]);
+                cmd.arg("exec");
+                if let Some(m) = clean_model {
+                    cmd.args(["-m", m]);
+                }
+                cmd.args(["--full-auto", &prompt]);
             }
             "opencode" => {
-                cmd.args(["run", &prompt]);
+                cmd.arg("run");
+                if let Some(m) = clean_model {
+                    cmd.args(["-m", m]);
+                }
+                cmd.arg(&prompt);
             }
             "claude" => {
-                cmd.args(["-p", &prompt]);
-                // Enforce safe Fleet worker tool boundaries (Item #23)
+                if let Some(m) = clean_model {
+                    cmd.args(["--model", m]);
+                }
+                cmd.args(["-p", &prompt, "--permission-mode", "acceptEdits"]);
+                // Enforce safe Fleet worker tool boundaries
                 let policy = crate::v113_daemon_acp::FleetWorkerPolicy {
                     worker_id: task_id.clone(),
                     role: "worker".into(),
@@ -3300,6 +3360,46 @@ impl FleetWorkerRunner {
                 if !policy_flags.is_empty() {
                     cmd.args(policy_flags);
                 }
+            }
+            "gemini" => {
+                if let Some(m) = clean_model {
+                    cmd.args(["-m", m]);
+                }
+                cmd.args(["--yolo", "-p", &prompt]);
+            }
+            "agy" => {
+                if let Some(m) = clean_model {
+                    cmd.args(["--model", m]);
+                }
+                cmd.args(["-p", &prompt]);
+            }
+            "hermes" => {
+                cmd.arg("--cli");
+                if let Some(m) = clean_model {
+                    cmd.args(["-m", m]);
+                }
+                cmd.args(["-z", &prompt]);
+            }
+            "goose" => {
+                cmd.args(["run", "--text", &prompt]);
+            }
+            "aider" => {
+                if let Some(m) = clean_model {
+                    cmd.args(["--model", m]);
+                }
+                cmd.args(["--yes", "--no-auto-commits", "--message", &prompt]);
+            }
+            "cursor-agent" | "cursor" => {
+                cmd.args(["--force", "-p", &prompt]);
+            }
+            "qwen" | "kimi" | "grok" | "omp" | "pi" => {
+                if let Some(m) = clean_model {
+                    cmd.args(["-m", m]);
+                }
+                cmd.args(["-p", &prompt]);
+            }
+            "gh" => {
+                cmd.args(["copilot", "suggest", "-t", "shell", &prompt]);
             }
             _ => {
                 cmd.args(["-p", &prompt]);
@@ -3406,6 +3506,152 @@ impl FleetWorkerRunner {
             events.push(ev);
         }
         events
+    }
+
+    /// Spawns an HTTP BYOK Fleet worker (OpenAI-compatible / Anthropic / Gemini) when no CLI binary is installed.
+    pub fn spawn_byok_http_worker(
+        &mut self,
+        task_id: String,
+        base_url: String,
+        api_key: String,
+        model: String,
+        api_format: String,
+        cwd: String,
+        prompt: String,
+    ) {
+        if self.workers.contains_key(&task_id) {
+            self.kill_worker(&task_id);
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let base = base_url.trim().trim_end_matches('/');
+            let fmt = api_format.to_ascii_lowercase();
+            let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+            let (url, body) = if fmt.contains("anthropic") {
+                let u = if base.ends_with("/messages") {
+                    base.to_string()
+                } else {
+                    format!("{base}/messages")
+                };
+                let b = serde_json::json!({
+                    "model": model,
+                    "max_tokens": 4096,
+                    "messages": [{ "role": "user", "content": format!("Worktree CWD: {cwd}\n\n{prompt}") }]
+                });
+                (u, b.to_string())
+            } else {
+                let u = if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else {
+                    format!("{base}/chat/completions")
+                };
+                let b = serde_json::json!({
+                    "model": model,
+                    "messages": [
+                        { "role": "system", "content": format!("You are a Nakroth Fleet worker operating inside isolated worktree `{cwd}`. Provide concise, actionable engineering results.") },
+                        { "role": "user", "content": prompt }
+                    ]
+                });
+                (u, b.to_string())
+            };
+            let mut cmd = Command::new(curl_bin);
+            cmd.args([
+                "-sS",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "180",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+            ]);
+            if !api_key.trim().is_empty() {
+                if fmt.contains("anthropic") {
+                    cmd.args([
+                        "-H",
+                        &format!("x-api-key: {}", api_key.trim()),
+                        "-H",
+                        "anthropic-version: 2023-06-01",
+                    ]);
+                } else {
+                    cmd.args(["-H", &format!("Authorization: Bearer {}", api_key.trim())]);
+                }
+            }
+            cmd.args(["--data-binary", "@-", &url])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(body.as_bytes());
+                    }
+                    match child.wait_with_output() {
+                        Ok(out) => {
+                            let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+                            let text = serde_json::from_str::<serde_json::Value>(&raw)
+                                .ok()
+                                .and_then(|v| {
+                                    v.pointer("/choices/0/message/content")
+                                        .and_then(|c| c.as_str())
+                                        .or_else(|| {
+                                            v.pointer("/content/0/text").and_then(|c| c.as_str())
+                                        })
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| {
+                                    if raw.trim().is_empty() {
+                                        String::from_utf8_lossy(&out.stderr).into_owned()
+                                    } else {
+                                        raw
+                                    }
+                                });
+                            for line in text.lines() {
+                                let _ = tx.send(FleetWorkerEvent::OutputLine {
+                                    task_id: task_id.clone(),
+                                    line: line.to_string(),
+                                });
+                            }
+                            let code = if out.status.success() {
+                                0
+                            } else {
+                                out.status.code().unwrap_or(-1)
+                            };
+                            let _ = tx.send(FleetWorkerEvent::Finished {
+                                task_id,
+                                exit_code: code,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(FleetWorkerEvent::OutputLine {
+                                task_id: task_id.clone(),
+                                line: format!("[fleet-byok] request error: {e}"),
+                            });
+                            let _ = tx.send(FleetWorkerEvent::Finished {
+                                task_id,
+                                exit_code: -1,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(FleetWorkerEvent::OutputLine {
+                        task_id: task_id.clone(),
+                        line: format!("[fleet-byok] curl spawn failed: {e}"),
+                    });
+                    let _ = tx.send(FleetWorkerEvent::Finished {
+                        task_id,
+                        exit_code: -1,
+                    });
+                }
+            }
+        });
     }
 
     pub fn kill_worker(&mut self, task_id: &str) {
@@ -3904,80 +4150,8 @@ fn execute_byok_todo_add(call: &ParsedToolCall) -> ByokToolResult {
 }
 
 fn execute_byok_computer_use(call: &ParsedToolCall) -> ByokToolResult {
-    let body = call.body.trim();
-    let res: anyhow::Result<String> = match call.name.as_str() {
-        "computer_screenshot" => {
-            let dest = paths::app_data_dir()
-                .join("captures")
-                .join("desktop-latest.bmp");
-            computer_use::capture_desktop_screenshot(&dest)
-                .map(|(w, h, p)| format!("Captured desktop screenshot ({w}x{h}) saved to {p}"))
-        }
-        "computer_window_screenshot" => {
-            let dest = paths::app_data_dir()
-                .join("captures")
-                .join("window-latest.bmp");
-            computer_use::capture_window_screenshot(body, &dest)
-                .map(|(w, h, p)| format!("Captured window `{body}` ({w}x{h}) saved to {p}"))
-        }
-        "computer_launch" => computer_use::launch_desktop_target(body),
-        "computer_windows" => computer_use::list_desktop_windows().map(|wins| {
-            wins.into_iter()
-                .take(30)
-                .map(|w| format!("[{}] {}", w.hwnd, w.title))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }),
-        "computer_focus" => computer_use::focus_window_by_title(body),
-        "computer_manage_window" => {
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            let title = parts.first().copied().unwrap_or("");
-            let act = parts.get(1).copied().unwrap_or("restore");
-            let rect = if parts.len() >= 6 {
-                Some((
-                    parts[2].parse().unwrap_or(0),
-                    parts[3].parse().unwrap_or(0),
-                    parts[4].parse().unwrap_or(900),
-                    parts[5].parse().unwrap_or(650),
-                ))
-            } else {
-                None
-            };
-            computer_use::manage_window(title, act, rect)
-        }
-        "computer_click" => {
-            let parts: Vec<&str> = body.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
-            let x = parts.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let y = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let btn = parts.get(2).copied().unwrap_or("left");
-            computer_use::click_desktop(x, y, btn)
-        }
-        "computer_drag" => {
-            let parts: Vec<&str> = body.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
-            let x1 = parts.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let y1 = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let x2 = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            let y2 = parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-            computer_use::drag_desktop(x1, y1, x2, y2)
-        }
-        "computer_type" => computer_use::type_desktop_text(body),
-        "computer_key" => computer_use::press_desktop_key(body),
-        "computer_scroll" => {
-            let delta = body.parse::<i32>().unwrap_or(-3);
-            computer_use::scroll_desktop(delta)
-        }
-        "computer_clipboard_read" => computer_use::clipboard_read(),
-        "computer_clipboard_write" => computer_use::clipboard_write(body),
-        "computer_screen_info" => computer_use::get_cursor_and_screen_info().map(|i| {
-            format!(
-                "Screen {}x{}, Cursor ({}, {}), Foreground: `{}`",
-                i.screen_width, i.screen_height, i.cursor_x, i.cursor_y, i.foreground_title
-            )
-        }),
-        "computer_processes" => computer_use::list_processes().map(|ps| ps.into_iter().take(60).collect::<Vec<_>>().join(", ")),
-        "computer_wait" => computer_use::wait_ms(body.parse::<u64>().unwrap_or(500)),
-        other => Err(anyhow::anyhow!("unknown computer_use tool `{other}`")),
-    };
+    let capture_dir = paths::app_data_dir().join("captures");
+    let res = computer_use::dispatch_tool_call(&call.name, call.body.trim(), &capture_dir);
     match res {
         Ok(out) => ByokToolResult {
             tool_name: call.name.clone(),
@@ -3985,12 +4159,20 @@ fn execute_byok_computer_use(call: &ParsedToolCall) -> ByokToolResult {
             output: out,
             added_todos: Vec::new(),
         },
-        Err(e) => ByokToolResult {
-            tool_name: call.name.clone(),
-            summary: format!("{} blocked/failed", call.name),
-            output: format!("error: {e}"),
-            added_todos: Vec::new(),
-        },
+        Err(e) => {
+            let msg = e.to_string();
+            let prefix = if msg.starts_with("Blocked:") {
+                "Blocked"
+            } else {
+                "Error"
+            };
+            ByokToolResult {
+                tool_name: call.name.clone(),
+                summary: format!("{prefix}: {} — {}", call.name, msg.chars().take(70).collect::<String>()),
+                output: msg,
+                added_todos: Vec::new(),
+            }
+        }
     }
 }
 

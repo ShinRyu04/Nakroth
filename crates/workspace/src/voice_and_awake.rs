@@ -225,6 +225,35 @@ pub fn build_windows_toast_xml(title: &str, body: &str) -> String {
     )
 }
 
+/// Returns `Some(true)` if the current process owns the active OS foreground window,
+/// `Some(false)` when minimized or another application is focused (even when GPUI pauses `render()`).
+pub fn is_current_process_foreground() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> *mut core::ffi::c_void;
+            fn GetWindowThreadProcessId(
+                hwnd: *mut core::ffi::c_void,
+                lpdw_process_id: *mut u32,
+            ) -> u32;
+        }
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return Some(false);
+            }
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut fg_pid);
+            Some(fg_pid == std::process::id())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Fires a real native OS desktop notification asynchronously on a background thread
 /// (Windows 10/11 WinRT Action Center Toast, macOS Notification Center, Linux `notify-send`).
 /// Never blocks the GPUI UI thread and never flashes a console window.
@@ -238,12 +267,15 @@ pub fn fire_os_toast_notification(title: &str, body: &str) {
             let xml = build_windows_toast_xml(&title_owned, &body_owned);
             let ps_xml = xml.replace('\'', "''");
             let script = format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+                "$aumid = 'Nakroth'; \
+                 $reg = 'HKCU:\\Software\\Classes\\AppUserModelId\\' + $aumid; \
+                 if (-not (Test-Path $reg)) {{ New-Item -Path $reg -Force | Out-Null; New-ItemProperty -Path $reg -Name 'DisplayName' -Value 'Nakroth' -PropertyType String -Force | Out-Null }}; \
+                 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
                  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
                  $doc = New-Object Windows.Data.Xml.Dom.XmlDocument; \
                  $doc.LoadXml('{ps_xml}'); \
                  $toast = [Windows.UI.Notifications.ToastNotification]::new($doc); \
-                 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Nakroth'); \
+                 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid); \
                  $notifier.Show($toast)"
             );
             let _ = std::process::Command::new("powershell.exe")

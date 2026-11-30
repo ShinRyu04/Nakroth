@@ -1,4 +1,5 @@
 pub mod formation;
+pub mod git_ops;
 pub mod sdlc;
 
 use acp_client::{AgentActivityState, AgentProviderKind};
@@ -30,6 +31,155 @@ pub enum WorkerStatus {
     Waiting,
     Done,
     Idle,
+}
+
+/// Real Fleet task lifecycle state machine (1 Task = 1 Branch = 1 Worktree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TaskPhase {
+    #[default]
+    Planned,
+    Working,
+    Blocked,
+    ReviewReady,
+    MergeReady,
+    Integrating,
+    Integrated,
+    ChangesRequested,
+    Failed,
+}
+
+impl TaskPhase {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TaskPhase::Planned => "Planned",
+            TaskPhase::Working => "Working",
+            TaskPhase::Blocked => "Blocked",
+            TaskPhase::ReviewReady => "Review Ready",
+            TaskPhase::MergeReady => "Merge Ready",
+            TaskPhase::Integrating => "Integrating",
+            TaskPhase::Integrated => "Integrated",
+            TaskPhase::ChangesRequested => "Fix Requested",
+            TaskPhase::Failed => "Failed",
+        }
+    }
+
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            TaskPhase::Planned => "○",
+            TaskPhase::Working => "●",
+            TaskPhase::Blocked => "▲",
+            TaskPhase::ReviewReady => "◆",
+            TaskPhase::MergeReady => "✓",
+            TaskPhase::Integrating => "⟳",
+            TaskPhase::Integrated => "✔",
+            TaskPhase::ChangesRequested => "↺",
+            TaskPhase::Failed => "✕",
+        }
+    }
+
+    /// Single context-aware primary Next Action label for a task card.
+    pub fn next_action_label(&self, radar: &RadarStatus) -> &'static str {
+        match self {
+            TaskPhase::Planned => "Run Worker",
+            TaskPhase::Working => "Stop",
+            TaskPhase::Blocked => "Resume",
+            TaskPhase::ReviewReady => match radar {
+                RadarStatus::Clean => "Integrate → main",
+                RadarStatus::Conflicts(_) => "Ask Fix Conflicts",
+                RadarStatus::Unchecked | RadarStatus::Error(_) => "Check Radar",
+            },
+            TaskPhase::MergeReady => match radar {
+                RadarStatus::Conflicts(_) => "Ask Fix Conflicts",
+                _ => "Integrate → main",
+            },
+            TaskPhase::Integrating => "Integrating…",
+            TaskPhase::Integrated => "Clean Worktree",
+            TaskPhase::ChangesRequested => "Run Fix",
+            TaskPhase::Failed => "Retry",
+        }
+    }
+}
+
+/// Read-only Conflict Radar status (`git merge-tree --write-tree`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RadarStatus {
+    #[default]
+    Unchecked,
+    Clean,
+    Conflicts(Vec<String>),
+    Error(String),
+}
+
+impl RadarStatus {
+    pub fn short_badge(&self) -> String {
+        match self {
+            RadarStatus::Unchecked => "Radar —".to_string(),
+            RadarStatus::Clean => "Radar ✓".to_string(),
+            RadarStatus::Conflicts(files) => format!("Radar ✗ ({})", files.len()),
+            RadarStatus::Error(_) => "Radar !".to_string(),
+        }
+    }
+}
+
+/// Per-task toggleable side pane inside each pinned Stage Card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FleetSidePane {
+    Changes,
+    Terminal,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProposalRowStatus {
+    #[default]
+    Pending,
+    Running,
+    Approved,
+    Rejected,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptainProposalRow {
+    pub id: String,
+    pub title: String,
+    pub agent_key: String,
+    pub branch_slug: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub status: ProposalRowStatus,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptainProposal {
+    pub id: String,
+    pub goal: String,
+    pub created_at: String,
+    pub rows: Vec<CaptainProposalRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskChatEntry {
+    pub role: String, // "user" | "agent" | "system"
+    pub timestamp: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionItem {
+    pub task_id: String,
+    pub title: String,
+    pub branch_name: String,
+    pub phase: TaskPhase,
+    pub radar: RadarStatus,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+    pub summary: String,
+    pub priority: u8, // 0=Blocked, 1=Failed, 2=ReviewReady/MergeReady, 3=UnreadDone
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -73,6 +223,28 @@ pub struct FleetTaskNode {
     pub max_tokens: u64,
     #[serde(default)]
     pub last_output_preview: String,
+    #[serde(default)]
+    pub phase: TaskPhase,
+    #[serde(default)]
+    pub radar: RadarStatus,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub agent_key: String,
+    #[serde(default)]
+    pub unread_done: bool,
+    #[serde(default)]
+    pub side_pane: Option<FleetSidePane>,
+    #[serde(default)]
+    pub output_lines: Vec<String>,
+    #[serde(default)]
+    pub chat_log: Vec<TaskChatEntry>,
+    #[serde(default)]
+    pub changed_files: Vec<(String, usize, usize)>,
+    #[serde(default)]
+    pub diff_preview: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 fn default_fleet_max_tokens() -> u64 {
@@ -109,6 +281,14 @@ pub struct FleetState {
     pub expanded_task_idx: Option<usize>,
     #[serde(default)]
     pub activity_feed: Vec<FleetActivityEntry>,
+    #[serde(default)]
+    pub pinned_task_ids: Vec<String>,
+    #[serde(default)]
+    pub proposals: Vec<CaptainProposal>,
+    #[serde(default)]
+    pub captain_last_directive: String,
+    #[serde(default)]
+    pub captain_used_tokens: u64,
 }
 
 impl FleetState {
@@ -119,7 +299,7 @@ impl FleetState {
             captain_appointed: None,
             active_tab: FleetTabKind::Formation,
             layout: FleetFormationLayout::Fan,
-            split_columns: 3,
+            split_columns: 2,
             tasks: Vec::new(),
             decision_log: Vec::new(),
             branched_today: 0,
@@ -128,6 +308,10 @@ impl FleetState {
             selected_task_idx: 0,
             expanded_task_idx: None,
             activity_feed: Vec::new(),
+            pinned_task_ids: Vec::new(),
+            proposals: Vec::new(),
+            captain_last_directive: String::new(),
+            captain_used_tokens: 0,
         }
     }
 
@@ -142,6 +326,13 @@ impl FleetState {
     }
 
     pub fn adopt_worktree(&mut self, path: PathBuf, branch: &str) -> String {
+        if let Some(existing) = self
+            .tasks
+            .iter()
+            .find(|t| t.worktree_path == path || t.branch_name == branch)
+        {
+            return existing.id.clone();
+        }
         let idx = self.tasks.len();
         let id = format!("wt-{}", idx + 1);
         let title = path
@@ -167,7 +358,19 @@ impl FleetState {
             used_tokens: 0,
             max_tokens: default_fleet_max_tokens(),
             last_output_preview: String::new(),
+            phase: TaskPhase::ReviewReady,
+            radar: RadarStatus::Unchecked,
+            prompt: String::new(),
+            agent_key: "claude".to_string(),
+            unread_done: false,
+            side_pane: None,
+            output_lines: Vec::new(),
+            chat_log: Vec::new(),
+            changed_files: Vec::new(),
+            diff_preview: String::new(),
+            error_message: None,
         });
+        self.pin_task_if_room(&id);
         let actor = self
             .captain_appointed
             .clone()
@@ -196,7 +399,7 @@ impl FleetState {
             worktree_path,
             provider,
             parent_id,
-            FleetPanelKind::AgentHere,
+            FleetPanelKind::AgentWorktree,
             None,
         )
     }
@@ -211,9 +414,17 @@ impl FleetState {
         panel_kind: FleetPanelKind,
         thread_id: Option<String>,
     ) -> String {
+        let next_num = self
+            .tasks
+            .iter()
+            .filter_map(|t| t.id.strip_prefix("task-").and_then(|n| n.parse::<usize>().ok()))
+            .max()
+            .unwrap_or(self.tasks.len())
+            + 1;
         let idx = self.tasks.len();
-        let id = format!("task-{}", idx + 1);
+        let id = format!("task-{next_num}");
         let accent = idx % 8;
+        let agent_key = acp_client::sync::agent_key_for_provider(&provider).to_string();
         self.tasks.push(FleetTaskNode {
             id: id.clone(),
             parent_id,
@@ -232,8 +443,20 @@ impl FleetState {
             used_tokens: 0,
             max_tokens: default_fleet_max_tokens(),
             last_output_preview: String::new(),
+            phase: TaskPhase::Working,
+            radar: RadarStatus::Unchecked,
+            prompt: String::new(),
+            agent_key,
+            unread_done: false,
+            side_pane: None,
+            output_lines: Vec::new(),
+            chat_log: Vec::new(),
+            changed_files: Vec::new(),
+            diff_preview: String::new(),
+            error_message: None,
         });
         self.selected_task_idx = idx;
+        self.pin_task_if_room(&id);
         self.branched_today += 1;
         let actor = self
             .captain_appointed
@@ -253,17 +476,178 @@ impl FleetState {
         id
     }
 
-    pub fn record_activity(&mut self, actor: &str, summary: String, accent_index: usize) {
-        self.activity_feed.push(FleetActivityEntry {
-            timestamp: Utc::now().format("%H:%M:%S").to_string(),
-            actor: actor.to_string(),
-            summary,
-            accent_index,
-        });
-        if self.activity_feed.len() > 60 {
-            let drain = self.activity_feed.len() - 60;
-            self.activity_feed.drain(0..drain);
+    pub fn pin_task_if_room(&mut self, task_id: &str) {
+        if self.pinned_task_ids.iter().any(|p| p == task_id) {
+            return;
         }
+        let max_pins = (self.split_columns.clamp(1, 3)) as usize;
+        if self.pinned_task_ids.len() < max_pins {
+            self.pinned_task_ids.push(task_id.to_string());
+        }
+    }
+
+    /// Pins or unpins a task on the 1–3 column Stage. Always keeps at most 3 pinned cards.
+    pub fn toggle_pin_task(&mut self, task_id: &str) -> bool {
+        if let Some(pos) = self.pinned_task_ids.iter().position(|p| p == task_id) {
+            self.pinned_task_ids.remove(pos);
+            return false;
+        }
+        if !self.tasks.iter().any(|t| t.id == task_id) {
+            return false;
+        }
+        while self.pinned_task_ids.len() >= 3 {
+            self.pinned_task_ids.remove(0);
+        }
+        self.pinned_task_ids.push(task_id.to_string());
+        if (self.split_columns as usize) < self.pinned_task_ids.len() {
+            self.split_columns = (self.pinned_task_ids.len() as u8).clamp(1, 3);
+        }
+        true
+    }
+
+    pub fn is_pinned(&self, task_id: &str) -> bool {
+        self.pinned_task_ids.iter().any(|p| p == task_id)
+    }
+
+    /// Ensures a task is visible on Stage and selected.
+    pub fn focus_task(&mut self, task_id: &str) {
+        if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
+            self.selected_task_idx = idx;
+            if let Some(t) = self.tasks.get_mut(idx) {
+                t.unread_done = false;
+            }
+            if !self.is_pinned(task_id) {
+                let max_cols = (self.split_columns.clamp(1, 3)) as usize;
+                while self.pinned_task_ids.len() >= max_cols {
+                    self.pinned_task_ids.remove(0);
+                }
+                self.pinned_task_ids.push(task_id.to_string());
+            }
+        }
+    }
+
+    pub fn set_task_phase(&mut self, task_id: &str, phase: TaskPhase) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.phase = phase;
+            t.status = match phase {
+                TaskPhase::Working | TaskPhase::Integrating => WorkerStatus::Working,
+                TaskPhase::Blocked | TaskPhase::Failed | TaskPhase::ChangesRequested => {
+                    WorkerStatus::Waiting
+                }
+                TaskPhase::ReviewReady | TaskPhase::MergeReady | TaskPhase::Integrated => {
+                    WorkerStatus::Done
+                }
+                TaskPhase::Planned => WorkerStatus::Idle,
+            };
+            if matches!(phase, TaskPhase::ReviewReady | TaskPhase::MergeReady) {
+                t.unread_done = true;
+            }
+            if phase == TaskPhase::Integrated {
+                t.unread_done = false;
+                self.integrated_today += 1;
+            }
+        }
+    }
+
+    pub fn append_task_output(&mut self, task_id: &str, line: &str) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                return;
+            }
+            t.last_output_preview = trimmed.chars().take(120).collect();
+            t.output_lines.push(trimmed.to_string());
+            if t.output_lines.len() > 400 {
+                let drain = t.output_lines.len() - 400;
+                t.output_lines.drain(0..drain);
+            }
+        }
+    }
+
+    pub fn push_task_chat(&mut self, task_id: &str, role: &str, text: String) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.chat_log.push(TaskChatEntry {
+                role: role.to_string(),
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                text,
+            });
+            if t.chat_log.len() > 120 {
+                let drain = t.chat_log.len() - 120;
+                t.chat_log.drain(0..drain);
+            }
+        }
+    }
+
+    /// Prioritized Attention Queue ("Perlu Tindakan"):
+    /// 0: Blocked -> 1: Failed -> 2: ReviewReady / MergeReady -> 3: Unread Done
+    pub fn attention_queue(&self) -> Vec<AttentionItem> {
+        let mut items = Vec::new();
+        for t in &self.tasks {
+            let (priority, summary) = match t.phase {
+                TaskPhase::Blocked => (
+                    0u8,
+                    t.error_message
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Waiting for user decision / permission".to_string()),
+                ),
+                TaskPhase::Failed => (
+                    1u8,
+                    t.error_message
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            if t.last_output_preview.is_empty() {
+                                "Worker exited with error".to_string()
+                            } else {
+                                t.last_output_preview.clone()
+                            }
+                        }),
+                ),
+                TaskPhase::ReviewReady | TaskPhase::MergeReady => (
+                    2u8,
+                    match &t.radar {
+                        RadarStatus::Clean => format!(
+                            "Radar ✓ · +{} −{} ready to integrate",
+                            t.lines_added, t.lines_removed
+                        ),
+                        RadarStatus::Conflicts(files) => {
+                            format!("Radar ✗ · {} conflict(s): {}", files.len(), files.join(", "))
+                        }
+                        RadarStatus::Unchecked => {
+                            format!("Finished (+{} −{}) — run Radar", t.lines_added, t.lines_removed)
+                        }
+                        RadarStatus::Error(e) => format!("Radar warning: {e}"),
+                    },
+                ),
+                _ if t.unread_done => (
+                    3u8,
+                    format!("Completed on {}", t.branch_name),
+                ),
+                _ => continue,
+            };
+            items.push(AttentionItem {
+                task_id: t.id.clone(),
+                title: t.title.clone(),
+                branch_name: t.branch_name.clone(),
+                phase: t.phase,
+                radar: t.radar.clone(),
+                lines_added: t.lines_added,
+                lines_removed: t.lines_removed,
+                summary,
+                priority,
+            });
+        }
+        items.sort_by_key(|a| a.priority);
+        items
+    }
+
+    pub fn pending_proposal_count(&self) -> usize {
+        self.proposals
+            .iter()
+            .flat_map(|p| p.rows.iter())
+            .filter(|r| r.status == ProposalRowStatus::Pending)
+            .count()
     }
 
     pub fn remove_task(&mut self, idx: usize) -> Option<FleetTaskNode> {
@@ -271,6 +655,7 @@ impl FleetState {
             return None;
         }
         let removed = self.tasks.remove(idx);
+        self.pinned_task_ids.retain(|id| id != &removed.id);
         if self.selected_task_idx >= self.tasks.len() && !self.tasks.is_empty() {
             self.selected_task_idx = self.tasks.len() - 1;
         }
@@ -283,7 +668,7 @@ impl FleetState {
         }
         self.record_activity(
             "Fleet",
-            format!("Closed panel `{}`", removed.title),
+            format!("Removed task `{}`", removed.title),
             removed.accent_index,
         );
         Some(removed)
@@ -297,16 +682,26 @@ impl FleetState {
     }
 
     pub fn attention_count(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| t.status == WorkerStatus::Waiting || t.activity == AgentActivityState::WaitingApproval)
-            .count()
+        self.attention_queue().len() + self.pending_proposal_count()
     }
 
     pub fn total_diff_counts(&self) -> (usize, usize) {
         let added = self.tasks.iter().map(|t| t.lines_added).sum();
         let removed = self.tasks.iter().map(|t| t.lines_removed).sum();
         (added, removed)
+    }
+
+    pub fn record_activity(&mut self, actor: &str, summary: String, accent_index: usize) {
+        self.activity_feed.push(FleetActivityEntry {
+            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+            actor: actor.to_string(),
+            summary,
+            accent_index,
+        });
+        if self.activity_feed.len() > 120 {
+            let drain = self.activity_feed.len() - 120;
+            self.activity_feed.drain(0..drain);
+        }
     }
 
     pub fn record_decision(
@@ -325,6 +720,103 @@ impl FleetState {
             summary,
             task_id,
         });
+    }
+}
+
+/// Parses a structured Captain task proposal emitted inside `<fleet_proposal>...</fleet_proposal>`
+/// or a fenced ```` ```fleet_proposal ... ``` ```` JSON block.
+pub fn parse_captain_proposals_from_text(text: &str) -> Option<CaptainProposal> {
+    let raw_json = if let (Some(s), Some(e)) = (
+        text.find("<fleet_proposal>"),
+        text.find("</fleet_proposal>"),
+    ) {
+        let start = s + "<fleet_proposal>".len();
+        if start < e {
+            Some(text[start..e].trim())
+        } else {
+            None
+        }
+    } else if let Some(s) = text.find("```fleet_proposal") {
+        let after = &text[s + "```fleet_proposal".len()..];
+        after.find("```").map(|end| after[..end].trim())
+    } else {
+        None
+    }?;
+
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let goal = val
+        .get("goal")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Captain Fleet Mission")
+        .trim()
+        .to_string();
+    let tasks_arr = val.get("tasks").and_then(|v| v.as_array())?;
+    let mut rows = Vec::new();
+    for (idx, item) in tasks_arr.iter().enumerate() {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Subtask")
+            .to_string();
+        let prompt = item
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&title)
+            .to_string();
+        let raw_agent = item
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("claude")
+            .trim()
+            .to_ascii_lowercase();
+        let agent_key = match raw_agent.as_str() {
+            "claude" | "agy" | "opencode" | "omp" | "codex" | "gemini" | "pi" | "gh" => raw_agent,
+            _ => "claude".to_string(),
+        };
+        let branch_slug = git_ops::sanitize_branch_slug(
+            item.get("branch_slug")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&title),
+        );
+        rows.push(CaptainProposalRow {
+            id: format!("row-{}", idx + 1),
+            title,
+            agent_key,
+            branch_slug,
+            prompt,
+            status: ProposalRowStatus::Pending,
+            task_id: None,
+            error: None,
+        });
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let ts = Utc::now();
+    Some(CaptainProposal {
+        id: format!("prop-{}", ts.timestamp_millis()),
+        goal,
+        created_at: ts.format("%H:%M:%S").to_string(),
+        rows,
+    })
+}
+
+/// Maps a short CLI agent key (`claude`, `agy`, `opencode`, `omp`, `codex`, `gemini`, `pi`, `gh`)
+/// back to its `AgentProviderKind`.
+pub fn provider_from_agent_key(key: &str) -> AgentProviderKind {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "agy" => AgentProviderKind::AntigravityCli,
+        "opencode" => AgentProviderKind::OpenCodeCli,
+        "omp" => AgentProviderKind::OmpCli,
+        "codex" => AgentProviderKind::CodexCli,
+        "gemini" => AgentProviderKind::GeminiCli,
+        "pi" => AgentProviderKind::PiCli,
+        "gh" | "copilot" => AgentProviderKind::GitHubCopilotCli,
+        _ => AgentProviderKind::ClaudeCodeCli,
     }
 }
 
@@ -597,5 +1089,150 @@ mod tests {
         // Now lane-2 and lane-3 are both runnable in parallel!
         let next = mission.runnable_lane_ids();
         assert_eq!(next, vec!["lane-2", "lane-3"]);
+    }
+
+    #[test]
+    fn parses_captain_proposal_json_and_orders_attention_queue_and_pins_up_to_3_stage_cards() {
+        let raw = r#"
+Here is the parallel plan:
+<fleet_proposal>
+{
+  "goal": "Implement Auth + UI",
+  "tasks": [
+    {"title": "Auth Backend", "agent": "claude", "prompt": "Implement JWT middleware"},
+    {"title": "Login Screen", "agent": "agy", "prompt": "Build login view"},
+    {"title": "CON", "agent": "codex", "prompt": "Write integration tests"}
+  ]
+}
+</fleet_proposal>
+"#;
+        let prop = parse_captain_proposals_from_text(raw).expect("proposal should parse");
+        assert_eq!(prop.goal, "Implement Auth + UI");
+        assert_eq!(prop.rows.len(), 3);
+        assert_eq!(prop.rows[0].agent_key, "claude");
+        assert_eq!(prop.rows[1].agent_key, "agy");
+        // Windows reserved device name guard
+        assert_eq!(prop.rows[2].branch_slug, "con-task");
+
+        // Attention Queue priority: Blocked (0) < Failed (1) < ReviewReady (2) < Unread (3)
+        let mut fleet = FleetState::new("Nakroth", "main");
+        let t1 = fleet.spawn_task("Review Item", "task/review", PathBuf::from("wt1"), AgentProviderKind::ClaudeCodeCli, None);
+        let t2 = fleet.spawn_task("Failed Item", "task/failed", PathBuf::from("wt2"), AgentProviderKind::CodexCli, None);
+        let t3 = fleet.spawn_task("Blocked Item", "task/blocked", PathBuf::from("wt3"), AgentProviderKind::AntigravityCli, None);
+        let t4 = fleet.spawn_task("Fourth Card", "task/fourth", PathBuf::from("wt4"), AgentProviderKind::GeminiCli, None);
+
+        fleet.set_task_phase(&t1, TaskPhase::ReviewReady);
+        fleet.set_task_phase(&t2, TaskPhase::Failed);
+        fleet.set_task_phase(&t3, TaskPhase::Blocked);
+
+        let queue = fleet.attention_queue();
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[0].task_id, t3); // Blocked first
+        assert_eq!(queue[1].task_id, t2); // Failed second
+        assert_eq!(queue[2].task_id, t1); // ReviewReady third
+
+        // Stage pinning caps cleanly at 3 cards
+        fleet.pinned_task_ids.clear();
+        assert!(fleet.toggle_pin_task(&t1));
+        assert!(fleet.toggle_pin_task(&t2));
+        assert!(fleet.toggle_pin_task(&t3));
+        assert!(fleet.toggle_pin_task(&t4));
+        assert_eq!(fleet.pinned_task_ids.len(), 3);
+        assert_eq!(fleet.pinned_task_ids, vec![t2, t3, t4]);
+    }
+
+    #[test]
+    fn creates_isolated_git_worktree_checks_clean_and_conflicting_radar_and_safely_integrates() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("nakroth-fleet-git-{nanos}"));
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(dir).args(args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "fleet@nakroth.local"]);
+        run_git(&repo, &["config", "user.name", "Nakroth Fleet Test"]);
+        std::fs::write(repo.join("shared.txt"), "line1\nline2\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // 1. Create 2 isolated worktrees
+        let wt1 = git_ops::create_task_worktree(&repo, "main", "Feature Alpha", None)
+            .expect("wt1 create should succeed");
+        let wt2 = git_ops::create_task_worktree(&repo, "main", "Conflict Beta", None)
+            .expect("wt2 create should succeed");
+        assert_eq!(wt1.branch_name, "task/feature-alpha");
+        assert!(wt1.worktree_path.is_dir());
+        assert!(wt2.worktree_path.is_dir());
+
+        // 2. Edit in wt1 (clean file) -> verify real diff stats & Clean Conflict Radar
+        std::fs::write(wt1.worktree_path.join("feature_a.txt"), "hello\nworld\n").unwrap();
+        let diff = git_ops::worktree_diff_summary(&wt1.worktree_path, "main");
+        assert_eq!(diff.lines_added, 2);
+        assert!(git_ops::commit_worktree_changes_if_dirty(&wt1.worktree_path, "add feature_a").unwrap());
+        assert_eq!(
+            git_ops::check_conflict_radar(&repo, "main", &wt1.branch_name),
+            git_ops::RadarResult::Clean
+        );
+
+        // 3. Verify main protection gate blocks overlapping dirty file on main
+        std::fs::write(repo.join("feature_a.txt"), "dirty local edit\n").unwrap();
+        let blocked = git_ops::safe_integrate_task(&repo, "main", &wt1.branch_name, "Feature Alpha", Some(&wt1.worktree_path));
+        assert!(blocked.is_err(), "overlapping dirty file on main must block integrate");
+        std::fs::remove_file(repo.join("feature_a.txt")).unwrap();
+
+        // 4. Clean Safe Integrate into main
+        let ok = git_ops::safe_integrate_task(&repo, "main", &wt1.branch_name, "Feature Alpha", Some(&wt1.worktree_path))
+            .expect("clean integrate should succeed");
+        assert!(!ok.merged_commit.is_empty());
+        assert!(repo.join("feature_a.txt").is_file());
+
+        // 5. Real Conflict Radar detection on shared.txt modified on BOTH main and wt2
+        std::fs::write(repo.join("shared.txt"), "main-change\nline2\n").unwrap();
+        run_git(&repo, &["add", "shared.txt"]);
+        run_git(&repo, &["commit", "-m", "main edits shared"]);
+
+        std::fs::write(wt2.worktree_path.join("shared.txt"), "wt2-conflicting-change\nline2\n").unwrap();
+        assert!(git_ops::commit_worktree_changes_if_dirty(&wt2.worktree_path, "wt2 edits shared").unwrap());
+
+        match git_ops::check_conflict_radar(&repo, "main", &wt2.branch_name) {
+            git_ops::RadarResult::Conflicts(files) => {
+                assert!(
+                    files.iter().any(|f| f.contains("shared.txt")),
+                    "expected shared.txt conflict, got {files:?}"
+                );
+            }
+            other => panic!("expected Conflict Radar Conflicts, got {other:?}"),
+        }
+
+        // Verify Safe Integrate refuses conflicting branch without dirtying main
+        assert!(
+            git_ops::safe_integrate_task(&repo, "main", &wt2.branch_name, "Conflict Beta", Some(&wt2.worktree_path))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "main-change\nline2\n");
+
+        // 6. Clean up worktrees & temp repo
+        git_ops::remove_task_worktree(&repo, &wt1.worktree_path, Some(&wt1.branch_name)).unwrap();
+        git_ops::remove_task_worktree(&repo, &wt2.worktree_path, Some(&wt2.branch_name)).unwrap();
+        assert!(!wt1.worktree_path.exists());
+        assert!(!wt2.worktree_path.exists());
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

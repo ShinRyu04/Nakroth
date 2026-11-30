@@ -36,8 +36,8 @@ pub struct FormationCanvasSnapshot {
     pub zoom: f32,
 }
 
-/// Computes exact 2D GPU canvas positions for all 4 Necoder Fleet Formation layouts
-/// (`Hub`, `Fan`, `Tree`, `Card` / Herd Grid) inside a `(canvas_w, canvas_h)` viewport.
+/// Computes exact 2D canvas positions for all 4 Nakroth Fleet Formation layouts
+/// (`Hub`, `Fan`, `Tree`, `Card`) inside a `(canvas_w, canvas_h)` viewport.
 pub fn compute_formation_layout(
     fleet: &FleetState,
     canvas_w: f32,

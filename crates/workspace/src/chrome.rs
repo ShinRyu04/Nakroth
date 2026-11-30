@@ -144,9 +144,7 @@ pub fn render_topbar(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _win, cx| {
                     cx.stop_propagation();
-                    this.settings_open = false;
-                    this.standalone_page = crate::StandalonePage::None;
-                    this.mode = target;
+                    this.switch_workspace_mode(target);
                     cx.notify();
                 }),
             )

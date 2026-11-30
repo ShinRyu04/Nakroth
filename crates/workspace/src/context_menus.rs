@@ -164,10 +164,14 @@ pub fn render_context_menu_overlay(
                 path.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&ws.project_path))
             };
             let p_new_dir = p_new_file.clone();
+            let p_paste_dir = p_new_file.clone();
+            let p_dup = path.clone();
+            let p_copy_file = path.clone();
             let p_copy = path.clone();
             let p_reveal = path.clone();
             let p_del = path.clone();
             let dir_flag = *is_dir;
+            let has_clipboard_path = ws.explorer_clipboard_path.is_some();
 
             if !dir_flag {
                 card = card.child(row_item(
@@ -203,6 +207,39 @@ pub fn render_context_menu_overlay(
                     }),
                 ))
                 .child(div().my(px(2.0)).h(px(1.0)).w_full().bg(t.border_hairline))
+                .child(row_item(
+                    "Copy File / Folder",
+                    "Ctrl+C",
+                    false,
+                    Box::new(move |this, _cx| {
+                        this.explorer_clipboard_path = Some(p_copy_file.clone());
+                        this.ai_done_toast = Some((
+                            format!(
+                                "Copied {} — right-click a folder to Paste",
+                                p_copy_file.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                            ),
+                            std::time::Instant::now(),
+                        ));
+                    }),
+                ))
+                .child(row_item(
+                    "Duplicate",
+                    "",
+                    false,
+                    Box::new(move |this, _cx| {
+                        this.explorer_duplicate_path(&p_dup);
+                    }),
+                ))
+                .when(has_clipboard_path, |el| {
+                    el.child(row_item(
+                        "Paste Here",
+                        "Ctrl+V",
+                        false,
+                        Box::new(move |this, _cx| {
+                            this.explorer_paste_into(&p_paste_dir);
+                        }),
+                    ))
+                })
                 .child(row_item(
                     "Copy Full Path",
                     "",

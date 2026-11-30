@@ -263,17 +263,34 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                 .child(format!("ExtHost ({act_cnt})")),
         );
     }
-    for (_id, label) in ws.ext_status_items.iter().take(3) {
+    for (ext_id, label) in ws.ext_status_items.iter().take(3) {
+        let cmd_id = ext_id.clone();
+        let lbl_toast = label.clone();
         right = right.child(
             div()
                 .px(px(6.0))
                 .h(px(18.0))
                 .rounded(px(4.0))
                 .bg(t.bg_elevated)
+                .cursor_pointer()
+                .hover(|s| s.border_1().border_color(palette.primary).text_color(t.text_primary))
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
                 .text_color(t.text_secondary)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        if let Some(host) = &this.node_ext_host {
+                            host.execute_command(&cmd_id);
+                            this.settings_status_toast = format!("Triggered extension item: {lbl_toast}");
+                        } else {
+                            this.standalone_page = crate::StandalonePage::Extensions;
+                            this.refresh_installed_extensions();
+                        }
+                        cx.notify();
+                    }),
+                )
                 .child(label.clone()),
         );
     }
@@ -443,7 +460,7 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.open_settings_tab(crate::crash::SettingsTab::EditorAndLsp);
+                        this.cycle_active_tab_language();
                         cx.notify();
                     }),
                 )

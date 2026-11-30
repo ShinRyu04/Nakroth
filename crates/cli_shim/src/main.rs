@@ -29,7 +29,7 @@ pub enum CliInvocation {
 
 pub fn parse_file_location(arg: &str) -> (PathBuf, Option<usize>, Option<usize>) {
     // Handle Windows drive letter prefix like `D:\Nakroth\App\Cargo.toml:1:1`
-    let (prefix, rest) = if arg.len() >= 2 && arg.as_bytes()[1] == b':' {
+    let (prefix, rest) = if arg.len() >= 2 && arg.is_char_boundary(2) && arg.as_bytes()[1] == b':' {
         (&arg[..2], &arg[2..])
     } else {
         ("", arg)

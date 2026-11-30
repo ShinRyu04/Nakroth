@@ -7,16 +7,15 @@ use std::path::{Path, PathBuf};
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/ShinRyu04/Nakroth/releases/latest/download/latest.json";
 
-pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.5 (Pro TUI Terminal, Creator Rollback Vault, 6 Languages, Full-Width Markdown & Isolation)
+pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.6 (Full-Stack Fleet & Chat Overhaul, Universal Computer Use, Live LSP/DAP/MCP, Checkpoints Rewind & Real Power Studios)
 > [!IMPORTANT]
-> Welcome to **NAKROTH v1.1.5 — Judgment's Blade for AI Agents** (Native Rust GPUI).
+> Welcome to **NAKROTH v1.1.6 — Judgment's Blade for AI Agents** (Native Rust GPUI).
 
-::: Pro TUI Terminal (`opencode` & `omp`) | Creator Versioning & Rollback | 6 Languages | Native Window Drag & Full-Width Preview
-- `[Pro VT100/ConPTY Terminal]` Exact Win32 `EnumFontFamiliesExW` monospace font verification, `CSI 3 J` scrollback clear + auto-snap to live (zero double banners or scrollback stranding in `omp`), 0.5px seamless background quads + SGR 1006 scroll wheel for `opencode`, real PowerShell 7 (`pwsh.exe`) profile, edge-to-edge custom wallpaper, and verified header icons
-- `[Creator Mode Versioning & 1-Click Rollback]` Every workflow, skill, rule, theme, icon, or artifact modified by Creator Mode is automatically versioned (`v1`, `v2`, ...) in `.nakroth/creator-versions.json` with inline Diff preview and **1-click Rollback** in Creator Vault, paired with out-of-process Node.js Extension Host crash auto-recovery
-- `[6 Languages & Decluttered Settings]` Full native support for **English, Bahasa Indonesia, 中文, Tiếng Việt, ภาษาไทย, and 日本語** via a compact Language Dropdown, plus streamlined **Computer Use** and **Terminal & SSH** settings
-- `[Flush-Left Full-Width Markdown & Native Window Drag]` Clean full-width Markdown preview with nested bold+code rendering, smooth native OS topbar window dragging (multi-monitor + Aero Snap), global sticky-drag protection across all floating overlays, and activated statusbar/panel actions
-- `[Universal ~/.agents/skills & Browse All]` Full uncapped discovery for `~/.agents/skills`, `.agents/skills`, OpenCode, Cursor, Copilot, Claude, Codex, Antigravity & 2-level nested categories with A-Z Quick Jump and 3-column Browse All catalog
+::: Universal Computer Use | Git Worktree Fleet (`Ctrl+2`) & Chat (`Ctrl+3`) | Live LSP, DAP, MCP & Checkpoints | Real Power Studios & Pro Editor
+- `[Universal Computer Use for ALL AI Agents]` Real PNG desktop/window screenshots with coordinate auto-rescaling, 16 native BYOK OpenAI vision tools, guarded `confirm_destructive` safety mode, foreground & matched-title `blocked_apps` enforcement, cursor human-override guard, global `Shift+Esc` / double-`Esc` kill switch, and multithreaded HTTP bridge
+- `[Clean-Room Fleet (Ctrl+2) & Chat (Ctrl+3)]` Real Git worktrees, read-only Conflict Radar, Captain `<fleet_proposal>` approval cards, per-task independent PTYs, all-CLI + BYOK HTTP Fleet workers, persisted Chat sessions with rich Markdown Artifact Preview, collapsible Editor Threads, `Ctrl+F` match highlights, and Shadow Checkpoints with 1-click Rewind + Undo Rewind
+- `[Live LSP, Real DAP Debugger & Live MCP Runtime]` Auto-start LSP + hover/sync, real DAP adapter discovery with live Call Stack & Variables, live BYOK `mcp_list_tools`/`mcp_call`, ACP `.mcp.json` forwarding, real `nakroth mcp-stdio` JSON-RPC server, and `SKILL.md` injection respecting `disabled_skills`
+- `[Pro IDE & Real Power Studios]` Split Editor independent scrolling/minimap, atomic Multi-Cursor, custom Keymap chords, all 17 Command Palette commands, Git Branches/Stash/AI Diff Commit/Scrollable Graph, interactive WSL2/SSH PTY, Collab OT sync, live FPS statusbar, Output channel switcher, Vim Visual/word-back/macros, Creator Mode full-token AI Labs, and real backends across all Power Studios
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +65,17 @@ pub struct AvailableUpdate {
 pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogEntry> {
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
+        (
+            "v1.1.6",
+            "2026-11-30",
+            "Universal Computer Use for all AI agents, Git Worktree Fleet & Chat Mode overhaul, Live LSP/DAP/MCP, Shadow Checkpoints Rewind, Multi-Cursor/Split/Keymap, Git Branches/Stash, WSL/SSH PTY & Real Power Studios.",
+            vec![
+                "Computer Use Engine: real PNG capture with coordinate rescaling, 16 native BYOK vision tools, confirm_destructive & blocked_apps enforcement, human-override cursor guard, and global Shift+Esc kill switch.",
+                "Fleet (Ctrl+2) & Chat (Ctrl+3): real Git worktrees, read-only Conflict Radar, Captain approval cards, independent per-task PTYs, all-CLI + BYOK Fleet workers, persisted Chat threads, Markdown Artifact Preview & Shadow Checkpoints Rewind.",
+                "Live IDE & MCP Runtime: auto-start LSP, real DAP debugger with Call Stack & Variables, live BYOK/ACP MCP runtime + real `nakroth mcp-stdio`, Split Editor, Multi-Cursor, Keymap chords, 17 Command Palette commands, Vim Visual/macros & scrollable viewers.",
+                "Git/Remote/Creator/Studios: Git Branches/Stash/Diff-aware AI Commit/Scrollable Graph, interactive WSL2/SSH PTY, Collab Room OT sync, Creator full-token AI Labs, and real live backends across all Power Studios.",
+            ],
+        ),
         (
             "v1.1.5",
             "2026-11-28",

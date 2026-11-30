@@ -220,6 +220,17 @@ fn build_shell_command(shell_profile: &str) -> (CommandBuilder, bool) {
         return (cmd, true);
     }
 
+    // Support interactive `wsl -d <distro> ...` sessions directly inside PTY
+    if lower.starts_with("wsl ") || lower.starts_with("wsl.exe ") {
+        let parts = split_shell_args(trimmed);
+        let prog = if cfg!(windows) { "wsl.exe" } else { "wsl" };
+        let mut cmd = CommandBuilder::new(prog);
+        for arg in parts.into_iter().skip(1) {
+            cmd.arg(arg);
+        }
+        return (cmd, true);
+    }
+
     match lower.as_str() {
         "cmd" | "cmd.exe" => (CommandBuilder::new("cmd.exe"), false),
         "wsl" | "wsl.exe" => (CommandBuilder::new("wsl.exe"), false),

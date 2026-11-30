@@ -397,7 +397,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             if ws.preview_mode_tabs.contains(&tab.path) {
                 render_code_document_preview(ws, ed, &tab.path, cx)
             } else {
-                render_code_editor(ws, ed, &tab.path, cx)
+                render_code_editor(ws, ed, &tab.path, active_idx, cx)
             }
         }
         OpenDocumentKind::Sqlite { tables, selected_table, headers, rows } => {
@@ -428,7 +428,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                         .child(format!("{} × {} px · {}", width, height, path.display())),
                 )
         }
-        OpenDocumentKind::GitGraph { commits } => render_git_graph_viewer(ws, commits),
+        OpenDocumentKind::GitGraph { commits } => render_git_graph_viewer(ws, commits, cx),
         OpenDocumentKind::Settings(active_settings) => {
             crate::settings_and_viewers::render_settings_center_tab(ws, *active_settings, cx)
         }
@@ -509,6 +509,10 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                         )
                         .child(
                             div()
+                                .rounded(px(3.0))
+                                .when(find_focused && ws.input_all_selected && !ws.editor_find_query.is_empty(), |el| {
+                                    el.px(px(3.0)).bg(gpui::rgba(0xdc262655))
+                                })
                                 .text_size(px(12.0))
                                 .text_color(if ws.editor_find_query.is_empty() {
                                     t.text_muted
@@ -627,7 +631,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                                     .child(svg().path("fluxicon/x.svg").size(px(11.0)).text_color(t.text_muted)),
                             ),
                     )
-                    .child(render_code_editor(ws, split_ed, &split_tab.path, cx));
+                    .child(render_code_editor(ws, split_ed, &split_tab.path, split_idx, cx));
                 return stage.child(
                     div()
                         .flex()
@@ -1682,6 +1686,7 @@ fn render_code_editor(
     ws: &NakrothRootWindow,
     ed: &editor_view::EditorViewState,
     path: &std::path::Path,
+    tab_idx: usize,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let t = &ws.theme;
@@ -1730,29 +1735,28 @@ fn render_code_editor(
         .bg(ws.surface_bg_for(crate::v112_features::GlassSurfaceKind::Content, t.bg_editor))
         .font_family(editor_font)
         .overflow_hidden()
-        .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _win, cx| {
+        .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
             let line_h = this.editor_line_height_px();
             let vis_rows = this.editor_visible_rows();
             let dy = ev.delta.pixel_delta(px(line_h)).y;
             let delta_f: f32 = dy.into();
-            if let Some(idx) = this.active_tab_idx {
-                if let Some(crate::OpenTab {
-                    kind: crate::OpenDocumentKind::Code(ed_mut),
-                    ..
-                }) = this.open_tabs.get_mut(idx)
-                {
-                    ed_mut.viewport.line_height_px = line_h;
-                    let total = ed_mut.buffer.len_lines();
-                    let max_y = (total.saturating_sub(vis_rows) as f32) * line_h;
-                    ed_mut.viewport.scroll_offset_y =
-                        (ed_mut.viewport.scroll_offset_y - delta_f).clamp(0.0, max_y.max(0.0));
-                    cx.notify();
-                }
+            if let Some(crate::OpenTab {
+                kind: crate::OpenDocumentKind::Code(ed_mut),
+                ..
+            }) = this.open_tabs.get_mut(tab_idx)
+            {
+                ed_mut.viewport.line_height_px = line_h;
+                let total = ed_mut.buffer.len_lines();
+                let max_y = (total.saturating_sub(vis_rows) as f32) * line_h;
+                ed_mut.viewport.scroll_offset_y =
+                    (ed_mut.viewport.scroll_offset_y - delta_f).clamp(0.0, max_y.max(0.0));
+                cx.notify();
             }
         }))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _ev, _win, cx| {
+            cx.listener(move |this, _ev, _win, cx| {
+                this.active_tab_idx = Some(tab_idx);
                 this.input_target = InputTarget::Editor;
                 this.input_all_selected = false;
                 this.active_context_menu = None;
@@ -2107,6 +2111,7 @@ fn render_code_editor(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                    this.active_tab_idx = Some(tab_idx);
                     this.input_target = InputTarget::Editor;
                     this.input_all_selected = false;
                     this.active_context_menu = None;
@@ -2311,6 +2316,7 @@ fn render_code_editor(
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
+                            this.active_tab_idx = Some(tab_idx);
                             this.scroll_editor_to_row(row);
                             cx.notify();
                         }),
@@ -2462,17 +2468,26 @@ fn render_sqlite_viewer(
 
 fn render_table_grid(ws: &NakrothRootWindow, headers: &[String], rows: &[Vec<String>]) -> Div {
     let t = &ws.theme;
-    let mut grid = v_flex().flex_1().h_full().p(px(10.0)).gap(px(2.0)).overflow_hidden();
+    let mut grid = v_flex()
+        .id("sqlite-table-grid-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(10.0))
+        .gap(px(2.0))
+        .overflow_scroll();
 
     let mut hdr_row = h_flex()
         .h(px(28.0))
+        .flex_shrink_0()
         .bg(t.bg_elevated)
         .border_b_1()
         .border_color(t.accent_primary);
-    for h in headers.iter().take(8) {
+    for h in headers.iter().take(24) {
         hdr_row = hdr_row.child(
             div()
                 .w(px(140.0))
+                .flex_shrink_0()
                 .px(px(8.0))
                 .text_size(px(12.0))
                 .text_color(t.text_primary)
@@ -2481,25 +2496,27 @@ fn render_table_grid(ws: &NakrothRootWindow, headers: &[String], rows: &[Vec<Str
     }
     grid = grid.child(hdr_row);
 
-    for r in rows.iter().take(28) {
+    for r in rows.iter().take(200) {
         let mut row_el = h_flex()
             .h(px(24.0))
+            .flex_shrink_0()
             .border_b_1()
             .border_color(t.border_hairline);
-        for cell in r.iter().take(8) {
+        for cell in r.iter().take(24) {
             row_el = row_el.child(
                 div()
                     .w(px(140.0))
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .overflow_hidden()
                     .text_size(px(11.5))
                     .text_color(t.text_secondary)
-                    .child(cell.chars().take(22).collect::<String>()),
+                    .child(cell.chars().take(28).collect::<String>()),
             );
         }
         grid = grid.child(row_el);
     }
-    grid
+    v_flex().flex_1().h_full().min_h_0().overflow_hidden().child(grid)
 }
 
 fn render_hex_viewer(
@@ -2616,18 +2633,26 @@ fn render_hex_viewer(
         }
         col = col.child(hits_row);
     }
-    for r in rows.iter().take(28) {
+    let mut hex_rows_el = v_flex()
+        .id("hex-viewer-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .gap(px(2.0))
+        .overflow_y_scroll();
+    for r in rows.iter().take(256) {
         let hex_str: String = r.bytes.iter().map(|b| format!("{b:02X} ")).collect();
-        col = col.child(
+        hex_rows_el = hex_rows_el.child(
             h_flex()
                 .gap(px(16.0))
+                .flex_shrink_0()
                 .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .child(div().text_size(px(12.0)).text_color(t.text_muted).child(format!("{:08X}", r.offset)))
                 .child(div().text_size(px(12.0)).text_color(t.text_primary).child(hex_str))
                 .child(div().text_size(px(12.0)).text_color(t.accent_emerald).child(r.ascii.clone())),
         );
     }
-    col
+    col.child(v_flex().flex_1().min_h_0().w_full().overflow_hidden().child(hex_rows_el))
 }
 
 fn render_zip_viewer(
@@ -2635,18 +2660,26 @@ fn render_zip_viewer(
     entries: &[flux_viewers::archive_and_media::ArchiveEntryInfo],
 ) -> Div {
     let t = &ws.theme;
-    let mut col = v_flex().flex_1().h_full().p(px(12.0)).gap(px(4.0)).overflow_hidden();
-    col = col.child(
+    let mut list = v_flex()
+        .id("zip-viewer-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(12.0))
+        .gap(px(4.0))
+        .overflow_y_scroll();
+    list = list.child(
         div()
             .pb(px(6.0))
             .text_size(px(12.5))
             .text_color(t.accent_primary)
             .child(format!("Archive Explorer ({} entries)", entries.len())),
     );
-    for e in entries.iter().take(30) {
-        col = col.child(
+    for e in entries.iter().take(250) {
+        list = list.child(
             h_flex()
                 .h(px(24.0))
+                .flex_shrink_0()
                 .justify_between()
                 .border_b_1()
                 .border_color(t.border_hairline)
@@ -2659,7 +2692,7 @@ fn render_zip_viewer(
                 ),
         );
     }
-    col
+    v_flex().flex_1().h_full().min_h_0().overflow_hidden().child(list)
 }
 
 pub fn render_extension_detail_viewer(
@@ -3830,32 +3863,90 @@ fn clean_markdown_inline(raw: &str) -> String {
 fn render_git_graph_viewer(
     ws: &NakrothRootWindow,
     commits: &[git_ui::graph::CommitGraphNode],
+    cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let t = &ws.theme;
-    let mut col = v_flex().flex_1().h_full().p(px(12.0)).gap(px(4.0)).overflow_hidden();
-    col = col.child(
-        div()
+    let mut rows = v_flex()
+        .id("visual-git-graph-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(px(12.0))
+        .gap(px(4.0));
+    rows = rows.child(
+        h_flex()
             .pb(px(6.0))
-            .text_size(px(13.0))
-            .text_color(t.accent_primary)
-            .child(format!("Visual Git Commit Graph ({} commits · Zero-Blue Lanes)", commits.len())),
+            .justify_between()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(t.accent_primary)
+                    .child(format!(
+                        "Visual Git Commit Graph ({} commits · Click any commit for diff)",
+                        commits.len()
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.text_muted)
+                    .child(format!("Branch: {}", ws.git_branch)),
+            ),
     );
-    for c in commits.iter().take(26) {
+    for c in commits.iter().take(120) {
         let dot_col = theme_core::parse_hex_rgba(&c.color_hex).unwrap_or(t.accent_primary);
-        col = col.child(
+        let sha_click = c.short_sha.clone();
+        let lane_pad = (c.lane.min(5) as f32) * 10.0;
+        rows = rows.child(
             h_flex()
                 .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(10.0))
                 .rounded(px(4.0))
                 .bg(t.bg_panel)
-                .child(div().size(px(10.0)).rounded(px(5.0)).bg(dot_col))
-                .child(div().text_size(px(11.5)).text_color(t.accent_secondary).child(c.short_sha.clone()))
-                .child(div().flex_1().text_size(px(12.5)).text_color(t.text_primary).child(c.subject.clone()))
-                .child(div().text_size(px(11.0)).text_color(t.text_muted).child(format!("{} · {}", c.author, c.relative_time))),
+                .border_1()
+                .border_color(t.border_hairline)
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.accent_primary).bg(t.bg_elevated))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.open_git_commit_inspect(&sha_click);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    h_flex()
+                        .pl(px(lane_pad))
+                        .items_center()
+                        .child(div().size(px(10.0)).rounded(px(5.0)).bg(dot_col)),
+                )
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(11.5))
+                        .text_color(t.accent_secondary)
+                        .child(c.short_sha.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(12.5))
+                        .text_color(t.text_primary)
+                        .child(c.subject.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.text_muted)
+                        .child(format!("{} · {}", c.author, c.relative_time)),
+                ),
         );
     }
-    col
+    v_flex().flex_1().h_full().min_h_0().overflow_hidden().child(rows)
 }
 
 fn render_empty_welcome(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
@@ -4022,8 +4113,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
             .child(label)
     };
 
-    let shell_title = format!("{} - {}", ws.terminal_shell_profile, ws.project_name);
-
     let header = h_flex()
         .h(px(34.0))
         .w_full()
@@ -4061,12 +4150,12 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         format!("{} {}", i18n::t("panel.ports"), ws.listening_ports.len())
                     },
                     cx,
-                ))
-                .child(tab_btn(BottomPanelTab::Comments, i18n::t("panel.comments"), cx)),
+                )),
         )
         .child(
             // Exact VS Code Terminal right action bar: [■ Stop if running] [>_ shell - App] [+ v] [split] [trash] [...] | [maximize] [x]
             h_flex()
+                .flex_shrink_0()
                 .gap(px(4.0))
                 .items_center()
                 .when(
@@ -4095,36 +4184,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 .child(i18n::tr("■ Kill (Ctrl+C)")),
                         )
                     },
-                )
-                .child(
-                    h_flex()
-                        .h(px(24.0))
-                        .px(px(7.0))
-                        .gap(px(6.0))
-                        .rounded(px(4.0))
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.bg_elevated))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
-                                this.docks.active_bottom_tab = BottomPanelTab::Terminal;
-                                this.input_target = InputTarget::TerminalInput;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            svg()
-                                .path("fluxicon/square-terminal.svg")
-                                .size(px(13.0))
-                                .text_color(t.text_secondary),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.text_primary)
-                                .child(shell_title),
-                        ),
                 )
                 .child(
                     // [+] Spawn real new PTY shell tab
@@ -4483,10 +4542,14 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     } else {
                         std::collections::HashSet::new()
                     };
-                    let sel_bounds = match (ws.terminal_sel_anchor, ws.terminal_sel_end) {
-                        (Some(a), Some(b)) => Some(if a <= b { (a, b) } else { (b, a) }),
-                        (Some(a), None) => Some((a, a)),
-                        _ => None,
+                    let sel_bounds = if ws.terminal_sel_is_split == is_split {
+                        match (ws.terminal_sel_anchor, ws.terminal_sel_end) {
+                            (Some(a), Some(b)) => Some(if a <= b { (a, b) } else { (b, a) }),
+                            (Some(a), None) => Some((a, a)),
+                            _ => None,
+                        }
+                    } else {
+                        None
                     };
                     let pane_left_est = if ws.docks.left_visible {
                         50.0 + ws.docks.left_width
@@ -4611,16 +4674,40 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                                 }
                                             }
                                         }
+                                        this.terminal_sel_is_split = is_split;
                                         if ev.click_count == 2 {
                                             let (wlo, whi) = crate::pty_terminal::select_word_bounds(&plain_for_click, col);
                                             this.terminal_sel_anchor = Some((row_idx, wlo));
                                             this.terminal_sel_end = Some((row_idx, whi));
                                             this.terminal_sel_dragging = false;
+                                            if this.settings.terminal_copy_on_select {
+                                                let pty_ref = if is_split {
+                                                    this.split_interactive_pty.as_ref()
+                                                } else {
+                                                    this.interactive_pty.as_ref()
+                                                };
+                                                if let Some(pty) = pty_ref {
+                                                    let rows = pty.plain_rows();
+                                                    let txt = crate::pty_terminal::extract_char_selection(
+                                                        &rows,
+                                                        (row_idx, wlo),
+                                                        (row_idx, whi),
+                                                    );
+                                                    if !txt.trim().is_empty() {
+                                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
+                                                    }
+                                                }
+                                            }
                                         } else if ev.click_count >= 3 {
                                             let end_c = plain_for_click.chars().count().saturating_sub(1);
                                             this.terminal_sel_anchor = Some((row_idx, 0));
                                             this.terminal_sel_end = Some((row_idx, end_c));
                                             this.terminal_sel_dragging = false;
+                                            if this.settings.terminal_copy_on_select && !plain_for_click.trim().is_empty() {
+                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                    plain_for_click.trim_end().to_string(),
+                                                ));
+                                            }
                                         } else {
                                             this.terminal_sel_anchor = Some((row_idx, col));
                                             this.terminal_sel_end = Some((row_idx, col));
@@ -5493,19 +5580,28 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             ),
                     ),
             );
+            let mut dbg_scroll = v_flex()
+                .id("bottom-debug-console-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(px(3.0))
+                .overflow_y_scroll();
             if ws.debug_console_lines.is_empty() {
-                col = col.child(div().text_size(px(12.0)).text_color(t.text_muted).child("Debug Console cleared."));
+                dbg_scroll = dbg_scroll.child(div().text_size(px(12.0)).text_color(t.text_muted).child("Debug Console cleared."));
             } else {
-                for line in ws.debug_console_lines.iter().rev().take(12).rev() {
-                    col = col.child(
+                let start = ws.debug_console_lines.len().saturating_sub(200);
+                for line in &ws.debug_console_lines[start..] {
+                    dbg_scroll = dbg_scroll.child(
                         div()
-                            .text_size(px(12.0))
+                            .font_family(crate::resolved_mono_font(&ws.settings.terminal_font_family))
+                            .text_size(px(11.5))
                             .text_color(t.text_secondary)
                             .child(line.clone()),
                     );
                 }
             }
-            col
+            col.child(v_flex().flex_1().min_h_0().w_full().overflow_hidden().child(dbg_scroll))
         }
         BottomPanelTab::Comments => {
             let mut col = v_flex().flex_1().p(px(10.0)).gap(px(6.0)).overflow_hidden();
@@ -5638,21 +5734,29 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
             col
         }
         BottomPanelTab::Problems => {
-            let mut col = v_flex().flex_1().p(px(10.0)).gap(px(4.0)).overflow_hidden();
+            let mut prob_scroll = v_flex()
+                .id("bottom-problems-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(10.0))
+                .gap(px(4.0))
+                .overflow_y_scroll();
             if ws.problems.is_empty() {
-                col = col.child(
+                prob_scroll = prob_scroll.child(
                     div()
                         .text_size(px(12.0))
                         .text_color(t.accent_emerald)
                         .child(i18n::tr("✓ 0 problems detected in workspace.")),
                 );
             } else {
-                for p in ws.problems.iter().take(10) {
+                for p in ws.problems.iter().take(150) {
                     let path_c = std::path::PathBuf::from(&ws.project_path).join(&p.file);
                     let ln = p.line;
-                    col = col.child(
+                    prob_scroll = prob_scroll.child(
                         h_flex()
                             .gap(px(8.0))
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .hover(|s| s.bg(t.bg_elevated))
                             .on_mouse_down(
@@ -5672,17 +5776,61 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     );
                 }
             }
-            col
+            v_flex().flex_1().min_h_0().w_full().overflow_hidden().child(prob_scroll)
         }
         BottomPanelTab::Output => {
-            let mut col = v_flex().flex_1().p(px(10.0)).gap(px(4.0)).overflow_hidden();
-            let lines = ws.output_channels.lines("Nakroth");
+            let mut col = v_flex().flex_1().min_h_0().p(px(10.0)).gap(px(5.0)).overflow_hidden();
+            let active_ch = if ws.output_selected_channel.trim().is_empty() {
+                "Nakroth".to_string()
+            } else {
+                ws.output_selected_channel.clone()
+            };
+            let lines = ws.output_channels.lines(&active_ch);
             let all_out = lines.join("\n");
+            let clear_ch = active_ch.clone();
+            let mut ch_pills = h_flex().gap(px(4.0)).items_center();
+            for ch_name in ["Nakroth", "LSP", "Extensions", "BYOK Tool"] {
+                let is_sel = active_ch.eq_ignore_ascii_case(ch_name);
+                let ch_c = ch_name.to_string();
+                ch_pills = ch_pills.child(
+                    div()
+                        .px(px(7.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .bg(if is_sel { palette.subtle_bg } else { t.bg_elevated })
+                        .border_1()
+                        .border_color(if is_sel { palette.primary } else { t.border_hairline })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.0))
+                        .text_color(if is_sel { palette.primary } else { t.text_muted })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                this.output_selected_channel = ch_c.clone();
+                                cx.notify();
+                            }),
+                        )
+                        .child(ch_name),
+                );
+            }
             col = col.child(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} · Nakroth ({})", i18n::t("panel.output"), lines.len())))
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(ch_pills)
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(format!("({})", lines.len())),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap(px(6.0))
@@ -5700,7 +5848,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                         MouseButton::Left,
                                         cx.listener(move |this, _ev, _win, cx| {
                                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(all_out.clone()));
-                                            this.settings_status_toast = "Copied Output log".into();
+                                            this.settings_status_toast = format!("Copied {} log", active_ch);
                                             cx.notify();
                                         }),
                                     )
@@ -5718,8 +5866,8 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     .hover(|s| s.text_color(t.accent_danger))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _ev, _win, cx| {
-                                            this.output_channels.clear("Nakroth");
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            this.output_channels.clear(&clear_ch);
                                             cx.notify();
                                         }),
                                     )
@@ -5727,14 +5875,34 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             ),
                     ),
             );
-            let start = lines.len().saturating_sub(12);
+            let mut out_scroll = v_flex()
+                .id("bottom-output-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(px(2.0))
+                .overflow_y_scroll();
+            let start = lines.len().saturating_sub(250);
             for l in &lines[start..] {
-                col = col.child(div().text_size(px(11.5)).text_color(t.text_secondary).child(l.clone()));
+                out_scroll = out_scroll.child(
+                    div()
+                        .font_family(crate::resolved_mono_font(&ws.settings.terminal_font_family))
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .child(l.clone()),
+                );
             }
-            col
+            col.child(v_flex().flex_1().min_h_0().w_full().overflow_hidden().child(out_scroll))
         }
         BottomPanelTab::Ports => {
-            let mut col = v_flex().flex_1().p(px(10.0)).gap(px(4.0)).overflow_hidden();
+            let mut col = v_flex()
+                .id("bottom-ports-scroll")
+                .flex_1()
+                .min_h_0()
+                .p(px(10.0))
+                .pb(px(18.0))
+                .gap(px(4.0))
+                .overflow_y_scroll();
             col = col.child(
                 h_flex()
                     .justify_between()
@@ -5759,7 +5927,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             .child(i18n::tr("Refresh")),
                     ),
             );
-            for lp in ws.listening_ports.iter().take(7) {
+            for lp in ws.listening_ports.iter() {
                 let open_url = lp.preview_url.clone();
                 let copy_url = lp.preview_url.clone();
                 col = col.child(
@@ -5816,7 +5984,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         ),
                 );
             }
-            col
+            div().flex_1().min_h_0().flex().flex_col().child(col)
         }
     };
 

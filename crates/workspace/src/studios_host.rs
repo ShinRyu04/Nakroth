@@ -4,10 +4,10 @@ use power_studios::{
     binary_re::{inspect_binary_file, BinaryReReport},
     codelens::{analyze_codelens_and_complexity, CodeLensEntry},
     cyberchef,
-    db_studio::{analyze_explain_plan, parse_connection_uri, DbConnectionProfile, QueryPlanAdvice},
+    db_studio::{analyze_explain_plan, explain_sqlite_query, parse_connection_uri, DbConnectionProfile, QueryPlanAdvice},
     dep_auditor::{audit_workspace_dependencies, generate_third_party_notices, DependencyAuditReport},
-    docker_cockpit::{inspect_docker_environment, DockerCockpitSnapshot},
-    env_vault::{mask_secret_value, parse_env_text, scan_workspace_secret_leaks, EnvEntry, SecretLeakFinding},
+    docker_cockpit::{container_action, fetch_container_logs, inspect_docker_environment, DockerCockpitSnapshot},
+    env_vault::{diff_env_against_example, mask_secret_value, parse_env_text, scan_workspace_secret_leaks, EnvEntry, SecretLeakFinding},
     http_studio::{execute_http_request, import_curl_command, HttpRequestSpec, HttpResponseResult},
     port_tunnel::{build_tunnel_command, detect_tunnel_tools, TunnelKind},
     sast_auditor::{calculate_cvss_31, scan_workspace_sast, Cvss31Input, SastFinding, SastSeverity},
@@ -36,6 +36,9 @@ pub struct PowerStudiosState {
     pub dep_report: Option<DependencyAuditReport>,
     pub status_banner: String,
     pub extra_report_lines: Vec<String>,
+    pub docker_logs: String,
+    pub env_diff_summary: String,
+    pub sast_cvss_preset: u8,
 }
 
 impl PowerStudiosState {
@@ -267,18 +270,40 @@ pub fn render_power_studio_tab(
                 h_flex().gap(px(8.0)).child(action_btn(
                     t,
                     palette.primary,
-                    "Run EXPLAIN Index Advisor",
+                    "Run Live SQLite EXPLAIN QUERY PLAN",
                     cx.listener(|this, _ev, _win, cx| {
+                        let sql = if this.power_studio_input_draft.trim().is_empty() {
+                            "SELECT * FROM sqlite_master WHERE type = 'table' ORDER BY name".to_string()
+                        } else {
+                            this.power_studio_input_draft.trim().to_string()
+                        };
+                        let db_path = this
+                            .open_tabs
+                            .iter()
+                            .find_map(|tab| match tab.kind {
+                                crate::OpenDocumentKind::Sqlite { .. } => Some(tab.path.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(paths::state_db_file);
                         let st = this.ensure_power_studios();
-                        let advice = analyze_explain_plan(
-                            "SELECT * FROM usage_events WHERE session_id = 't1' ORDER BY ts DESC",
-                            &[
-                                "SCAN usage_events".into(),
-                                "USE TEMP B-TREE FOR ORDER BY".into(),
-                            ],
-                        );
-                        st.status_banner = format!("Plan Health Score: {}/100", advice.score);
-                        st.db_advice = Some(advice);
+                        match explain_sqlite_query(&db_path, &sql) {
+                            Ok(advice) => {
+                                st.status_banner = format!(
+                                    "Live EXPLAIN on `{}` · Health Score: {}/100",
+                                    db_path.file_name().and_then(|n| n.to_str()).unwrap_or("state.sqlite"),
+                                    advice.score
+                                );
+                                st.db_advice = Some(advice);
+                            }
+                            Err(e) => {
+                                let advice = analyze_explain_plan(
+                                    &sql,
+                                    &[format!("SQLite EXPLAIN note: {e}")],
+                                );
+                                st.status_banner = format!("Static Plan Score: {}/100 ({e})", advice.score);
+                                st.db_advice = Some(advice);
+                            }
+                        }
                         cx.notify();
                     }),
                 )),
@@ -313,7 +338,70 @@ pub fn render_power_studio_tab(
             if let Some(d) = st.and_then(|s| s.docker.as_ref()) {
                 body = body.child(info_row(t, "Engine Status", &d.status_message));
                 for c in d.containers.iter().take(12) {
-                    body = body.child(info_row(t, &format!("{} ({})", c.name, c.image), &format!("{} · {}", c.status, c.ports)));
+                    let cid_start = c.id.clone();
+                    let cid_stop = c.id.clone();
+                    let cid_restart = c.id.clone();
+                    let cid_logs = c.id.clone();
+                    let cname = c.name.clone();
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .gap(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(t.bg_panel)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_primary)
+                                    .child(format!("{} ({}) · {}", c.name, c.image, c.status)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(4.0))
+                                    .child(action_btn(t, t.bg_elevated, "▶", cx.listener(move |this, _ev, _win, cx| {
+                                        let msg = container_action(&cid_start, "start");
+                                        let snap = inspect_docker_environment();
+                                        let st = this.ensure_power_studios();
+                                        st.status_banner = msg;
+                                        st.docker = Some(snap);
+                                        cx.notify();
+                                    })))
+                                    .child(action_btn(t, t.bg_elevated, "■", cx.listener(move |this, _ev, _win, cx| {
+                                        let msg = container_action(&cid_stop, "stop");
+                                        let snap = inspect_docker_environment();
+                                        let st = this.ensure_power_studios();
+                                        st.status_banner = msg;
+                                        st.docker = Some(snap);
+                                        cx.notify();
+                                    })))
+                                    .child(action_btn(t, t.bg_elevated, "↻", cx.listener(move |this, _ev, _win, cx| {
+                                        let msg = container_action(&cid_restart, "restart");
+                                        let snap = inspect_docker_environment();
+                                        let st = this.ensure_power_studios();
+                                        st.status_banner = msg;
+                                        st.docker = Some(snap);
+                                        cx.notify();
+                                    })))
+                                    .child(action_btn(t, t.bg_elevated, "Logs", cx.listener(move |this, _ev, _win, cx| {
+                                        let logs = fetch_container_logs(&cid_logs, 60);
+                                        let st = this.ensure_power_studios();
+                                        st.status_banner = format!("Fetched {} log line(s) for `{cname}`", logs.len());
+                                        st.docker_logs = logs.join("\n");
+                                        cx.notify();
+                                    }))),
+                            ),
+                    );
+                }
+                if let Some(logs) = st.map(|s| &s.docker_logs).filter(|l| !l.is_empty()) {
+                    body = body.child(code_card(t, "Container Logs", logs.clone()));
                 }
                 for im in d.images.iter().take(8) {
                     body = body.child(info_row(t, &format!("{}:{}", im.repository, im.tag), &im.size));
@@ -325,12 +413,34 @@ pub fn render_power_studio_tab(
             body = body.child(
                 h_flex()
                     .gap(px(8.0))
+                    .flex_wrap()
                     .child(action_btn(t, palette.primary, "Scan Workspace Secret Leaks", cx.listener(|this, _ev, _win, cx| {
                         let root = std::path::PathBuf::from(&this.project_path);
                         let st = this.ensure_power_studios();
                         let leaks = scan_workspace_secret_leaks(&root, 250);
                         st.status_banner = format!("Pre-commit secret scan: {} finding(s)", leaks.len());
                         st.secret_leaks = leaks;
+                        cx.notify();
+                    })))
+                    .child(action_btn(t, t.bg_elevated, "Diff vs .env.example", cx.listener(|this, _ev, _win, cx| {
+                        let root = std::path::PathBuf::from(&this.project_path);
+                        let env_raw = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
+                        let ex_raw = std::fs::read_to_string(root.join(".env.example")).unwrap_or_default();
+                        let env_entries = parse_env_text(&env_raw);
+                        let ex_entries = parse_env_text(&ex_raw);
+                        let diff = diff_env_against_example(&env_entries, &ex_entries);
+                        let st = this.ensure_power_studios();
+                        st.env_entries = env_entries;
+                        st.status_banner = format!(
+                            "Env Diff: {} missing, {} extra, {} empty",
+                            diff.missing_in_env.len(),
+                            diff.extra_in_env.len(),
+                            diff.empty_values.len()
+                        );
+                        st.env_diff_summary = format!(
+                            "Missing in .env: {:?}\nExtra in .env: {:?}\nEmpty values: {:?}",
+                            diff.missing_in_env, diff.extra_in_env, diff.empty_values
+                        );
                         cx.notify();
                     })))
                     .child(action_btn(t, t.bg_elevated, if unmasked { "Mask Secrets" } else { "Reveal .env" }, cx.listener(|this, _ev, _win, cx| {
@@ -340,6 +450,9 @@ pub fn render_power_studio_tab(
                     }))),
             );
             if let Some(s) = st {
+                if !s.env_diff_summary.is_empty() {
+                    body = body.child(code_card(t, ".env vs .env.example Diff", s.env_diff_summary.clone()));
+                }
                 for e in s.env_entries.iter().take(12) {
                     let display = if e.is_sensitive && !s.env_unmasked {
                         mask_secret_value(&e.value)
@@ -448,6 +561,35 @@ pub fn render_power_studio_tab(
                         st.cyberchef_output = cyberchef::sha256_hex(st.cyberchef_input.as_bytes());
                         st.status_banner = "Computed SHA-256 digest".into();
                         cx.notify();
+                    })))
+                    .child(action_btn(t, t.bg_elevated, "URL Encode", cx.listener(|this, _ev, _win, cx| {
+                        let custom = this.power_studio_input_draft.trim().to_string();
+                        let st = this.ensure_power_studios();
+                        if !custom.is_empty() {
+                            st.cyberchef_input = custom;
+                        }
+                        st.cyberchef_output = cyberchef::url_encode(&st.cyberchef_input);
+                        st.status_banner = "URL-encoded input".into();
+                        cx.notify();
+                    })))
+                    .child(action_btn(t, t.bg_elevated, "URL Decode", cx.listener(|this, _ev, _win, cx| {
+                        let custom = this.power_studio_input_draft.trim().to_string();
+                        let st = this.ensure_power_studios();
+                        let src = if custom.is_empty() { st.cyberchef_input.clone() } else { custom };
+                        st.cyberchef_output = cyberchef::url_decode(&src);
+                        st.status_banner = "URL-decoded input".into();
+                        cx.notify();
+                    })))
+                    .child(action_btn(t, t.bg_elevated, "Regex Test", cx.listener(|this, _ev, _win, cx| {
+                        let pat = this.power_studio_input_draft.trim().to_string();
+                        let st = this.ensure_power_studios();
+                        let effective_pat = if pat.is_empty() { "[A-Za-z0-9_]+".to_string() } else { pat };
+                        st.cyberchef_output = match cyberchef::test_regex_matches(&effective_pat, &st.cyberchef_input) {
+                            Ok(hits) => format!("{} match(es) for /{effective_pat}/:\n{}", hits.len(), hits.join("\n")),
+                            Err(e) => format!("Regex error: {e}"),
+                        };
+                        st.status_banner = "Evaluated live regex".into();
+                        cx.notify();
                     }))),
             );
             if let Some(s) = st {
@@ -476,43 +618,81 @@ pub fn render_power_studio_tab(
                         });
                     let entries = analyze_codelens_and_complexity(&src);
                     let st = this.ensure_power_studios();
-                    st.status_banner = format!("Analyzed {} function(s)", entries.len());
+                    st.status_banner = format!("Analyzed {} function(s) — click any row to jump to line", entries.len());
                     st.codelens_entries = entries;
                     cx.notify();
                 }),
             ));
             if let Some(s) = st {
-                let text = s
-                    .codelens_entries
+                let first_code_idx = ws
+                    .open_tabs
                     .iter()
-                    .take(24)
-                    .map(|e| {
-                        format!(
-                            "L{:>4}  fn {:<32}  CC={:<3} [{}]  ({})",
-                            e.line_no,
-                            e.symbol_name,
-                            e.cyclomatic_complexity,
-                            e.rating,
-                            e.actions.join(" | ")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                body = body.child(code_card(t, "Cyclomatic Complexity & CodeLens", text));
+                    .position(|tab| matches!(tab.kind, crate::OpenDocumentKind::Code(_)));
+                for e in s.codelens_entries.iter().take(24) {
+                    let line_jump = e.line_no.saturating_sub(1);
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(t.bg_panel)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(palette.primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    if let Some(idx) = first_code_idx {
+                                        this.active_tab_idx = Some(idx);
+                                        this.move_editor_cursor_to_row(line_jump);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_primary)
+                                    .child(format!("L{:>4}  fn {}  (CC={} [{}])", e.line_no, e.symbol_name, e.cyclomatic_complexity, e.rating)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.primary)
+                                    .child("Jump →"),
+                            ),
+                    );
+                }
             }
         }
         PowerStudioKind::BinaryReSuite => {
             body = body.child(action_btn(
                 t,
                 palette.primary,
-                "Inspect Current Executable (PE/Entropy/Strings)",
+                "Inspect Binary (Input Path or Current Exe)",
                 cx.listener(|this, _ev, _win, cx| {
-                    let exe = std::env::current_exe().unwrap_or_default();
-                    let rep = inspect_binary_file(&exe).ok();
+                    let custom = this.power_studio_input_draft.trim();
+                    let target = if !custom.is_empty() {
+                        let p = std::path::PathBuf::from(custom);
+                        if p.is_absolute() { p } else { std::path::PathBuf::from(&this.project_path).join(p) }
+                    } else {
+                        std::env::current_exe().unwrap_or_default()
+                    };
+                    let rep = inspect_binary_file(&target);
                     let st = this.ensure_power_studios();
-                    if let Some(r) = rep {
-                        st.status_banner = format!("{} · {} · H={:.2}", r.format, r.arch, r.overall_entropy);
-                        st.binary_report = Some(r);
+                    match rep {
+                        Ok(r) => {
+                            st.status_banner = format!("{} · {} · H={:.2} · {} strings", r.format, r.arch, r.overall_entropy, r.strings_sample.len());
+                            st.binary_report = Some(r);
+                        }
+                        Err(e) => {
+                            st.status_banner = format!("Binary inspect failed: {e}");
+                        }
                     }
                     cx.notify();
                 }),
@@ -536,23 +716,25 @@ pub fn render_power_studio_tab(
                 }
                 lines.push("--- Entry Disassembly Preview ---".into());
                 lines.extend(rep.entry_disasm_preview.iter().take(8).cloned());
+                if !rep.strings_sample.is_empty() {
+                    lines.push(format!("--- Printable Strings Sample ({}) ---", rep.strings_sample.len()));
+                    lines.extend(rep.strings_sample.iter().take(18).cloned());
+                }
                 body = body.child(code_card(t, "Native Binary RE Report", lines.join("\n")));
             }
         }
         PowerStudioKind::SastSecurityAuditor => {
-            let cvss = calculate_cvss_31(Cvss31Input {
-                av: 0.85,
-                ac: 0.77,
-                pr: 0.85,
-                ui: 0.85,
-                scope_changed: false,
-                c: 0.56,
-                i: 0.56,
-                a: 0.56,
-            });
+            let preset = st.map(|s| s.sast_cvss_preset).unwrap_or(0);
+            let cvss_in = match preset {
+                1 => Cvss31Input { av: 0.55, ac: 0.44, pr: 0.62, ui: 0.62, scope_changed: false, c: 0.22, i: 0.22, a: 0.0 },
+                2 => Cvss31Input { av: 0.85, ac: 0.77, pr: 0.85, ui: 0.85, scope_changed: true, c: 0.56, i: 0.56, a: 0.56 },
+                _ => Cvss31Input { av: 0.85, ac: 0.77, pr: 0.85, ui: 0.85, scope_changed: false, c: 0.56, i: 0.56, a: 0.56 },
+            };
+            let cvss = calculate_cvss_31(cvss_in);
             body = body.child(
                 h_flex()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
+                    .flex_wrap()
                     .items_center()
                     .child(action_btn(t, palette.primary, "Run Workspace SAST Scan", cx.listener(|this, _ev, _win, cx| {
                         let root = std::path::PathBuf::from(&this.project_path);
@@ -562,7 +744,19 @@ pub fn render_power_studio_tab(
                         st.sast_findings = findings;
                         cx.notify();
                     })))
-                    .child(badge(t, t.accent_danger, &format!("CVSS 3.1 Sample: {:.1} ({})", cvss.base_score, cvss.rating))),
+                    .child(action_btn(t, t.bg_elevated, "CVSS: Net/High", cx.listener(|this, _ev, _win, cx| {
+                        this.ensure_power_studios().sast_cvss_preset = 0;
+                        cx.notify();
+                    })))
+                    .child(action_btn(t, t.bg_elevated, "CVSS: Local/Low", cx.listener(|this, _ev, _win, cx| {
+                        this.ensure_power_studios().sast_cvss_preset = 1;
+                        cx.notify();
+                    })))
+                    .child(action_btn(t, t.bg_elevated, "CVSS: Crit Scope", cx.listener(|this, _ev, _win, cx| {
+                        this.ensure_power_studios().sast_cvss_preset = 2;
+                        cx.notify();
+                    })))
+                    .child(badge(t, t.accent_danger, &format!("CVSS 3.1: {:.1} ({})", cvss.base_score, cvss.rating))),
             );
             if let Some(s) = st {
                 let text = s

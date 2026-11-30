@@ -29,6 +29,7 @@ pub enum VimAction {
     PasteRegister(String),
     DeleteChar,
     Undo,
+    PlayMacro(Vec<String>),
 }
 
 /// Native Vim & Helix Modal Editing Engine with pending operator buffer & macro recording (Fase 79).
@@ -98,6 +99,14 @@ impl VimModalEngine {
                     }
                     return VimAction::None;
                 }
+                ('@', k) if k.len() == 1 => {
+                    if let Some(r) = k.chars().next() {
+                        if let Some(seq) = self.macros.get(&r).cloned() {
+                            return VimAction::PlayMacro(seq);
+                        }
+                    }
+                    return VimAction::None;
+                }
                 _ => {}
             }
         }
@@ -146,7 +155,37 @@ impl VimModalEngine {
                 }
                 VimAction::None
             }
+            "@" => {
+                self.pending_key = Some('@');
+                VimAction::None
+            }
             _ => VimAction::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vim_modal_records_and_plays_back_macros_and_visual_mode() {
+        let mut vim = VimModalEngine { enabled: true, ..Default::default() };
+        assert_eq!(vim.handle_key("v"), VimAction::EnterVisual);
+        assert_eq!(vim.mode, VimMode::Visual);
+        assert_eq!(vim.handle_key("escape"), VimAction::EnterNormal);
+        assert_eq!(vim.mode, VimMode::Normal);
+
+        assert_eq!(vim.handle_key("q"), VimAction::None);
+        assert_eq!(vim.handle_key("a"), VimAction::None);
+        assert_eq!(vim.handle_key("w"), VimAction::MoveWordForward);
+        assert_eq!(vim.handle_key("x"), VimAction::DeleteChar);
+        assert_eq!(vim.handle_key("q"), VimAction::None);
+
+        assert_eq!(vim.handle_key("@"), VimAction::None);
+        assert_eq!(
+            vim.handle_key("a"),
+            VimAction::PlayMacro(vec!["w".to_string(), "x".to_string()])
+        );
     }
 }

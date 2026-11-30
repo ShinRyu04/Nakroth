@@ -111,6 +111,14 @@ pub struct AgentThread {
     pub attention: ThreadAttentionState,
     #[serde(default)]
     pub is_closed: bool,
+    /// Immutable per-chat isolated workspace folder (`<Documents>/Nakroth Chats/YYYY-MM-DD <slug>/`),
+    /// created lazily on the first message sent in Chat Mode.
+    #[serde(default)]
+    pub chat_workspace_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
     #[serde(skip)]
     pub thinking_started_at: Option<std::time::Instant>,
 }
@@ -146,8 +154,79 @@ impl AgentThread {
             to_check: false,
             attention: ThreadAttentionState::Read,
             is_closed: false,
+            chat_workspace_dir: None,
+            pinned: false,
+            archived: false,
             thinking_started_at: None,
         }
+    }
+
+    /// Searches both thread title AND full message transcript (user + assistant blocks).
+    pub fn matches_fulltext(&self, query_lower: &str) -> bool {
+        let q = query_lower.trim();
+        if q.is_empty() {
+            return true;
+        }
+        if self.title.to_ascii_lowercase().contains(q) {
+            return true;
+        }
+        for blk in &self.blocks {
+            match blk {
+                TranscriptBlock::UserBubble { text, .. }
+                | TranscriptBlock::AssistantMarkdown { text, .. } => {
+                    if text.to_ascii_lowercase().contains(q) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Counts occurrences of `query_lower` across all user and assistant transcript blocks.
+    pub fn count_transcript_matches(&self, query_lower: &str) -> usize {
+        let q = query_lower.trim();
+        if q.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for blk in &self.blocks {
+            match blk {
+                TranscriptBlock::UserBubble { text, .. }
+                | TranscriptBlock::AssistantMarkdown { text, .. } => {
+                    count += text.to_ascii_lowercase().matches(q).count();
+                }
+                _ => {}
+            }
+        }
+        count
+    }
+
+    /// Exports the conversation transcript to clean, portable Markdown.
+    pub fn export_to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("# {}\n\n", self.title));
+        out.push_str(&format!(
+            "- **Provider**: `{:?}`\n- **Model**: `{}`\n\n---\n\n",
+            self.provider, self.model_id
+        ));
+        for blk in &self.blocks {
+            match blk {
+                TranscriptBlock::UserBubble { text, .. } => {
+                    out.push_str("## User\n\n");
+                    out.push_str(text.trim());
+                    out.push_str("\n\n");
+                }
+                TranscriptBlock::AssistantMarkdown { text, .. } => {
+                    out.push_str("## Assistant\n\n");
+                    out.push_str(text.trim());
+                    out.push_str("\n\n");
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn mark_working(&mut self) {
@@ -847,4 +926,30 @@ pub fn render_right_ai_panel(
         .child(render_companion_bar(animator, &thread.meter, theme))
         .child(transcript)
         .child(composer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentThread, TranscriptBlock};
+
+    #[::core::prelude::v1::test]
+    fn chat_thread_supports_fulltext_search_match_counting_and_markdown_export() {
+        let mut th = AgentThread::new("chat-1", "Brainstorm", "Chat");
+        th.push_user_message("Explain Rust ownership and borrowing clearly");
+        th.blocks.push(TranscriptBlock::AssistantMarkdown {
+            message_id: "m-1".into(),
+            text: "Rust ownership prevents data races. Borrowing lets you reference data safely.".into(),
+        });
+
+        assert!(th.matches_fulltext("borrowing"));
+        assert!(th.matches_fulltext("data races"));
+        assert!(!th.matches_fulltext("nonexistent-token-xyz"));
+        assert_eq!(th.count_transcript_matches("rust"), 2);
+        assert_eq!(th.count_transcript_matches("borrowing"), 2);
+
+        let md = th.export_to_markdown();
+        assert!(md.contains("## User"));
+        assert!(md.contains("## Assistant"));
+        assert!(md.contains("Rust ownership prevents data races."));
+    }
 }

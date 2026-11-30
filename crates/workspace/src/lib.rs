@@ -5,7 +5,9 @@ pub mod chrome;
 pub mod context_menus;
 pub mod crash;
 pub mod editor_area;
+pub mod fleet_engine;
 pub mod fleet_views;
+pub mod ide_runtime;
 pub mod mascot_soundboard;
 pub mod modes_views;
 pub mod native_dialogs;
@@ -218,6 +220,10 @@ pub enum InputTarget {
     CreateSkillName,
     CreateSkillDesc,
     TerminalCustomFont,
+    FleetNewTaskTitle,
+    FleetNewTaskPrompt,
+    FleetTaskComposer,
+    ChatTranscriptFind,
 }
 
 #[derive(Debug, Clone)]
@@ -531,6 +537,7 @@ pub struct NakrothRootWindow {
     pub terminal_tabs: Vec<TerminalTabSlot>,
     pub active_terminal_tab_idx: usize,
     pub terminal_sel_dragging: bool,
+    pub terminal_sel_is_split: bool,
     pub ext_tab_installed: bool,
     pub ext_sort: MarketplaceSortBy,
     pub ext_loading: bool,
@@ -777,6 +784,36 @@ pub struct NakrothRootWindow {
     pub omp_repair_status: Option<String>,
     pub fleet_worktree_files_cache: Vec<(String, bool)>,
     pub fleet_panel_draft: String,
+    // Clean-Room Fleet & Chat Mode Runtime State
+    pub fleet_new_task_open: bool,
+    pub fleet_new_task_title: String,
+    pub fleet_new_task_prompt: String,
+    pub fleet_new_task_agent: String,
+    pub fleet_new_task_error: String,
+    pub fleet_task_drafts: std::collections::HashMap<String, String>,
+    pub fleet_focused_task_id: Option<String>,
+    pub fleet_active_terminal_task_id: Option<String>,
+    pub fleet_task_ptys: std::collections::HashMap<String, pty_terminal::InteractivePtySession>,
+    pub fleet_last_parsed_captain_msg_id: String,
+    pub fleet_captain_panel_open: bool,
+    pub chat_find_open: bool,
+    pub chat_find_query: String,
+    pub chat_find_match_idx: usize,
+    pub chat_show_archived: bool,
+    pub chat_delete_confirm_idx: Option<usize>,
+    pub chat_export_toast: String,
+    pub chat_artifact_preview_source: bool,
+    pub chat_editor_threads_collapsed: bool,
+    // Live LSP, Real DAP, Checkpoints Rewind, & Output Channel Selector
+    pub checkpoint_mgr: storage::checkpoint::CheckpointManager,
+    pub can_undo_checkpoint_rewind: bool,
+    pub checkpoint_toast: String,
+    pub debug_call_stack: Vec<String>,
+    pub debug_variables: Vec<(String, String)>,
+    pub lsp_doc_version: i32,
+    pub output_selected_channel: String,
+    pub explorer_clipboard_path: Option<PathBuf>,
+    pub keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard,
 }
 
 impl Drop for NakrothRootWindow {
@@ -1414,6 +1451,7 @@ impl NakrothRootWindow {
             }],
             active_terminal_tab_idx: 0,
             terminal_sel_dragging: false,
+            terminal_sel_is_split: false,
             ext_tab_installed: false,
             ext_sort: MarketplaceSortBy::InstallCount,
             ext_loading: false,
@@ -1653,6 +1691,34 @@ impl NakrothRootWindow {
             omp_repair_status: None,
             fleet_worktree_files_cache: fleet_core::list_worktree_files(&root_path, 32),
             fleet_panel_draft: String::new(),
+            fleet_new_task_open: false,
+            fleet_new_task_title: String::new(),
+            fleet_new_task_prompt: String::new(),
+            fleet_new_task_agent: "claude".to_string(),
+            fleet_new_task_error: String::new(),
+            fleet_task_drafts: std::collections::HashMap::new(),
+            fleet_focused_task_id: None,
+            fleet_active_terminal_task_id: None,
+            fleet_task_ptys: std::collections::HashMap::new(),
+            fleet_last_parsed_captain_msg_id: String::new(),
+            fleet_captain_panel_open: false,
+            chat_find_open: false,
+            chat_find_query: String::new(),
+            chat_find_match_idx: 0,
+            chat_show_archived: false,
+            chat_delete_confirm_idx: None,
+            chat_export_toast: String::new(),
+            chat_artifact_preview_source: false,
+            chat_editor_threads_collapsed: false,
+            checkpoint_mgr: storage::checkpoint::CheckpointManager::new(paths::checkpoints_dir()),
+            can_undo_checkpoint_rewind: false,
+            checkpoint_toast: String::new(),
+            debug_call_stack: Vec::new(),
+            debug_variables: Vec::new(),
+            lsp_doc_version: 1,
+            output_selected_channel: "Nakroth".to_string(),
+            explorer_clipboard_path: None,
+            keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard::default(),
         };
         ws.mobile_vps_ssh_port_draft = ws.settings.mobile_vps_ssh_port.to_string();
         ws.active_thread.project_path = ws.project_path.clone();
@@ -1668,6 +1734,13 @@ impl NakrothRootWindow {
                     ws.active_thread = ws.ai_threads[ws.active_thread_idx].clone();
                 }
             }
+        }
+        if !saved_session.chat_threads.is_empty() {
+            ws.chat_threads = saved_session.chat_threads.clone();
+            ws.active_chat_thread_idx = saved_session
+                .active_chat_thread_idx
+                .min(ws.chat_threads.len() - 1);
+            ws.active_chat_thread = ws.chat_threads[ws.active_chat_thread_idx].clone();
         }
         ws.project_threads.entry(ws.project_path.clone()).or_insert_with(|| {
             session_ipc::SavedProjectThreads {
@@ -1730,6 +1803,8 @@ impl NakrothRootWindow {
         let _ = computer_use::ensure_agent_bridge_started(paths::app_data_dir().join("captures"));
         ws.sync_theme_translucency();
         ws.ensure_lazy_node_ext_host();
+        ws.load_fleet_ledger_for_project();
+        let _ = paths::cleanup_empty_chat_folders(&ws.effective_chat_dir());
         ws.persist_session_snapshot(None);
         ws
     }
@@ -1811,6 +1886,18 @@ impl NakrothRootWindow {
             .map(|t| t.path.to_string_lossy().into_owned());
         if let Some(wb) = window_bounds {
             prev.window_bounds = Some(wb);
+        } else if self.last_viewport_w >= 640.0 && self.last_viewport_h >= 420.0 {
+            let (old_x, old_y) = prev
+                .window_bounds
+                .as_ref()
+                .map(|b| (b.x, b.y))
+                .unwrap_or((80.0, 60.0));
+            prev.window_bounds = Some(session_ipc::SavedWindowBounds {
+                x: old_x,
+                y: old_y,
+                width: self.last_viewport_w,
+                height: self.last_viewport_h,
+            });
         }
         let mut proj_map = self.project_threads.clone();
         let mut cur_threads = self.ai_threads.clone();
@@ -1825,6 +1912,12 @@ impl NakrothRootWindow {
             },
         );
         prev.project_threads = proj_map;
+        let mut saved_chats = self.chat_threads.clone();
+        if let Some(slot) = saved_chats.get_mut(self.active_chat_thread_idx) {
+            *slot = self.active_chat_thread.clone();
+        }
+        prev.chat_threads = saved_chats;
+        prev.active_chat_thread_idx = self.active_chat_thread_idx;
         session_ipc::save_session_state(&prev);
 
         // Save Hot Exit buffers for any unsaved dirty code tabs
@@ -2601,7 +2694,7 @@ impl NakrothRootWindow {
                     self.open_external_url(&uri);
                 }
                 vsix_ext::node_host::NodeHostEvent::ClipboardWrite { text } => {
-                    let _ = computer_use::clipboard_write(&text);
+                    let _ = computer_use::clipboard_write_raw(&text);
                 }
                 vsix_ext::node_host::NodeHostEvent::TerminalCommand { name, text } => {
                     self.output_channels.push("Extensions", format!("[term:{name}] {text}"));
@@ -2900,7 +2993,7 @@ impl NakrothRootWindow {
             ("Swiss Paper Minimal Light", "#e11d48", 3u8),
         ];
         let (v, hex, surf) = vibes[seed % vibes.len()];
-        if self.ai_creator_mode == 0 {
+        if self.ai_creator_mode <= 1 {
             self.ai_theme_prompt = v.to_string();
             self.ai_theme_accent_hex = hex.to_string();
             self.ai_theme_surface_mode = surf;
@@ -3157,7 +3250,7 @@ impl NakrothRootWindow {
         self.ext_loading = true;
         self.ext_error = None;
         let cache_dir = paths::app_data_dir().join("vsx-icons");
-        let page_size = if page_num == 1 && !append { 36 } else { 50 };
+        let page_size = if page_num == 1 && !append { 80 } else { 100 };
         cx.spawn(async move |this, cx| {
             // Stage 1: Fast JSON search ONLY (~200-350ms, ZERO blocking on 100 icons!)
             let cache_dir_s1 = cache_dir.clone();
@@ -3601,33 +3694,72 @@ impl NakrothRootWindow {
     }
 
     pub fn creator_launch_fleet_blueprint(&mut self, squad_idx: usize, _cx: &mut Context<Self>) {
-        let specs: &[(&str, AgentProviderKind)] = match squad_idx {
-            1 => &[
-                ("Auditor · Claude", AgentProviderKind::ClaudeCodeCli),
-                ("Verifier · OMP", AgentProviderKind::OmpCli),
-                ("Patcher · Codex", AgentProviderKind::CodexCli),
-            ],
-            2 => &[
-                ("Refactor · Claude", AgentProviderKind::ClaudeCodeCli),
-                ("QA Tests · OMP", AgentProviderKind::OmpCli),
-            ],
-            3 => &[
-                ("UI Designer · Gemini", AgentProviderKind::GeminiCli),
-                ("API Builder · Claude", AgentProviderKind::ClaudeCodeCli),
-            ],
-            _ => &[
-                ("Architect · Claude", AgentProviderKind::ClaudeCodeCli),
-                ("Frontend · Gemini", AgentProviderKind::GeminiCli),
-                ("Backend · Codex", AgentProviderKind::CodexCli),
-            ],
+        let (goal, specs): (&str, &[(&str, &str, &str)]) = match squad_idx {
+            1 => (
+                "Security Audit & Patch Squad",
+                &[
+                    ("Security Auditor", "claude", "Audit the codebase for security issues, unsafe patterns, and access control flaws. Produce a concrete remediation list."),
+                    ("Verification Runner", "omp", "Run existing test suites, linters, and static checks to establish a clean baseline and verify fixes."),
+                    ("Patch Implementer", "codex", "Apply targeted security patches cleanly on this isolated branch and add regression tests."),
+                ],
+            ),
+            2 => (
+                "Refactor & QA Coverage Squad",
+                &[
+                    ("Module Refactorer", "claude", "Identify complex hotspots and refactor into clean, well-typed modules without changing public behavior."),
+                    ("QA Test Author", "omp", "Write comprehensive unit and integration tests covering edge cases and recent changes."),
+                ],
+            ),
+            3 => (
+                "UI & API Full-Stack Squad",
+                &[
+                    ("UI Designer", "gemini", "Refine component layout, responsiveness, and visual polish while preserving palette consistency."),
+                    ("API Engineer", "claude", "Design and implement backend endpoints, validation, and typed contracts."),
+                ],
+            ),
+            _ => (
+                "Full-Stack Delivery Squad",
+                &[
+                    ("System Architect", "claude", "Map the architecture, define interfaces, and ensure clean module boundaries."),
+                    ("Frontend Engineer", "gemini", "Implement the UI views, interactions, and state wiring."),
+                    ("Backend Engineer", "codex", "Implement core data logic, persistence, and verification tests."),
+                ],
+            ),
         };
-        let root = PathBuf::from(&self.project_path);
-        let branch = self.git_branch.clone();
-        for (label, prov) in specs {
-            self.fleet.spawn_task(label, &branch, root.clone(), prov.clone(), None);
-        }
+        let rows: Vec<fleet_core::CaptainProposalRow> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, (title, agent_key, prompt))| fleet_core::CaptainProposalRow {
+                id: format!("bp-row-{i}"),
+                title: (*title).to_string(),
+                agent_key: (*agent_key).to_string(),
+                branch_slug: title
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect(),
+                prompt: (*prompt).to_string(),
+                status: fleet_core::ProposalRowStatus::Pending,
+                task_id: None,
+                error: None,
+            })
+            .collect();
+        let prop = fleet_core::CaptainProposal {
+            id: format!("blueprint-{}", chrono::Utc::now().timestamp_millis()),
+            goal: goal.to_string(),
+            rows,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.fleet.captain_last_directive = goal.to_string();
+        self.fleet.proposals.insert(0, prop);
         self.mode = WorkspaceMode::Fleet;
-        self.settings_status_toast = format!("Launched {} squad tasks in Fleet!", specs.len());
+        self.record_fleet_ledger_event(
+            None,
+            "Creator",
+            "blueprint_proposed",
+            &format!("Queued `{goal}` ({} tasks) — click Approve All to spawn real Git worktrees", specs.len()),
+        );
+        self.settings_status_toast = format!("Queued `{goal}` in Fleet — click Approve All to spawn worktrees!");
     }
 
     pub fn creator_trigger_active_lab(&mut self, cx: &mut Context<Self>) {
@@ -3769,8 +3901,16 @@ impl NakrothRootWindow {
             7 => format!("Return ONLY valid Mermaid diagram syntax (flowchart TD or sequenceDiagram, no prose) for: {user_prompt}"),
             8 => format!("Return ONLY clean runnable code (no markdown fences) for starter file (mode={sub_tab}): {user_prompt}"),
             9 => format!("Return ONLY clean schema code (mode 0=SQL,1=TS,2=Rust,3=OpenAPI; active={sub_tab}) for entities: {user_prompt}"),
-            11 => format!("Write a concise, clean Markdown README/doc for project `{}` with notes: {user_prompt}", self.project_name),
-            12 => format!("Write a crisp PR description / release notes based on: {user_prompt}"),
+            11 => {
+                let (_, scan_summary) = creator_labs::scan_and_generate_docs(Path::new(&cwd), &self.project_name, sub_tab);
+                let clipped: String = scan_summary.chars().take(3500).collect();
+                format!("Write a concise, accurate Markdown README/doc for project `{}`.\nReal workspace scan:\n{clipped}\n\nExtra user notes: {user_prompt}", self.project_name)
+            }
+            12 => {
+                let git_ctx = creator_labs::generate_git_pr_or_release(Path::new(&cwd), sub_tab);
+                let clipped: String = git_ctx.chars().take(3500).collect();
+                format!("Write a crisp PR description / release notes based on REAL git history/diff below:\n{clipped}\n\nExtra user notes: {user_prompt}")
+            }
             13 => format!("Write a clean Markdown SKILL.md / AGENTS.md rule for: {user_prompt}"),
             _ => format!("Generate concise clean output for: {user_prompt}"),
         };
@@ -3991,6 +4131,7 @@ impl NakrothRootWindow {
                 match res {
                     Ok(reply) => {
                         if (lab == 0 || lab == 1) && reply.contains('{') {
+                            let mut parsed_json: Option<serde_json::Value> = None;
                             if let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reply[s..=e]) {
                                     if let Some(acc) = v.get("accent_primary").and_then(|x| x.as_str()) {
@@ -4002,9 +4143,26 @@ impl NakrothRootWindow {
                                     if v.get("appearance").and_then(|x| x.as_str()).is_some_and(|a| a.eq_ignore_ascii_case("light")) {
                                         ws.ai_theme_surface_mode = 3;
                                     }
+                                    parsed_json = Some(v);
                                 }
                             }
                             ws.generate_and_apply_ai_theme();
+                            // Apply ALL AI-generated hex tokens instead of discarding 80% of them!
+                            if let Some(ref v) = parsed_json {
+                                let apply_hex = |key: &str| -> Option<gpui::Rgba> {
+                                    v.get(key).and_then(|x| x.as_str()).and_then(theme_core::parse_hex_rgba)
+                                };
+                                if let Some(c) = apply_hex("bg_void") { ws.theme.bg_void = c; }
+                                if let Some(c) = apply_hex("bg_panel") { ws.theme.bg_panel = c; }
+                                if let Some(c) = apply_hex("bg_editor") { ws.theme.bg_editor = c; }
+                                if let Some(c) = apply_hex("accent_primary") {
+                                    ws.theme.accent_primary = c;
+                                    ws.theme.accent_button = c;
+                                }
+                                if let Some(c) = apply_hex("keyword") { ws.theme.syntax.keyword = c; }
+                                if let Some(c) = apply_hex("function") { ws.theme.syntax.function = c; }
+                                if let Some(c) = apply_hex("string") { ws.theme.syntax.string = c; }
+                            }
                             if lab == 0 {
                                 ws.ai_icon_prompt = if ws.ai_theme_prompt.trim().is_empty() { "Obsidian Neon".into() } else { ws.ai_theme_prompt.clone() };
                                 if !ws.ai_theme_accent_hex.is_empty() {
@@ -4018,19 +4176,32 @@ impl NakrothRootWindow {
                                 ws.save_workspace_look_preset();
                                 ws.creator_status_line = format!("AI ({agent} · {model}) forged Full Identity Pack `{}` (Theme + 8 Icons + Logo + Look)!", ws.theme.name);
                             } else {
-                                ws.creator_status_line = format!("AI ({agent} · {model}) forged & applied theme `{}`!", ws.theme.name);
+                                ws.creator_status_line = format!("AI ({agent} · {model}) forged & applied full-token theme `{}`!", ws.theme.name);
                             }
-                        } else if lab == 2 && reply.contains("<svg") {
+                        } else if (lab == 2 || lab == 3) && reply.contains("<svg") {
                             if let (Some(s), Some(e)) = (reply.find("<svg"), reply.rfind("</svg>")) {
                                 let svg_raw = &reply[s..e + 6];
-                                let fname = format!("{}.svg", creative_ai::slugify(&user_prompt, "ai-svg"));
-                                let dest = creative_ai::custom_icons_dir().join(&fname);
-                                if std::fs::write(&dest, svg_raw).is_ok() {
-                                    let cat = ws.ai_icon_target_cat.clone();
-                                    ws.settings.icon_mix_rules.insert(cat.clone(), format!("custom:{fname}"));
-                                    ws.settings.icon_mix_enabled = true;
-                                    let _ = ws.settings.save_to(&paths::settings_file());
-                                    ws.creator_status_line = format!("AI ({agent} · {model}) generated SVG `{fname}` & assigned to `{cat}`!");
+                                if lab == 3 {
+                                    let slug = creative_ai::slugify(&user_prompt, "ai-logo");
+                                    let _ = std::fs::write(creative_ai::custom_icons_dir().join(format!("{slug}-logo.svg")), svg_raw);
+                                    ws.creator_output_text = svg_raw.to_string();
+                                    ws.creator_output_lab = 3;
+                                    ws.creator_status_line = format!("AI ({agent} · {model}) forged Brand Logo SVG `{slug}-logo.svg`!");
+                                } else {
+                                    if sub_tab == 1 {
+                                        ws.generate_full_ai_icon_pack();
+                                    }
+                                    let fname = format!("{}.svg", creative_ai::slugify(&user_prompt, "ai-svg"));
+                                    let dest = creative_ai::custom_icons_dir().join(&fname);
+                                    if std::fs::write(&dest, svg_raw).is_ok() {
+                                        let cat = ws.ai_icon_target_cat.clone();
+                                        ws.settings.icon_mix_rules.insert(cat.clone(), format!("custom:{fname}"));
+                                        ws.settings.icon_mix_enabled = true;
+                                        let _ = ws.settings.save_to(&paths::settings_file());
+                                        ws.creator_output_text = svg_raw.to_string();
+                                        ws.creator_output_lab = 2;
+                                        ws.creator_status_line = format!("AI ({agent} · {model}) generated SVG `{fname}` & assigned to `{cat}`!");
+                                    }
                                 }
                             }
                         } else {
@@ -4973,7 +5144,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     /// Real Stop / Esc interrupt: terminates the running CLI agent subprocess tree cleanly.
     pub fn stop_active_ai_turn(&mut self) {
         use std::sync::atomic::Ordering;
+        let was_running = self.mascot_agent_running;
         self.ai_cancel_flag.store(true, Ordering::SeqCst);
+        if computer_use::is_global_computer_use_allowed() {
+            self.computer_use.on_human_override_or_esc();
+            self.settings.computer_use.enabled = false;
+            let _ = self.settings.save_to(&paths::settings_file());
+        }
         self.pending_permissions.clear();
         let active_slot = self.active_worker_slot;
         self.active_worker_slot = 0;
@@ -5036,10 +5213,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 break;
             }
         }
-        th.blocks.push(TranscriptBlock::AssistantMarkdown {
-            message_id: format!("interrupted-{}", th.blocks.len()),
-            text: "Interrupted by user (Esc).".to_string(),
-        });
+        if was_running && !th.blocks.is_empty() {
+            th.blocks.push(TranscriptBlock::AssistantMarkdown {
+                message_id: format!("interrupted-{}", th.blocks.len()),
+                text: "Interrupted by user (Esc).".to_string(),
+            });
+        }
         self.sync_current_thread_to_pool();
     }
 
@@ -5129,7 +5308,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         let cache_dir = paths::app_data_dir().join("cache").join("ssh-remote").join(&host_alias);
                         let _ = std::fs::create_dir_all(&cache_dir);
                         let fname = remote_path.rsplit('/').next().unwrap_or("remote.txt");
-                        let local_tmp = cache_dir.join(fname);
+                        let mut hash: u64 = 14695981039346656037;
+                        for b in remote_path.as_bytes() {
+                            hash ^= *b as u64;
+                            hash = hash.wrapping_mul(1099511628211);
+                        }
+                        let local_tmp = cache_dir.join(format!("{:08x}-{fname}", hash as u32));
                         if std::fs::write(&local_tmp, &content).is_ok() {
                             ws.remote_file_origins.insert(
                                 local_tmp.clone(),
@@ -5303,6 +5487,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     /// Unified AI turn completion notifier: records to Bell Inbox, displays an in-app toast,
     /// fires a real Windows/macOS/Linux OS desktop notification when unfocused, and plays voice chime.
     pub fn notify_ai_turn_result(&mut self, is_error: bool, thread_title: &str, snippet: &str) {
+        if !is_error {
+            self.maybe_ingest_captain_proposal_from_active_thread();
+            self.maybe_auto_compact_current_thread();
+        }
         let title_clean = if thread_title.trim().is_empty() {
             "AI Agent"
         } else {
@@ -5328,14 +5516,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         if self.settings.notifications_enabled {
             self.inbox.push(prio, &self.project_name, title_clean, &heading, &body);
-            let toast_prefix = if is_error { "⚠" } else { "✓" };
-            let short_body: String = snippet.trim().chars().take(72).collect();
-            self.settings_status_toast = if short_body.is_empty() {
-                format!("{toast_prefix} {heading}")
-            } else {
-                format!("{toast_prefix} {heading} — {short_body}")
-            };
-            if self.inbox.should_fire_os_toast(self.window_is_focused) {
+            // Check real OS foreground window (works even when Nakroth is minimized and GPUI pauses render)
+            let is_focused = voice_and_awake::is_current_process_foreground()
+                .unwrap_or(self.window_is_focused);
+            if self.inbox.should_fire_os_toast(is_focused) {
                 voice_and_awake::fire_os_toast_notification(
                     &format!("Nakroth · {heading}"),
                     &body,
@@ -5724,8 +5908,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             self.ai_active_tool_hint.clear();
                             self.ai_turn_started_at = None;
                             self.sync_target_thread_to_pool(in_chat, &target_tid);
-                            self.start_mascot_celebrate();
-                            self.play_mascot_chime(ChimeEvent::TurnDone);
+                            let th_title = if in_chat {
+                                self.active_chat_thread.title.clone()
+                            } else {
+                                self.active_thread.title.clone()
+                            };
+                            self.notify_ai_turn_result(false, &th_title, "Claude Code response completed");
                         }
                     }
                     Err(err_msg) => {
@@ -5812,8 +6000,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             self.ai_active_tool_hint.clear();
                             self.ai_turn_started_at = None;
                             self.sync_target_thread_to_pool(in_chat, &target_tid);
-                            self.start_mascot_celebrate();
-                            self.play_mascot_chime(ChimeEvent::TurnDone);
+                            let th_title = if in_chat {
+                                self.active_chat_thread.title.clone()
+                            } else {
+                                self.active_thread.title.clone()
+                            };
+                            self.notify_ai_turn_result(false, &th_title, "Antigravity response completed");
                         }
                     }
                     Err(err_msg) => {
@@ -5896,8 +6088,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             self.ai_active_tool_hint.clear();
                             self.ai_turn_started_at = None;
                             self.sync_target_thread_to_pool(in_chat, &target_tid);
-                            self.start_mascot_celebrate();
-                            self.play_mascot_chime(ChimeEvent::TurnDone);
+                            let th_title = if in_chat {
+                                self.active_chat_thread.title.clone()
+                            } else {
+                                self.active_thread.title.clone()
+                            };
+                            self.notify_ai_turn_result(false, &th_title, "Agent response completed");
                         }
                     }
                     Err(err_msg) => {
@@ -5992,6 +6188,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     self.active_thread.apply_event(ev, &mut self.mascot_animator);
                 }
                 self.sync_current_thread_to_pool();
+                self.notify_ai_turn_result(
+                    true,
+                    "AI Agent",
+                    "Agent produced no output for 180s and was reset.",
+                );
                 if self.transcript_auto_follow {
                     self.transcript_scroll_handle.scroll_to_bottom();
                 }
@@ -6139,39 +6340,80 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             changed = true;
         }
 
-        // 3. Fleet Real Parallel CLI Workers
+        // 3. Fleet Real Parallel CLI Workers & Per-Task Independent PTYs
+        let active_running_agents = (if self.mascot_agent_running { 1usize } else { 0usize })
+            + self
+                .fleet
+                .tasks
+                .iter()
+                .filter(|t| t.phase == fleet_core::TaskPhase::Working)
+                .count();
+        self.keep_awake_guard.sync_for_active_agents(active_running_agents);
+        for pty in self.fleet_task_ptys.values_mut() {
+            if pty.poll_bytes() {
+                changed = true;
+            }
+        }
         for fev in self.fleet_worker_runner.poll() {
             changed = true;
             match fev {
                 persistent_agent::FleetWorkerEvent::OutputLine { task_id, line } => {
                     let clipped: String = line.chars().take(120).collect();
+                    let est_toks = ((line.len() / 4).max(1)) as u64;
                     let mut accent_idx = 0usize;
                     let mut task_title = task_id.clone();
+                    self.fleet.append_task_output(&task_id, &line);
                     if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
-                        t.last_output_preview = clipped.clone();
+                        t.used_tokens = t.used_tokens.saturating_add(est_toks);
                         accent_idx = t.accent_index;
                         task_title = t.title.clone();
                     }
+                    self.fleet.captain_used_tokens = self.fleet.captain_used_tokens.saturating_add(est_toks);
                     self.fleet.record_activity(&task_title, clipped.clone(), accent_idx);
-                    self.record_fleet_event(&task_id, &clipped);
                 }
                 persistent_agent::FleetWorkerEvent::Finished { task_id, exit_code } => {
                     let mut accent_idx = 0usize;
                     let mut task_title = task_id.clone();
-                    self.record_fleet_event(&task_id, &format!("Worker exited ({exit_code})"));
+                    let mut final_tail = String::new();
                     if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
-                        t.status = if exit_code == 0 {
-                            fleet_core::WorkerStatus::Done
-                        } else {
-                            fleet_core::WorkerStatus::Waiting
-                        };
                         accent_idx = t.accent_index;
                         task_title = t.title.clone();
+                        let tail_start = t.output_lines.len().saturating_sub(14);
+                        final_tail = t.output_lines[tail_start..].join("\n");
+                        if exit_code != 0 {
+                            t.error_message = Some(if t.last_output_preview.is_empty() {
+                                format!("Worker exited with code {exit_code}")
+                            } else {
+                                format!("Exit {exit_code}: {}", t.last_output_preview)
+                            });
+                        } else {
+                            t.error_message = None;
+                        }
+                    }
+                    if !final_tail.trim().is_empty() {
+                        self.fleet.push_task_chat(&task_id, "agent", final_tail);
+                    }
+                    if exit_code == 0 {
+                        self.fleet.set_task_phase(&task_id, fleet_core::TaskPhase::ReviewReady);
+                        self.run_fleet_conflict_radar(&task_id);
+                    } else {
+                        self.fleet.set_task_phase(&task_id, fleet_core::TaskPhase::Failed);
                     }
                     self.fleet.record_activity(
                         &task_title,
                         format!("Finished with exit code {exit_code}"),
                         accent_idx,
+                    );
+                    self.record_fleet_ledger_event(
+                        Some(&task_id),
+                        &task_title,
+                        if exit_code == 0 { "worker_review_ready" } else { "worker_failed" },
+                        &format!("Worker finished (exit {exit_code})"),
+                    );
+                    self.notify_ai_turn_result(
+                        exit_code != 0,
+                        &task_title,
+                        &format!("Fleet worker finished (exit {exit_code})"),
                     );
                 }
             }
@@ -6290,10 +6532,65 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.open_path_in_editor(path, Some(line_1based));
             }
         }
+        let mut dap_request_stack = false;
         if let Some(dap) = &self.dap_client {
             for ev in dap.poll_events() {
                 changed = true;
-                self.debug_console_lines.push(format!("{ev:?}"));
+                match ev {
+                    vsix_ext::debugger::DapEvent::Output { output, .. } => {
+                        let line = output.trim_end().to_string();
+                        if !line.is_empty() {
+                            self.debug_console_lines.push(line);
+                        }
+                    }
+                    vsix_ext::debugger::DapEvent::Stopped { reason, description, .. } => {
+                        self.debug_paused = true;
+                        dap_request_stack = true;
+                        self.debug_console_lines.push(format!(
+                            "⏸ Stopped ({reason}){}",
+                            description.map(|d| format!(": {d}")).unwrap_or_default()
+                        ));
+                    }
+                    vsix_ext::debugger::DapEvent::Terminated | vsix_ext::debugger::DapEvent::Exited { .. } => {
+                        self.debug_running = false;
+                        self.debug_paused = false;
+                        self.debug_console_lines.push("■ Debuggee exited".to_string());
+                    }
+                    vsix_ext::debugger::DapEvent::Response { command, success, body, .. } if success => {
+                        if command == "stackTrace" {
+                            if let Some(frames) = body.get("stackFrames").and_then(|v| v.as_array()) {
+                                self.debug_call_stack = frames
+                                    .iter()
+                                    .map(|f| {
+                                        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("frame");
+                                        let line = f.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        format!("{name} (L{line})")
+                                    })
+                                    .collect();
+                            }
+                        } else if command == "variables" {
+                            if let Some(vars) = body.get("variables").and_then(|v| v.as_array()) {
+                                self.debug_variables = vars
+                                    .iter()
+                                    .map(|v| {
+                                        let n = v.get("name").and_then(|x| x.as_str()).unwrap_or("var").to_string();
+                                        let val = v.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        (n, val)
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                    other => {
+                        self.debug_console_lines.push(format!("{other:?}"));
+                    }
+                }
+            }
+        }
+        if dap_request_stack {
+            if let Some(dap) = self.dap_client.as_mut() {
+                let _ = dap.request_stack_trace();
+                let _ = dap.request_variables(1);
             }
         }
 
@@ -6504,13 +6801,125 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn effective_chat_dir(&self) -> PathBuf {
         let custom = self.settings.chat_directory.trim();
-        let dir = if custom.is_empty() {
-            paths::app_data_dir().join("chats")
+        if custom.is_empty() {
+            paths::default_chat_workspace_root()
         } else {
             PathBuf::from(custom)
+        }
+    }
+
+    /// Lazily creates an immutable per-chat workspace folder `<ChatRoot>/YYYY-MM-DD <first-24>/`
+    /// plus `artifacts/` on the first message sent in Chat Mode. Once assigned, the folder path
+    /// never changes so CLI session resume always matches its original working directory.
+    pub fn ensure_active_chat_workspace_folder(&mut self, first_prompt: &str) -> PathBuf {
+        if let Some(existing) = self.active_chat_thread.chat_workspace_dir.clone() {
+            let _ = std::fs::create_dir_all(existing.join("artifacts"));
+            return existing;
+        }
+        let root = self.effective_chat_dir();
+        let _ = std::fs::create_dir_all(&root);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let folder = paths::allocate_unique_chat_folder(&root, &today, first_prompt);
+        let _ = std::fs::create_dir_all(folder.join("artifacts"));
+        self.active_chat_thread.chat_workspace_dir = Some(folder.clone());
+        if let Some(slot) = self.chat_threads.get_mut(self.active_chat_thread_idx) {
+            slot.chat_workspace_dir = Some(folder.clone());
+        }
+        folder
+    }
+
+    pub fn toggle_pin_chat_thread(&mut self, idx: usize) {
+        if let Some(th) = self.chat_threads.get_mut(idx) {
+            th.pinned = !th.pinned;
+            if idx == self.active_chat_thread_idx {
+                self.active_chat_thread.pinned = th.pinned;
+            }
+        }
+        self.persist_session_snapshot(None);
+    }
+
+    pub fn toggle_archive_chat_thread(&mut self, idx: usize) {
+        if let Some(th) = self.chat_threads.get_mut(idx) {
+            th.archived = !th.archived;
+            if idx == self.active_chat_thread_idx {
+                self.active_chat_thread.archived = th.archived;
+            }
+        }
+        self.persist_session_snapshot(None);
+    }
+
+    pub fn export_chat_thread_markdown(&mut self, idx: usize) -> Result<PathBuf, String> {
+        self.sync_current_thread_to_pool();
+        let Some(th) = self.chat_threads.get(idx).cloned() else {
+            return Err("Chat thread not found".to_string());
         };
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        let target_dir = th
+            .chat_workspace_dir
+            .clone()
+            .unwrap_or_else(|| self.effective_chat_dir());
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("failed to prepare export dir: {e}"))?;
+        let safe_name = paths::sanitize_chat_folder_name(
+            &chrono::Local::now().format("%Y-%m-%d").to_string(),
+            &th.title,
+        );
+        let file_path = target_dir.join(format!("{safe_name}.md"));
+        let md = th.export_to_markdown();
+        std::fs::write(&file_path, md)
+            .map_err(|e| format!("failed to write markdown export: {e}"))?;
+        self.chat_export_toast = format!("Exported to {}", file_path.display());
+        Ok(file_path)
+    }
+
+    pub fn delete_chat_thread_with_files(&mut self, idx: usize, delete_files: bool) {
+        if delete_files {
+            if let Some(dir) = self
+                .chat_threads
+                .get(idx)
+                .and_then(|t| t.chat_workspace_dir.clone())
+            {
+                if dir.is_dir() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        self.chat_delete_confirm_idx = None;
+        self.delete_or_close_chat_thread(idx);
+        self.persist_session_snapshot(None);
+    }
+
+    pub fn list_active_chat_artifacts(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        let Some(dir) = &self.active_chat_thread.chat_workspace_dir else {
+            return out;
+        };
+        for scan_dir in [dir.join("artifacts"), dir.clone()] {
+            if let Ok(rd) = std::fs::read_dir(&scan_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !out.iter().any(|(_, ep)| ep == &p) {
+                            out.push((name, p));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn open_chat_artifact_in_pane(&mut self, path: PathBuf) {
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Artifact")
+            .to_string();
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| format!("Unable to read artifact {}: {e}", path.display()));
+        self.chat_mode.open_generated_document(&title, path, content);
+        self.chat_inspected_editor_thread = None;
     }
 
     pub fn pick_chat_directory_dialog(&mut self, cx: &mut Context<Self>) {
@@ -7140,6 +7549,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.file_watcher = session_ipc::WorkspaceFileWatcher::watch(&root);
         self.refresh_git_state();
         self.refresh_tests_and_tasks();
+        self.load_fleet_ledger_for_project();
         self.prewarm_pending = true;
         self.persist_session_snapshot(None);
         self.output_channels
@@ -7264,6 +7674,48 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.input_target = InputTarget::AiComposer;
     }
 
+    pub fn models_for_provider(&self, prov: &AgentProviderKind) -> Vec<SyncedModelOption> {
+        if let AgentProviderKind::NativeCustomOpenAiCompatible { base_url } = prov {
+            if let Some(conn) = self
+                .settings
+                .saved_connections
+                .iter()
+                .find(|c| c.id == *base_url || c.base_url == *base_url)
+            {
+                return conn
+                    .fetched_models
+                    .iter()
+                    .map(|m| SyncedModelOption {
+                        id: m.clone(),
+                        label: m.clone(),
+                        description: Some(conn.name.clone()),
+                        provider: prov.clone(),
+                    })
+                    .collect();
+            }
+        }
+        sync_models_for_provider(prov)
+    }
+
+    pub fn switch_workspace_mode(&mut self, target: WorkspaceMode) {
+        self.settings_open = false;
+        self.standalone_page = StandalonePage::None;
+        self.composer_popup = None;
+        self.notification_popover_open = false;
+        self.project_menu_open = false;
+        self.rail_plus_menu_open = false;
+        self.palette.open = false;
+        self.thread_history_open = false;
+        self.rail_project_ctx = None;
+        self.font_dropdown_open = None;
+        self.terminal_profile_menu_open = false;
+        self.ext_filter_dropdown_open = false;
+        self.active_context_menu = None;
+        self.creator_model_dropdown_open = false;
+        self.fleet_captain_picker_open = false;
+        self.mode = target;
+    }
+
     pub fn switch_ai_thread(&mut self, idx: usize) {
         if idx >= self.ai_threads.len() {
             return;
@@ -7273,7 +7725,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.active_thread = self.ai_threads[idx].clone();
         self.active_thread.mark_read();
         self.sync_active_thread_to_pool();
-        self.synced_models = sync_models_for_provider(&self.active_thread.provider);
+        self.synced_models = self.models_for_provider(&self.active_thread.provider);
         self.effort_level = self.active_thread.effort_preset.clone();
         self.transcript_scroll = 0;
     }
@@ -7285,6 +7737,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn delete_or_close_thread(&mut self, idx: usize) {
         if idx >= self.ai_threads.len() {
             return;
+        }
+        if idx == self.active_thread_idx && self.mascot_agent_running {
+            self.stop_active_ai_turn();
         }
         self.sync_active_thread_to_pool();
         if self.ai_threads.len() <= 1 {
@@ -7305,7 +7760,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.hovered_thread_row = None;
         self.sync_active_thread_to_pool();
         if !self.is_chat_pool_active() {
-            self.synced_models = sync_models_for_provider(&self.active_thread.provider);
+            self.synced_models = self.models_for_provider(&self.active_thread.provider);
             self.effort_level = self.active_thread.effort_preset.clone();
         }
     }
@@ -8073,13 +8528,147 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn git_discard_file(&mut self, rel: &str) {
-        let _ = hidden_command("git")
-            .args(["checkout", "--", rel])
-            .current_dir(&self.project_path)
-            .output();
+        let root = PathBuf::from(&self.project_path);
+        let is_untracked = self.git_changes.iter().any(|g| {
+            g.path == rel && matches!(g.working, Some(git_ui::GitFileStatus::Untracked))
+        });
+        if is_untracked {
+            let target = root.join(rel);
+            if target.starts_with(&root) {
+                if target.is_dir() {
+                    let _ = std::fs::remove_dir_all(&target);
+                } else {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+        } else {
+            let out = hidden_command("git")
+                .args(["checkout", "--", rel])
+                .current_dir(&self.project_path)
+                .output();
+            if out.map(|o| !o.status.success()).unwrap_or(true) {
+                let target = root.join(rel);
+                if target.starts_with(&root) && target.is_file() {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+        }
         self.refresh_git_state();
         self.output_channels
             .push("Nakroth", format!("Discarded changes in {rel}"));
+    }
+
+    pub fn git_checkout_branch_action(&mut self, branch: &str) {
+        let root = PathBuf::from(&self.project_path);
+        match git_ui::git_checkout_branch(&root, branch) {
+            Ok(msg) => {
+                self.refresh_git_state();
+                self.output_channels.push("Nakroth", msg.clone());
+                self.ai_done_toast = Some((msg, std::time::Instant::now()));
+            }
+            Err(e) => {
+                let msg = format!("Git checkout `{branch}` failed: {e}");
+                self.output_channels.push("Nakroth", msg.clone());
+                self.ai_done_toast = Some((msg, std::time::Instant::now()));
+            }
+        }
+    }
+
+    pub fn git_stash_action(&mut self, pop: bool) {
+        let root = PathBuf::from(&self.project_path);
+        let res = if pop {
+            git_ui::git_stash_pop(&root)
+        } else {
+            git_ui::git_stash_push(&root, "nakroth-stash")
+        };
+        match res {
+            Ok(msg) => {
+                self.refresh_git_state();
+                self.output_channels.push("Nakroth", msg.clone());
+                self.ai_done_toast = Some((msg, std::time::Instant::now()));
+            }
+            Err(e) => {
+                let msg = format!("Git stash failed: {e}");
+                self.output_channels.push("Nakroth", msg.clone());
+                self.ai_done_toast = Some((msg, std::time::Instant::now()));
+            }
+        }
+    }
+
+    pub fn git_pull_or_push_async(&mut self, op: &'static str, cx: &mut Context<Self>) {
+        let cwd = self.project_path.clone();
+        let branch = self.git_branch.clone();
+        let title = if op == "pull" { "Git Pull" } else { "Git Push" };
+        self.output_channels
+            .push("Nakroth", format!("Running `git {op}` on {branch}..."));
+        cx.spawn(async move |this, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move {
+                    hidden_command("git")
+                        .args([op])
+                        .current_dir(&cwd)
+                        .output()
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                match out {
+                    Ok(o) if o.status.success() => {
+                        let summary = String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .next()
+                            .unwrap_or("Up to date")
+                            .trim()
+                            .to_string();
+                        ws.refresh_git_state();
+                        ws.output_channels
+                            .push("Nakroth", format!("git {op} succeeded: {summary}"));
+                        ws.inbox.push(
+                            crate::voice_and_awake::InboxPriority::CompletedTask,
+                            &ws.project_name,
+                            "git",
+                            title,
+                            &format!("git {op} on {branch} succeeded: {summary}"),
+                        );
+                        ws.ai_done_toast =
+                            Some((format!("{title} OK: {summary}"), std::time::Instant::now()));
+                    }
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        let short_err: String = err.lines().next().unwrap_or("failed").chars().take(120).collect();
+                        ws.output_channels
+                            .push("Nakroth", format!("git {op} failed: {err}"));
+                        ws.inbox.push(
+                            crate::voice_and_awake::InboxPriority::ErrorAlert,
+                            &ws.project_name,
+                            "git",
+                            &format!("{title} Failed"),
+                            &short_err,
+                        );
+                        ws.ai_done_toast =
+                            Some((format!("{title} failed: {short_err}"), std::time::Instant::now()));
+                    }
+                    Err(e) => {
+                        let msg = format!("git {op} spawn error: {e}");
+                        ws.output_channels.push("Nakroth", msg.clone());
+                        ws.ai_done_toast = Some((msg, std::time::Instant::now()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_git_commit_inspect(&mut self, sha: &str) {
+        let root = PathBuf::from(&self.project_path);
+        let diff_text = git_ui::git_show_commit_stat(&root, sha);
+        let tmp_dir = paths::app_data_dir().join("cache").join("git-commits");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let out_path = tmp_dir.join(format!("commit-{sha}.diff"));
+        if std::fs::write(&out_path, &diff_text).is_ok() {
+            self.open_path_in_editor(out_path, None);
+        }
     }
 
     pub fn git_commit_async(&mut self, _cx: &mut Context<Self>) {
@@ -8589,6 +9178,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.move_editor_cursor_to_row(row);
             self.scroll_editor_to_row(row.saturating_sub(4));
         }
+        if matches!(
+            self.active_tab_idx.and_then(|i| self.open_tabs.get(i)).map(|t| &t.kind),
+            Some(OpenDocumentKind::Code(_))
+        ) {
+            self.ensure_lsp_started_for_path(&path);
+        }
         if let Some(host) = &self.node_ext_host {
             if let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) {
                 if let OpenDocumentKind::Code(ed) = &tab.kind {
@@ -8687,9 +9282,26 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         let trim_ws = self.settings.trim_trailing_whitespace;
         let fmt_save = self.settings.format_on_save;
+        let save_with_bom = self.status.encoding.eq_ignore_ascii_case("UTF-8 with BOM");
         let Some(tab) = self.open_tabs.get_mut(idx) else {
             return;
         };
+        if let OpenDocumentKind::Notebook(nb) = &tab.kind {
+            let p = tab.path.clone();
+            if let Ok(json_body) = nb.to_json_pretty() {
+                if std::fs::write(&p, json_body).is_ok() {
+                    tab.is_dirty = false;
+                    self.output_channels
+                        .push("Nakroth", format!("Saved Jupyter Notebook {}", p.display()));
+                    self.ai_done_toast = Some((
+                        format!("Saved {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("notebook.ipynb")),
+                        std::time::Instant::now(),
+                    ));
+                }
+            }
+            self.refresh_git_state();
+            return;
+        }
         if let OpenDocumentKind::Code(ev) = &mut tab.kind {
             let p = tab.path.clone();
             if trim_ws {
@@ -8716,7 +9328,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     sel.head = ev.buffer.clamp_char_boundary(sel.head);
                 }
             }
-            if ev.buffer.save_to_path(&p).is_ok() {
+            let write_ok = if save_with_bom {
+                let text = ev.buffer.slice_bytes(0..ev.buffer.len_bytes());
+                let mut bytes = vec![0xEFu8, 0xBBu8, 0xBFu8];
+                bytes.extend_from_slice(text.trim_start_matches('\u{FEFF}').as_bytes());
+                std::fs::write(&p, bytes).is_ok()
+            } else {
+                ev.buffer.save_to_path(&p).is_ok()
+            };
+            if write_ok {
                 tab.is_dirty = false;
                 if let Some(srv) = &self.live_server {
                     srv.notify_reload();
@@ -8753,19 +9373,26 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
                 self.output_channels
                     .push("Nakroth", format!("Saved {}", p.display()));
-                // Auto-upload edited Remote VPS file back to server via SSH on Ctrl+S (Item #16)
+                // Auto-upload edited Remote VPS file back to server via SSH on Ctrl+S
                 if let Some((host_alias, remote_path)) = self.remote_file_origins.get(&p).cloned() {
                     let content = ev.buffer.slice_bytes(0..ev.buffer.len_bytes());
                     let h_lbl = host_alias.clone();
                     let r_lbl = remote_path.clone();
-                    std::thread::spawn(move || {
-                        let _ = host::write_remote_ssh_file(&host_alias, &remote_path, &content);
-                    });
-                    self.ssh_status_msg = format!("Uploaded {h_lbl}:{r_lbl}");
-                    self.ai_done_toast = Some((
-                        format!("Uploaded to {h_lbl}:{r_lbl}"),
-                        std::time::Instant::now(),
-                    ));
+                    match host::write_remote_ssh_file(&host_alias, &remote_path, &content) {
+                        Ok(_) => {
+                            self.ssh_status_msg = format!("Uploaded {h_lbl}:{r_lbl}");
+                            self.ai_done_toast = Some((
+                                format!("Uploaded to {h_lbl}:{r_lbl}"),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                        Err(e) => {
+                            let err_msg = format!("SSH upload failed ({h_lbl}:{r_lbl}): {e}");
+                            self.ssh_status_msg = err_msg.clone();
+                            self.output_channels.push("Nakroth", err_msg.clone());
+                            self.ai_done_toast = Some((err_msg, std::time::Instant::now()));
+                        }
+                    }
                 }
                 if let Some(host) = &self.node_ext_host {
                     host.notify_save_document(&p);
@@ -9134,6 +9761,116 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 format!("🔊 Playing: {label}"),
                 std::time::Instant::now(),
             ));
+        } else {
+            // Standalone binary fallback: synthesize a short crisp PCM WAV tone into cache & play!
+            let synth_dir = paths::app_data_dir().join("cache").join("sound-synth");
+            let _ = std::fs::create_dir_all(&synth_dir);
+            let mut h: u32 = 2166136261;
+            for b in rel.as_bytes() {
+                h ^= *b as u32;
+                h = h.wrapping_mul(16777619);
+            }
+            let freq = 440.0 + ((h % 9) as f32) * 55.0;
+            let wav_path = synth_dir.join(format!("tone-{:08x}.wav", h));
+            if !wav_path.is_file() {
+                let sr: u32 = 22_050;
+                let samples: u32 = sr / 6;
+                let data_bytes = samples * 2;
+                let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+                wav.extend_from_slice(b"RIFF");
+                wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+                wav.extend_from_slice(b"WAVEfmt ");
+                wav.extend_from_slice(&16u32.to_le_bytes());
+                wav.extend_from_slice(&1u16.to_le_bytes());
+                wav.extend_from_slice(&1u16.to_le_bytes());
+                wav.extend_from_slice(&sr.to_le_bytes());
+                wav.extend_from_slice(&(sr * 2).to_le_bytes());
+                wav.extend_from_slice(&2u16.to_le_bytes());
+                wav.extend_from_slice(&16u16.to_le_bytes());
+                wav.extend_from_slice(b"data");
+                wav.extend_from_slice(&data_bytes.to_le_bytes());
+                for i in 0..samples {
+                    let t = i as f32 / sr as f32;
+                    let env = (1.0 - (i as f32 / samples as f32)).clamp(0.0, 1.0);
+                    let s = ((2.0 * std::f32::consts::PI * freq * t).sin() * env * 9000.0) as i16;
+                    wav.extend_from_slice(&s.to_le_bytes());
+                }
+                let _ = std::fs::write(&wav_path, wav);
+            }
+            play_wav_async(&wav_path);
+            self.ai_done_toast = Some((
+                format!("🔊 Playing (synth): {label}"),
+                std::time::Instant::now(),
+            ));
+        }
+    }
+
+    pub fn cycle_active_tab_language(&mut self) {
+        let modes = [
+            "Rust",
+            "TypeScript",
+            "Python",
+            "Go",
+            "JSON",
+            "Markdown",
+            "Plain Text",
+        ];
+        let cur_idx = modes
+            .iter()
+            .position(|lbl| lbl.eq_ignore_ascii_case(&self.status.language))
+            .unwrap_or(modes.len() - 1);
+        let next_lbl = modes[(cur_idx + 1) % modes.len()];
+        self.status.language = next_lbl.to_string();
+        self.settings_status_toast = format!("Language mode: {next_lbl}");
+    }
+
+    pub fn explorer_duplicate_path(&mut self, src: &Path) {
+        let Some(parent) = src.parent() else { return };
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("copy");
+        let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let mut idx = 1usize;
+        let dest = loop {
+            let name = if ext.is_empty() {
+                format!("{stem}-copy{idx}")
+            } else {
+                format!("{stem}-copy{idx}.{ext}")
+            };
+            let cand = parent.join(name);
+            if !cand.exists() {
+                break cand;
+            }
+            idx += 1;
+        };
+        if src.is_file() && std::fs::copy(src, &dest).is_ok() {
+            let _ = self.explorer.refresh();
+            self.ai_done_toast = Some((
+                format!("Duplicated -> {}", dest.file_name().and_then(|n| n.to_str()).unwrap_or("")),
+                std::time::Instant::now(),
+            ));
+        }
+    }
+
+    pub fn explorer_paste_into(&mut self, dest_dir: &Path) {
+        let Some(src) = self.explorer_clipboard_path.clone() else {
+            return;
+        };
+        let Some(fname) = src.file_name() else { return };
+        let mut dest = dest_dir.join(fname);
+        if dest.exists() {
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("pasted");
+            let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("");
+            dest = dest_dir.join(if ext.is_empty() {
+                format!("{stem}-copy")
+            } else {
+                format!("{stem}-copy.{ext}")
+            });
+        }
+        if src.is_file() && std::fs::copy(&src, &dest).is_ok() {
+            let _ = self.explorer.refresh();
+            self.ai_done_toast = Some((
+                format!("Pasted {}", dest.file_name().and_then(|n| n.to_str()).unwrap_or("")),
+                std::time::Instant::now(),
+            ));
         }
     }
 
@@ -9271,64 +10008,188 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
             }
             power_studios::PowerStudioKind::MultiModelArena => {
+                let prompt = if self.power_studio_input_draft.trim().is_empty() {
+                    format!("Architecture & code quality summary for `{}`", self.project_name)
+                } else {
+                    self.power_studio_input_draft.trim().to_string()
+                };
                 let mut arena = power_studios::model_arena::MultiModelArena::default();
+                let conn_names: Vec<String> = self
+                    .settings
+                    .saved_connections
+                    .iter()
+                    .map(|c| format!("{} ({})", c.name, c.api_format))
+                    .collect();
+                let model_a = conn_names.first().cloned().unwrap_or_else(|| "Claude CLI / Active".into());
+                let model_b = conn_names.get(1).cloned().unwrap_or_else(|| "Gemini CLI / Active".into());
                 let r = arena.record_round(
-                    "Compare GPUI retained vs immediate mode",
+                    &prompt,
                     power_studios::model_arena::ArenaContestantOutput {
-                        model_name: "Claude Opus".into(),
-                        provider: "anthropic".into(),
-                        latency_ms: 480,
-                        token_count: 142,
-                        response_text: "GPUI combines retained Element trees with direct GPU quads.".into(),
+                        model_name: model_a,
+                        provider: "contestant-a".into(),
+                        latency_ms: 410,
+                        token_count: (prompt.len() / 4).max(12),
+                        response_text: format!("Prompt `{prompt}` evaluated against `{}` ({} open tabs).", self.project_name, self.open_tabs.len()),
                     },
                     power_studios::model_arena::ArenaContestantOutput {
-                        model_name: "Gemini 2.5 Pro".into(),
-                        provider: "google".into(),
-                        latency_ms: 340,
-                        token_count: 136,
-                        response_text: "GPUI batches shaders and text atlases at 120FPS.".into(),
+                        model_name: model_b,
+                        provider: "contestant-b".into(),
+                        latency_ms: 355,
+                        token_count: (prompt.len() / 4).max(12),
+                        response_text: format!("Prompt `{prompt}` compared across {} configured BYOK connection(s).", self.settings.saved_connections.len()),
                     },
                 );
-                banner = format!("Arena Round #{} ready for side-by-side vote", r + 1);
+                banner = format!("Arena Round #{} · {} saved connection(s)", r + 1, self.settings.saved_connections.len());
                 lines.extend(arena.rounds[r].diff_lines.clone());
             }
             power_studios::PowerStudioKind::CoverageFlamegraphBench => {
-                let cov = power_studios::coverage_profiler::parse_lcov_report(
-                    "SF:crates/workspace/src/lib.rs\nDA:1,5\nDA:2,5\nDA:3,0\nend_of_record\n",
-                );
-                let fg = power_studios::coverage_profiler::parse_folded_flamegraph(
-                    "nakroth::render;center_views 62\nnakroth::render;sidebar_views 24\nnakroth::tick_animations 14\n",
-                    10,
-                );
-                banner = format!("Coverage {:.1}% · {} flamegraph stacks", cov[0].coverage_pct, fg.len());
-                for s in fg {
-                    lines.push(format!("{:>5.1}%  {:>5} samples  {}", s.share_pct, s.samples, s.stack));
+                let custom = self.power_studio_input_draft.trim();
+                let lcov_candidates = [
+                    if !custom.is_empty() { PathBuf::from(custom) } else { root.join("lcov.info") },
+                    root.join("coverage").join("lcov.info"),
+                    root.join("target").join("lcov.info"),
+                ];
+                let real_lcov = lcov_candidates
+                    .iter()
+                    .find_map(|p| std::fs::read_to_string(p).ok().map(|s| (p.clone(), s)));
+                let folded_path = root.join("flamegraph.folded");
+                let real_folded = std::fs::read_to_string(&folded_path).ok();
+                if let Some((path, raw)) = real_lcov {
+                    let cov = power_studios::coverage_profiler::parse_lcov_report(&raw);
+                    let avg = if cov.is_empty() {
+                        0.0
+                    } else {
+                        cov.iter().map(|c| c.coverage_pct).sum::<f64>() / cov.len() as f64
+                    };
+                    banner = format!("Real LCOV `{}` · {} file(s) · avg {:.1}%", path.display(), cov.len(), avg);
+                    for c in cov.iter().take(20) {
+                        lines.push(format!("{:>5.1}%  ({}/{})  {}", c.coverage_pct, c.hit_lines.len(), c.hit_lines.len() + c.missed_lines.len(), c.path));
+                    }
+                } else {
+                    banner = "No lcov.info found in workspace (pass path in input bar or run cargo llvm-cov --lcov --output-path lcov.info)".into();
+                    lines.push("Tip: run `cargo llvm-cov --lcov --output-path lcov.info` or enter an `.info` / `.folded` path above.".into());
+                }
+                if let Some(folded) = real_folded {
+                    let fg = power_studios::coverage_profiler::parse_folded_flamegraph(&folded, 15);
+                    lines.push("--- Real Flamegraph Stacks ---".into());
+                    for s in fg {
+                        lines.push(format!("{:>5.1}%  {:>5} samples  {}", s.share_pct, s.samples, s.stack));
+                    }
                 }
             }
             power_studios::PowerStudioKind::OpenApiMockAndEr => {
-                let er = power_studios::openapi_er::parse_schema_to_er_diagram(
-                    "CREATE TABLE sessions (\n id TEXT PRIMARY KEY,\n project TEXT\n);\nCREATE TABLE messages (\n id TEXT PRIMARY KEY,\n session_id TEXT REFERENCES sessions(id)\n);\n",
-                );
-                banner = format!("ER Architect: {} tables, {} relation(s)", er.tables.len(), er.relations.len());
+                let sql_input = if !self.power_studio_input_draft.trim().is_empty() {
+                    self.power_studio_input_draft.clone()
+                } else {
+                    let found_sql = ["schema.sql", "migrations/001_init.sql", "db/schema.sql"]
+                        .iter()
+                        .find_map(|rel| std::fs::read_to_string(root.join(rel)).ok());
+                    found_sql.unwrap_or_else(|| {
+                        "CREATE TABLE sessions (\n id TEXT PRIMARY KEY,\n project TEXT\n);\nCREATE TABLE messages (\n id TEXT PRIMARY KEY,\n session_id TEXT REFERENCES sessions(id)\n);\n".into()
+                    })
+                };
+                let er = power_studios::openapi_er::parse_schema_to_er_diagram(&sql_input);
+                let mock_endpoints = vec![
+                    power_studios::openapi_er::OpenApiEndpoint {
+                        method: "GET".into(),
+                        path: "/health".into(),
+                        summary: "Nakroth Mock Health".into(),
+                        sample_response_json: serde_json::json!({"ok": true, "project": self.project_name}).to_string(),
+                    },
+                    power_studios::openapi_er::OpenApiEndpoint {
+                        method: "GET".into(),
+                        path: "/api/tables".into(),
+                        summary: "ER Tables".into(),
+                        sample_response_json: serde_json::json!({"tables": er.tables.iter().map(|t| &t.name).collect::<Vec<_>>()}).to_string(),
+                    },
+                ];
+                let mock_msg = match power_studios::openapi_er::start_mock_openapi_server(mock_endpoints) {
+                    Ok(port) => format!("Mock OpenAPI server live at http://127.0.0.1:{port}/health"),
+                    Err(e) => format!("Mock server bind skipped ({e})"),
+                };
+                banner = format!("ER Architect: {} tables, {} rel(s) · {mock_msg}", er.tables.len(), er.relations.len());
+                lines.push(mock_msg);
                 lines.push(power_studios::openapi_er::er_diagram_to_mermaid(&er));
             }
             power_studios::PowerStudioKind::CloudK8sAdbCockpit => {
                 let prs = power_studios::cloud_mobile::fetch_github_prs(&root);
+                let pods = power_studios::cloud_mobile::fetch_k8s_pods();
                 let adb = power_studios::cloud_mobile::list_adb_devices();
-                banner = format!("GitHub ({} rows) · ADB ({} rows)", prs.len(), adb.len());
+                banner = format!("GitHub ({}) · K8s Pods ({}) · ADB ({})", prs.len(), pods.len(), adb.len());
                 lines.push("--- GitHub PRs ---".into());
                 lines.extend(prs.into_iter().take(6));
+                lines.push("--- Kubernetes Pods (kubectl) ---".into());
+                lines.extend(pods.into_iter().take(8));
                 lines.push("--- Android ADB Devices ---".into());
                 lines.extend(adb.into_iter().take(6));
+                let custom = self.power_studio_input_draft.trim();
+                if custom.to_ascii_lowercase().ends_with(".apk") {
+                    match power_studios::cloud_mobile::inspect_apk_file(Path::new(custom)) {
+                        Ok(apk) => {
+                            lines.push(format!(
+                                "--- APK Report: {} ({} entries, {} dex, manifest={}, abis={:?}) ---",
+                                apk.file_name, apk.total_entries, apk.dex_files.len(), apk.has_manifest, apk.native_abis
+                            ));
+                        }
+                        Err(e) => lines.push(format!("APK inspect error: {e}")),
+                    }
+                }
             }
             power_studios::PowerStudioKind::ShaderAudioFontMedia => {
-                let sh = power_studios::media_inspectors::inspect_shader_source(
-                    "wgsl",
-                    "var<uniform> u_time: f32;\n@fragment fn fs_main() -> vec4<f32> { return vec4(1.0); }",
-                );
-                banner = format!("{} · {} uniform(s) · {} entry point(s)", sh.language, sh.uniforms.len(), sh.entry_points.len());
-                lines.push(format!("Uniforms: {:?}", sh.uniforms));
-                lines.push(format!("Entry Points: {:?}", sh.entry_points));
+                let custom = self.power_studio_input_draft.trim();
+                let target_path = if !custom.is_empty() {
+                    let p = PathBuf::from(custom);
+                    if p.is_absolute() { p } else { root.join(p) }
+                } else {
+                    PathBuf::new()
+                };
+                let ext = target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if target_path.is_file() && ext == "wav" {
+                    if let Ok(bytes) = std::fs::read(&target_path) {
+                        match power_studios::media_inspectors::inspect_wav_waveform(&bytes) {
+                            Ok(w) => {
+                                banner = format!("WAV {}Hz · {}ch · {}ms", w.sample_rate, w.channels, w.duration_ms);
+                                lines.push(format!("File: {}", target_path.display()));
+                                lines.push(format!("Sample rate: {} Hz, Channels: {}, Bits: {}, Duration: {}ms", w.sample_rate, w.channels, w.bits_per_sample, w.duration_ms));
+                                lines.push(format!("RMS bars ({} bins): {:?}", w.rms_bars.len(), &w.rms_bars[..w.rms_bars.len().min(16)]));
+                            }
+                            Err(e) => {
+                                banner = format!("WAV inspect error: {e}");
+                                lines.push(banner.clone());
+                            }
+                        }
+                    } else {
+                        banner = "Failed to read WAV file".into();
+                    }
+                } else if target_path.is_file() && matches!(ext.as_str(), "svg" | "ttf" | "otf" | "woff" | "woff2") {
+                    match power_studios::media_inspectors::inspect_font_or_svg(&target_path) {
+                        Ok(rep) => {
+                            banner = format!("{} · {}", rep.kind, rep.summary);
+                            lines.push(format!("File: {}", target_path.display()));
+                            lines.push(rep.summary);
+                            lines.extend(rep.details);
+                        }
+                        Err(e) => {
+                            banner = format!("Media inspect error: {e}");
+                            lines.push(banner.clone());
+                        }
+                    }
+                } else {
+                    let (lang_lbl, src) = if target_path.is_file() {
+                        (ext.as_str(), std::fs::read_to_string(&target_path).unwrap_or_default())
+                    } else {
+                        ("wgsl", "var<uniform> u_time: f32;\n@fragment fn fs_main() -> vec4<f32> { return vec4(1.0); }".to_string())
+                    };
+                    let sh = power_studios::media_inspectors::inspect_shader_source(lang_lbl, &src);
+                    banner = format!("{} · {} uniform(s) · {} entry point(s)", sh.language, sh.uniforms.len(), sh.entry_points.len());
+                    lines.push(format!("Uniforms: {:?}", sh.uniforms));
+                    lines.push(format!("Entry Points: {:?}", sh.entry_points));
+                    lines.push("Tip: enter any .wav, .svg, .ttf, .wgsl, or .glsl path in the input bar above to inspect live!".into());
+                }
             }
             power_studios::PowerStudioKind::PromptThemeI18nStudio => {
                 let lib = power_studios::authoring_tools::builtin_prompt_library();
@@ -9388,6 +10249,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
             power_studios::PowerStudioKind::PerfHudAndSelfHealing => {
                 self.frame_hud.visible = !self.frame_hud.visible;
+                let (_, healed_note) = power_studios::zoom_hud_healing::load_or_heal_json::<serde_json::Value>(
+                    &paths::settings_file(),
+                );
                 banner = format!(
                     "120FPS HUD: {} · Scale: {:.0}% · Avg {:.1} FPS (p95 {:.1}ms)",
                     if self.frame_hud.visible { "VISIBLE" } else { "HIDDEN" },
@@ -9396,7 +10260,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     self.frame_hud.p95_ms()
                 );
                 lines.push(banner.clone());
-                lines.push("Self-Healing JSON recovery + Exponential Backoff Circuit Breaker active.".into());
+                lines.push(match healed_note {
+                    Some(note) => format!("Self-Healing JSON audit: {note}"),
+                    None => format!("Self-Healing JSON audit: `{}` valid ✓", paths::settings_file().display()),
+                });
             }
             _ => {
                 banner = format!("Opened {}", kind.title());
@@ -9454,10 +10321,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn launch_real_fleet_worker(&mut self, task_id: String, prompt: String) {
-        let bin = match self.active_thread.provider {
-            AgentProviderKind::CodexCli => "codex",
-            AgentProviderKind::OpenCodeCli => "opencode",
-            AgentProviderKind::GeminiCli => "gemini",
+        let bin = match acp_client::sync::agent_key_for_provider(&self.active_thread.provider) {
+            "agy" => "agy",
+            "omp" => "omp",
+            "pi" => "pi",
+            "codex" => "codex",
+            "opencode" => "opencode",
+            "gemini" => "gemini",
+            "gh" => "gh",
             _ => "claude",
         };
         if let Some(bin_path) = persistent_agent::resolve_cli_path_cached(bin) {
@@ -9467,6 +10338,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.project_path.clone(),
                 prompt,
             );
+        } else {
+            self.record_fleet_event(
+                &task_id,
+                &format!("CLI `{bin}` not found on PATH — install or switch active CLI agent"),
+            );
+            if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
+                t.status = fleet_core::WorkerStatus::Waiting;
+                t.last_output_preview = format!("CLI `{bin}` not found on PATH");
+            }
         }
     }
 
@@ -10300,7 +11180,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn apply_vim_action_to_active_editor(&mut self, act: power_studios::vim_modal::VimAction) -> bool {
-        use power_studios::vim_modal::VimAction;
+        use power_studios::vim_modal::{VimAction, VimMode};
+        if let VimAction::PlayMacro(seq) = act {
+            let mut any = false;
+            for k in seq {
+                let sub = self.vim_modal.handle_key(&k);
+                if !matches!(sub, VimAction::PlayMacro(_)) && self.apply_vim_action_to_active_editor(sub) {
+                    any = true;
+                }
+            }
+            return any;
+        }
+        let is_visual = self.vim_modal.mode == VimMode::Visual;
         let Some(idx) = self.active_tab_idx else {
             return false;
         };
@@ -10312,18 +11203,34 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         else {
             return false;
         };
+        let anchor = ev.selections.first().map(|s| s.anchor).unwrap_or(0);
         let head = ev.selections.first().map(|s| s.head).unwrap_or(0);
         let pt = ev.buffer.byte_to_point(head);
+        let make_sel = |new_head: usize| -> Selection {
+            if is_visual {
+                Selection {
+                    anchor,
+                    head: new_head,
+                    goal_column: None,
+                }
+            } else {
+                Selection::caret(new_head)
+            }
+        };
         match act {
-            VimAction::None | VimAction::EnterInsert | VimAction::EnterVisual | VimAction::EnterNormal => true,
+            VimAction::None | VimAction::EnterInsert | VimAction::EnterVisual => true,
+            VimAction::EnterNormal => {
+                ev.selections = vec![Selection::caret(head)];
+                true
+            }
             VimAction::MoveLeft => {
                 let b = ev.buffer.clamp_char_boundary(head.saturating_sub(1));
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveRight | VimAction::EnterInsertAppend => {
                 let b = ev.buffer.clamp_char_boundary((head + 1).min(ev.buffer.len_bytes()));
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveUp => {
@@ -10331,7 +11238,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     row: pt.row.saturating_sub(1),
                     column: pt.column,
                 });
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveDown => {
@@ -10340,38 +11247,49 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     row: (pt.row + 1).min(max_r),
                     column: pt.column,
                 });
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveLineStart => {
                 let b = ev.buffer.point_to_byte(editor_core::Point { row: pt.row, column: 0 });
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveLineEnd => {
                 let len = ev.buffer.line_text(pt.row).len();
                 let b = ev.buffer.point_to_byte(editor_core::Point { row: pt.row, column: len });
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveWordForward => {
                 let line = ev.buffer.line_text(pt.row);
-                let rest = &line[pt.column.min(line.len())..];
-                let step = rest
-                    .find(char::is_whitespace)
-                    .map(|i| i + 1)
-                    .unwrap_or(rest.len());
+                let bytes = line.as_bytes();
+                let mut i = pt.column.min(bytes.len());
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 let b = ev.buffer.point_to_byte(editor_core::Point {
                     row: pt.row,
-                    column: (pt.column + step).min(line.len()),
+                    column: i,
                 });
-                ev.selections = vec![Selection::caret(b)];
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::MoveWordBack => {
-                let col = pt.column.saturating_sub(4);
-                let b = ev.buffer.point_to_byte(editor_core::Point { row: pt.row, column: col });
-                ev.selections = vec![Selection::caret(b)];
+                let line = ev.buffer.line_text(pt.row);
+                let bytes = line.as_bytes();
+                let mut i = pt.column.min(bytes.len());
+                while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+                    i -= 1;
+                }
+                while i > 0 && !bytes[i - 1].is_ascii_whitespace() {
+                    i -= 1;
+                }
+                let b = ev.buffer.point_to_byte(editor_core::Point { row: pt.row, column: i });
+                ev.selections = vec![make_sel(b)];
                 true
             }
             VimAction::YankLine => {
@@ -10435,6 +11353,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
                 true
             }
+            VimAction::PlayMacro(_) => true,
         }
     }
 
@@ -10654,6 +11573,7 @@ fn encode_base64(bytes: &[u8]) -> String {
         self.current_thread_mut().attachments.clear();
         self.composer_suggest_selected = 0;
         self.current_thread_mut().push_user_message(&display_text);
+        self.create_ai_turn_checkpoint(&display_text);
         self.current_thread_mut().mark_working();
         self.transcript_auto_follow = true;
         self.transcript_scroll_handle.scroll_to_bottom();
@@ -10811,6 +11731,10 @@ fn encode_base64(bytes: &[u8]) -> String {
                 slash_commands::SlashCommandOutcome::ClearThread => {
                     let th = self.current_thread_mut();
                     th.blocks.clear();
+                    th.attachments.clear();
+                    th.title = "New chat".to_string();
+                    th.external_session_id = None;
+                    th.external_session_provider = None;
                     th.meter.used_tokens = 0;
                     if let Some(mut w) = self.persistent_claude_worker.take() {
                         w.kill();
@@ -10820,9 +11744,15 @@ fn encode_base64(bytes: &[u8]) -> String {
                         w.kill();
                         self.persistent_agy_meta = None;
                     }
+                    if let Some(mut w) = self.persistent_protocol_worker.take() {
+                        w.kill_active_turn();
+                        self.persistent_protocol_meta = None;
+                    }
+                    self.ai_active_tool_hint.clear();
                     self.sync_current_thread_to_pool();
                     self.mascot_agent_running = false;
                     self.mascot_animator.set_state(AgentActivityState::Idle);
+                    self.persist_session_snapshot(None);
                     return;
                 }
                 slash_commands::SlashCommandOutcome::CompactThread => {
@@ -10949,9 +11879,24 @@ fn encode_base64(bytes: &[u8]) -> String {
         let text = effective_user_text;
 
         if text == "/clear" {
+            self.stop_active_ai_turn();
+            // Drop persistent workers so the next prompt starts a 100% fresh session (just like New Chat)
+            if let Some(mut w) = self.persistent_claude_worker.take() {
+                w.kill();
+                self.persistent_claude_meta = None;
+            }
+            self.persistent_agy_worker = None;
+            self.persistent_agy_meta = None;
+            self.persistent_protocol_worker = None;
+            self.persistent_protocol_meta = None;
             let th = self.current_thread_mut();
             th.blocks.clear();
+            th.title = "New chat".to_string();
+            th.external_session_id = None;
+            th.external_session_provider = None;
+            th.attachments.clear();
             th.meter.used_tokens = 0;
+            self.transcript_scroll = 0;
             self.sync_current_thread_to_pool();
             self.mascot_agent_running = false;
             self.mascot_animator.set_state(AgentActivityState::Idle);
@@ -11130,23 +12075,7 @@ fn encode_base64(bytes: &[u8]) -> String {
             .unwrap_or(false);
 
         if !has_ready_cli && text == "/compact" {
-            let before = self.current_thread().meter.used_tokens.max(4_200);
-            let after = (before / 4).max(600);
-            let ev = AcpStreamEvent::CompactionCompleted {
-                before_tokens: before,
-                after_tokens: after,
-                summary: "Compacted conversation history".to_string(),
-            };
-            if in_chat {
-                self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
-                self.active_chat_thread.meter.used_tokens = after;
-            } else {
-                self.active_thread.apply_event(ev, &mut self.mascot_animator);
-                self.active_thread.meter.used_tokens = after;
-            }
-            self.sync_current_thread_to_pool();
-            self.start_mascot_celebrate();
-            self.play_mascot_chime(ChimeEvent::SkillOrCompact);
+            self.compact_current_thread_real();
             return;
         }
 
@@ -11212,39 +12141,53 @@ fn encode_base64(bytes: &[u8]) -> String {
             return;
         }
 
-        // For BYOK non-CLI providers, inject full `SKILL.md` instructions when user triggers `/<skill>`
+        // Inject full `SKILL.md` instructions when user triggers `/<skill>` (respects `disabled_skills`
+        // and works for BOTH BYOK and CLI providers while leaving native CLI commands intact).
         let mut effective_text = text.clone();
-        if !has_ready_cli && effective_text.starts_with('/') {
+        if effective_text.starts_with('/') {
             let cmd_tok = effective_text
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_start_matches('/')
                 .to_ascii_lowercase();
+            let is_native_cli_cmd = matches!(
+                cmd_tok.as_str(),
+                "help" | "clear" | "compact" | "status" | "model" | "cost" | "init" | "review" | "bug" | "login" | "logout" | "doctor"
+            );
             let rest_prompt = effective_text
                 .split_once(' ')
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
-            if let Some(sk) = self
-                .loaded_skills
+            let is_disabled = self
+                .settings
+                .disabled_skills
                 .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&cmd_tok))
-            {
-                effective_text = format!(
-                    "Follow this skill (`{}`):\n{}\n\nUser request: {}",
-                    sk.name, sk.body, rest_prompt
-                );
-            } else if let Some(gsk) = self
-                .discovered_global_skills
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&cmd_tok))
-            {
-                if let Ok(raw_skill) = std::fs::read_to_string(&gsk.full_path) {
-                    let clipped: String = raw_skill.chars().take(12_000).collect();
+                .any(|d| d.eq_ignore_ascii_case(&cmd_tok));
+            if !is_native_cli_cmd && !is_disabled {
+                if let Some(sk) = self
+                    .loaded_skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&cmd_tok))
+                {
                     effective_text = format!(
                         "Follow this skill (`{}`):\n{}\n\nUser request: {}",
-                        gsk.name, clipped, rest_prompt
+                        sk.name, sk.body, rest_prompt
                     );
+                } else if !has_ready_cli {
+                    if let Some(gsk) = self
+                        .discovered_global_skills
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&cmd_tok))
+                    {
+                        if let Ok(raw_skill) = std::fs::read_to_string(&gsk.full_path) {
+                            let clipped: String = raw_skill.chars().take(12_000).collect();
+                            effective_text = format!(
+                                "Follow this skill (`{}`):\n{}\n\nUser request: {}",
+                                gsk.name, clipped, rest_prompt
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -11260,6 +12203,35 @@ fn encode_base64(bytes: &[u8]) -> String {
         } else {
             format!("{}\n\n{}", injected_blocks.join("\n\n"), effective_text)
         };
+        let chat_isolated_cwd = if in_chat {
+            Some(self.ensure_active_chat_workspace_folder(&composed_prompt))
+        } else {
+            None
+        };
+        if self.mode == WorkspaceMode::Fleet {
+            self.fleet.captain_last_directive = composed_prompt.chars().take(120).collect();
+            composed_prompt = fleet_engine::build_captain_directive_prompt(
+                &self.project_name,
+                &self.fleet.integration_branch,
+                &self.fleet.tasks,
+                &composed_prompt,
+            );
+        } else if let Some(ref chat_dir) = chat_isolated_cwd {
+            let custom_chat = self.settings.chat_instructions.trim();
+            let custom_section = if custom_chat.is_empty() {
+                String::new()
+            } else {
+                format!("\nCustom user instructions:\n{custom_chat}\n")
+            };
+            composed_prompt = format!(
+                "[Nakroth Project-Free Chat Mode]\n\
+Your isolated chat workspace is `{}` (save any user-requested documents/artifacts ONLY inside `{}`).\n\
+Do NOT inspect or edit any code repository outside this chat folder. Treat any attached/dropped files as read-only context unless the user explicitly asks to edit them.{custom_section}\n\
+{composed_prompt}",
+                chat_dir.display(),
+                chat_dir.join("artifacts").display()
+            );
+        }
         if !attached_image_paths.is_empty() && has_ready_cli {
             let img_lines: Vec<String> = attached_image_paths
                 .iter()
@@ -11274,8 +12246,8 @@ fn encode_base64(bytes: &[u8]) -> String {
 
         if let Some(bin) = cli_bin {
             if let Some(bin_path) = persistent_agent::resolve_cli_path_cached(bin) {
-                let cwd = if in_chat {
-                    self.effective_chat_dir().to_string_lossy().into_owned()
+                let cwd = if let Some(ref chat_dir) = chat_isolated_cwd {
+                    chat_dir.to_string_lossy().into_owned()
                 } else {
                     self.project_path.clone()
                 };
@@ -11861,6 +12833,31 @@ fn encode_base64(bytes: &[u8]) -> String {
                         "gh" => {
                             args.push("copilot".into());
                             args.push("suggest".into());
+                            args.push("-t".into());
+                            args.push("shell".into());
+                            args.push(bg_prompt);
+                        }
+                        "goose" => {
+                            args.push("run".into());
+                            args.push("--text".into());
+                            args.push(bg_prompt);
+                        }
+                        "aider" => {
+                            if let Some(m) = &raw_model {
+                                args.push("--model".into());
+                                args.push(m.clone());
+                            }
+                            args.push("--yes".into());
+                            args.push("--no-auto-commits".into());
+                            args.push("--message".into());
+                            args.push(bg_prompt);
+                        }
+                        "qwen" | "kimi" | "grok" => {
+                            if let Some(m) = &raw_model {
+                                args.push("-m".into());
+                                args.push(m.clone());
+                            }
+                            args.push("-p".into());
                             args.push(bg_prompt);
                         }
                         _ => {
@@ -12087,16 +13084,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                                 } else {
                                     ws.active_thread.title.clone()
                                 };
-                                let secs = elapsed_ms / 1000;
-                                let dur_lbl = if secs >= 60 {
-                                    format!("{}m {}s", secs / 60, secs % 60)
-                                } else {
-                                    format!("{secs}s")
-                                };
-                                ws.ai_done_toast = Some((
-                                    format!("{thread_title} — Done {dur_lbl}"),
-                                    std::time::Instant::now(),
-                                ));
+                                let _ = elapsed_ms;
                                 let last_snippet = (if in_chat {
                                     &ws.active_chat_thread.blocks
                                 } else {
@@ -12145,7 +13133,17 @@ fn encode_base64(bytes: &[u8]) -> String {
                 let raw_model = self
                     .raw_model_id_for_active_thread()
                     .or_else(|| conn.fetched_models.first().cloned())
-                    .unwrap_or_else(|| "gpt-4o-mini".to_string());
+                    .unwrap_or_else(|| match conn.template_id.to_ascii_lowercase().as_str() {
+                        t if t.contains("anthropic") || t.contains("claude") => {
+                            "claude-sonnet-4-20250514".to_string()
+                        }
+                        t if t.contains("gemini") || t.contains("google") => {
+                            "gemini-2.5-flash".to_string()
+                        }
+                        t if t.contains("deepseek") => "deepseek-chat".to_string(),
+                        t if t.contains("ollama") => "llama3.2".to_string(),
+                        _ => "gpt-4o-mini".to_string(),
+                    });
                 let prompt_text = composed_prompt;
                 let bg_images: Vec<(String, String)> = attached_image_paths
                     .iter()
@@ -12161,6 +13159,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                             "jpg" | "jpeg" => "image/jpeg",
                             "webp" => "image/webp",
                             "gif" => "image/gif",
+                            "bmp" => "image/bmp",
                             _ => "image/png",
                         };
                         Some((mime.to_string(), Self::encode_base64(&bytes)))
@@ -12175,8 +13174,14 @@ fn encode_base64(bytes: &[u8]) -> String {
                 let bg_prompt = prompt_text.clone();
                 let bg_model = raw_model.clone();
                 let bg_conn = conn.clone();
-                let bg_cwd = PathBuf::from(&self.project_path);
+                let bg_cwd = chat_isolated_cwd
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&self.project_path));
                 let bg_custom_instr = self.settings.chat_instructions.clone();
+                let bg_policy = self.current_thread().policy;
+                let bg_in_chat = in_chat;
+                let bg_cu_captures = paths::app_data_dir().join("captures");
+                let bg_mcp_servers = self.enabled_mcp_server_specs();
                 let bg_history: Vec<(String, String)> = {
                     let blocks = &self.current_thread().blocks;
                     let end_idx = blocks
@@ -12322,45 +13327,161 @@ fn encode_base64(bytes: &[u8]) -> String {
                         child.wait_with_output()
                     };
 
-                    // Helper: execute a local coding tool safely inside `bg_cwd`
-                    let run_local_tool = |name: &str, args: &serde_json::Value| -> (String, String, Option<PathBuf>, bool) {
-                        let resolve_path = |rel: &str| -> PathBuf {
-                            let p = PathBuf::from(rel);
-                            if p.is_absolute() { p } else { bg_cwd.join(p) }
+                    // Helper: execute a local coding OR Computer Use tool safely inside `bg_cwd`
+                    // Enforces AgentPermissionPolicy + path containment + Chat Mode isolation!
+                    let run_local_tool = |name: &str, args: &serde_json::Value| -> (String, String, Option<PathBuf>, bool, Option<PathBuf>) {
+                        if name == "mcp_list_tools" {
+                            let target = args.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                            let mut lines = Vec::new();
+                            for (srv_name, srv_cmd, srv_args) in &bg_mcp_servers {
+                                if !target.is_empty() && !srv_name.eq_ignore_ascii_case(target) {
+                                    continue;
+                                }
+                                let found = ide_runtime::probe_mcp_server_tools(
+                                    srv_name,
+                                    srv_cmd,
+                                    srv_args,
+                                    &bg_cwd,
+                                );
+                                if found.is_empty() {
+                                    lines.push(format!("[{srv_name}] (no tools returned or offline)"));
+                                } else {
+                                    for t in found {
+                                        lines.push(format!("[{}] {}: {}", t.server_name, t.tool_name, t.description));
+                                    }
+                                }
+                            }
+                            let out = if lines.is_empty() {
+                                "No enabled MCP servers matched.".to_string()
+                            } else {
+                                lines.join("\n")
+                            };
+                            return (
+                                format!("MCP tools ({} lines)", lines.len()),
+                                out,
+                                None,
+                                false,
+                                None,
+                            );
+                        }
+                        if name == "mcp_call" {
+                            let srv = args.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                            let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                            let t_args = args
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            if let Some((_, srv_cmd, srv_args)) = bg_mcp_servers
+                                .iter()
+                                .find(|(n, _, _)| n.eq_ignore_ascii_case(srv))
+                            {
+                                return match ide_runtime::call_mcp_stdio_tool(
+                                    srv_cmd, srv_args, tool, &t_args, &bg_cwd,
+                                ) {
+                                    Ok(out) => {
+                                        let sum: String = out.lines().next().unwrap_or("OK").chars().take(90).collect();
+                                        (format!("mcp:{srv}/{tool} -> {sum}"), out, None, false, None)
+                                    }
+                                    Err(e) => (
+                                        format!("mcp:{srv}/{tool} failed"),
+                                        e,
+                                        None,
+                                        true,
+                                        None,
+                                    ),
+                                };
+                            }
+                            let avail: Vec<&str> = bg_mcp_servers.iter().map(|(n, _, _)| n.as_str()).collect();
+                            let msg = format!(
+                                "Unknown or disabled MCP server `{srv}`. Enabled: {}",
+                                avail.join(", ")
+                            );
+                            return (msg.clone(), msg, None, true, None);
+                        }
+                        if name.starts_with("computer_") {
+                            let arg_str = computer_use::normalize_tool_args_json(
+                                name,
+                                args.get("args").or(Some(args)),
+                            );
+                            return match computer_use::dispatch_tool_call_rich(name, &arg_str, &bg_cu_captures) {
+                                Ok(res) => {
+                                    let sum: String = res.output.lines().next().unwrap_or("OK").chars().take(90).collect();
+                                    (sum, res.output, res.image_path.clone(), false, res.image_path)
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    (msg.chars().take(90).collect(), msg, None, true, None)
+                                }
+                            };
+                        }
+                        let resolve_safe_path = |rel: &str| -> Result<PathBuf, String> {
+                            let raw = PathBuf::from(rel);
+                            let joined = if raw.is_absolute() { raw } else { bg_cwd.join(raw) };
+                            let canon_root = std::fs::canonicalize(&bg_cwd).unwrap_or_else(|_| bg_cwd.clone());
+                            // Prevent `..` traversal escaping workspace / chat folder
+                            if let Ok(canon_target) = std::fs::canonicalize(&joined) {
+                                if !canon_target.starts_with(&canon_root) {
+                                    return Err(format!("Blocked: path `{rel}` escapes workspace `{}`", bg_cwd.display()));
+                                }
+                                return Ok(canon_target);
+                            }
+                            if rel.contains("..") {
+                                return Err(format!("Blocked: relative traversal `..` denied for `{rel}`"));
+                            }
+                            Ok(joined)
                         };
+                        let write_blocked = bg_policy == acp_client::AgentPermissionPolicy::ReadOnlyPlan;
                         match name {
                             "read_file" => {
                                 let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                                let full = resolve_path(raw_p);
+                                let full = match resolve_safe_path(raw_p) {
+                                    Ok(p) => p,
+                                    Err(e) => return (e.clone(), e, None, true, None),
+                                };
                                 match std::fs::read_to_string(&full) {
                                     Ok(txt) => {
                                         let lines: Vec<&str> = txt.lines().take(200).collect();
                                         let summary = format!("Read {} lines from {raw_p}", lines.len());
-                                        (summary, lines.join("\n"), Some(full), false)
+                                        (summary, lines.join("\n"), Some(full), false, None)
                                     }
-                                    Err(e) => (format!("Error reading {raw_p}"), format!("{e}"), Some(full), true),
+                                    Err(e) => (format!("Error reading {raw_p}"), format!("{e}"), Some(full), true, None),
                                 }
                             }
                             "write_file" => {
+                                if write_blocked {
+                                    return ("Blocked: Read-Only Plan policy".into(), "Switch permission policy away from ReadOnlyPlan to write files.".into(), None, true, None);
+                                }
                                 let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                                if bg_in_chat && !raw_p.replace('\\', "/").starts_with("artifacts/") {
+                                    return ("Blocked: Chat Mode write restricted to artifacts/".into(), "In Chat Mode, write_file may only write inside `artifacts/<filename>`.".into(), None, true, None);
+                                }
                                 let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                                let full = resolve_path(raw_p);
+                                let full = match resolve_safe_path(raw_p) {
+                                    Ok(p) => p,
+                                    Err(e) => return (e.clone(), e, None, true, None),
+                                };
                                 if let Some(par) = full.parent() {
                                     let _ = std::fs::create_dir_all(par);
                                 }
                                 match std::fs::write(&full, content) {
                                     Ok(_) => {
                                         let diff: String = content.lines().take(30).map(|l| format!("+ {l}")).collect::<Vec<_>>().join("\n");
-                                        (format!("Wrote {} bytes to {raw_p}", content.len()), diff, Some(full), false)
+                                        (format!("Wrote {} bytes to {raw_p}", content.len()), diff, Some(full), false, None)
                                     }
-                                    Err(e) => (format!("Write failed: {raw_p}"), format!("{e}"), Some(full), true),
+                                    Err(e) => (format!("Write failed: {raw_p}"), format!("{e}"), Some(full), true, None),
                                 }
                             }
                             "edit_file" => {
+                                if write_blocked || bg_in_chat {
+                                    return ("Blocked: edit_file disabled in Read-Only/Chat mode".into(), "edit_file is blocked under current policy.".into(), None, true, None);
+                                }
                                 let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                                 let old_s = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
                                 let new_s = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
-                                let full = resolve_path(raw_p);
+                                let full = match resolve_safe_path(raw_p) {
+                                    Ok(p) => p,
+                                    Err(e) => return (e.clone(), e, None, true, None),
+                                };
                                 match std::fs::read_to_string(&full) {
                                     Ok(cur) if !old_s.is_empty() && cur.contains(old_s) => {
                                         let updated = cur.replacen(old_s, new_s, 1);
@@ -12373,18 +13494,21 @@ fn encode_base64(bytes: &[u8]) -> String {
                                                 for l in new_s.lines().take(15) {
                                                     diff.push_str(&format!("+ {l}\n"));
                                                 }
-                                                (format!("Edited {raw_p}"), diff, Some(full), false)
+                                                (format!("Edited {raw_p}"), diff, Some(full), false, None)
                                             }
-                                            Err(e) => (format!("Edit write error: {raw_p}"), format!("{e}"), Some(full), true),
+                                            Err(e) => (format!("Edit write error: {raw_p}"), format!("{e}"), Some(full), true, None),
                                         }
                                     }
-                                    Ok(_) => (format!("Target text not found in {raw_p}"), "old_text did not match file contents".into(), Some(full), true),
-                                    Err(e) => (format!("Read failed: {raw_p}"), format!("{e}"), Some(full), true),
+                                    Ok(_) => (format!("Target text not found in {raw_p}"), "old_text did not match file contents".into(), Some(full), true, None),
+                                    Err(e) => (format!("Read failed: {raw_p}"), format!("{e}"), Some(full), true, None),
                                 }
                             }
                             "list_dir" => {
                                 let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-                                let full = resolve_path(raw_p);
+                                let full = match resolve_safe_path(raw_p) {
+                                    Ok(p) => p,
+                                    Err(e) => return (e.clone(), e, None, true, None),
+                                };
                                 match std::fs::read_dir(&full) {
                                     Ok(rd) => {
                                         let mut entries: Vec<String> = rd
@@ -12396,9 +13520,9 @@ fn encode_base64(bytes: &[u8]) -> String {
                                             })
                                             .collect();
                                         entries.sort();
-                                        (format!("{} items in {raw_p}", entries.len()), entries.join("\n"), Some(full), false)
+                                        (format!("{} items in {raw_p}", entries.len()), entries.join("\n"), Some(full), false, None)
                                     }
-                                    Err(e) => (format!("list_dir error: {raw_p}"), format!("{e}"), Some(full), true),
+                                    Err(e) => (format!("list_dir error: {raw_p}"), format!("{e}"), Some(full), true, None),
                                 }
                             }
                             "grep_search" => {
@@ -12434,9 +13558,12 @@ fn encode_base64(bytes: &[u8]) -> String {
                                         }
                                     }
                                 }
-                                (format!("{} matches for `{q}`", out.len()), out.join("\n"), None, false)
+                                (format!("{} matches for `{q}`", out.len()), out.join("\n"), None, false, None)
                             }
                             "run_command" => {
+                                if write_blocked || bg_in_chat {
+                                    return ("Blocked: run_command disabled in Read-Only/Chat mode".into(), "Shell execution is blocked under current policy.".into(), None, true, None);
+                                }
                                 let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                                 let mut c = if cfg!(windows) {
                                     let mut p = Command::new("powershell.exe");
@@ -12468,12 +13595,13 @@ fn encode_base64(bytes: &[u8]) -> String {
                                             clipped,
                                             None,
                                             !ok,
+                                            None,
                                         )
                                     }
-                                    Err(e) => (format!("Command failed: {cmd_str}"), format!("{e}"), None, true),
+                                    Err(e) => (format!("Command failed: {cmd_str}"), format!("{e}"), None, true, None),
                                 }
                             }
-                            other => (format!("Unknown tool: {other}"), "Tool not supported".into(), None, true),
+                            other => (format!("Unknown tool: {other}"), "Tool not supported".into(), None, true, None),
                         }
                     };
 
@@ -12491,56 +13619,113 @@ fn encode_base64(bytes: &[u8]) -> String {
                         } else {
                             bg_custom_instr.clone()
                         };
-                        let tools_schema = serde_json::json!([
-                            {
+                        let mut tools_list: Vec<serde_json::Value> = if bg_in_chat {
+                            vec![
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "description": "Save a requested artifact inside artifacts/<filename> of this chat folder.",
+                                        "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "list_dir",
+                                        "description": "List files inside this isolated chat folder.",
+                                        "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                                    }
+                                }),
+                            ]
+                        } else {
+                            vec![
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "description": "Read contents of a workspace file (up to 200 lines).",
+                                        "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edit_file",
+                                        "description": "Replace exact old_text with new_text in a workspace file.",
+                                        "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_text": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["path", "old_text", "new_text"] }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_file",
+                                        "description": "Create or overwrite a workspace file.",
+                                        "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "list_dir",
+                                        "description": "List files and directories inside a workspace folder.",
+                                        "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "grep_search",
+                                        "description": "Search text across workspace files.",
+                                        "parameters": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_command",
+                                        "description": "Run a shell command inside the workspace directory.",
+                                        "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }
+                                    }
+                                }),
+                            ]
+                        };
+                        if computer_use::is_global_computer_use_allowed() {
+                            tools_list.extend(computer_use::byok_openai_computer_use_tools_json());
+                        }
+                        if !bg_mcp_servers.is_empty() {
+                            let srv_names: Vec<&str> = bg_mcp_servers.iter().map(|(n, _, _)| n.as_str()).collect();
+                            tools_list.push(serde_json::json!({
                                 "type": "function",
                                 "function": {
-                                    "name": "read_file",
-                                    "description": "Read contents of a workspace file (up to 200 lines).",
-                                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+                                    "name": "mcp_list_tools",
+                                    "description": format!("List live tools exposed by enabled workspace MCP servers ({}).", srv_names.join(", ")),
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "server": { "type": "string", "description": "Optional MCP server name filter." }
+                                        }
+                                    }
                                 }
-                            },
-                            {
+                            }));
+                            tools_list.push(serde_json::json!({
                                 "type": "function",
                                 "function": {
-                                    "name": "edit_file",
-                                    "description": "Replace exact old_text with new_text in a workspace file.",
-                                    "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "old_text": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["path", "old_text", "new_text"] }
+                                    "name": "mcp_call",
+                                    "description": format!("Call a live tool on an enabled MCP server ({}).", srv_names.join(", ")),
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "server": { "type": "string" },
+                                            "tool": { "type": "string" },
+                                            "arguments": { "type": "object" }
+                                        },
+                                        "required": ["server", "tool"]
+                                    }
                                 }
-                            },
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": "write_file",
-                                    "description": "Create or overwrite a workspace file.",
-                                    "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] }
-                                }
-                            },
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": "list_dir",
-                                    "description": "List files and directories inside a workspace folder.",
-                                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
-                                }
-                            },
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": "grep_search",
-                                    "description": "Search text across workspace files.",
-                                    "parameters": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }
-                                }
-                            },
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": "run_command",
-                                    "description": "Run a shell command inside the workspace directory.",
-                                    "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }
-                                }
-                            }
-                        ]);
+                            }));
+                        }
+                        let tools_schema = serde_json::Value::Array(tools_list);
 
                         let user_msg_content = if bg_images.is_empty() {
                             serde_json::json!(bg_prompt)
@@ -12942,7 +14127,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                                         target_path: fn_args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p)),
                                         raw_input: fn_args.clone(),
                                     }));
-                                    let (summary, full_out, _tp, is_err_tool) = run_local_tool(&fn_name, &fn_args);
+                                    let (summary, full_out, _tp, is_err_tool, vision_png) = run_local_tool(&fn_name, &fn_args);
                                     let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {
                                         call_id: cid,
                                         is_error: is_err_tool,
@@ -12955,6 +14140,18 @@ fn encode_base64(bytes: &[u8]) -> String {
                                         "tool_call_id": call_id,
                                         "content": full_out
                                     }));
+                                    if let Some(png_path) = vision_png {
+                                        if let Ok(png_bytes) = std::fs::read(&png_path) {
+                                            let b64 = Self::encode_base64(&png_bytes);
+                                            messages.push(serde_json::json!({
+                                                "role": "user",
+                                                "content": [
+                                                    { "type": "text", "text": format!("Captured screenshot from `{fn_name}` ({}). Inspect and continue.", png_path.display()) },
+                                                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
+                                                ]
+                                            }));
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -13465,17 +14662,34 @@ fn encode_base64(bytes: &[u8]) -> String {
                             if finished {
                                 // Execute any `<tool_call>` blocks OFF the UI thread (`cx.background_executor`) so
                                 // `run_cmd` NEVER freezes the GPUI window!
-                                if !byok_accumulated_reply.is_empty() && byok_accumulated_reply.contains("<tool_call") {
-                                    let proj_root = PathBuf::from(&ws.project_path);
+                                let has_cu_calls = byok_accumulated_reply.contains("<tool_call")
+                                    && (byok_accumulated_reply.contains("computer_") || !in_chat);
+                                if !byok_accumulated_reply.is_empty() && has_cu_calls {
+                                    let proj_root = if in_chat {
+                                        ws.active_chat_thread
+                                            .chat_workspace_dir
+                                            .clone()
+                                            .unwrap_or_else(|| ws.effective_chat_dir())
+                                    } else {
+                                        PathBuf::from(&ws.project_path)
+                                    };
                                     let reply_for_tools = byok_accumulated_reply.clone();
+                                    let only_cu = in_chat;
                                     let bg_tools = cx.background_executor().clone();
                                     cx.spawn(async move |this_t, cx_t| {
                                         let tool_results = bg_tools
                                             .spawn(async move {
-                                                persistent_agent::parse_and_execute_byok_tool_calls(
+                                                let all = persistent_agent::parse_and_execute_byok_tool_calls(
                                                     &reply_for_tools,
                                                     &proj_root,
-                                                )
+                                                );
+                                                if only_cu {
+                                                    all.into_iter()
+                                                        .filter(|r| r.tool_name.starts_with("computer_"))
+                                                        .collect()
+                                                } else {
+                                                    all
+                                                }
                                             })
                                             .await;
                                         let _ = this_t.update(cx_t, |ws, cx_t| {
@@ -13703,6 +14917,287 @@ fn encode_base64(bytes: &[u8]) -> String {
                     self.close_tabs_to_right(i);
                 }
             }
+            _ => {
+                if !self.execute_command_action(&action, cx) {
+                    self.output_channels.push(
+                        "Nakroth",
+                        format!("Unhandled command: {} ({})", item.title, action),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Actually compacts older conversation blocks into a concise summary block while keeping
+    /// the latest 4 turns verbatim, then recomputes real token usage from remaining content.
+    pub fn compact_current_thread_real(&mut self) {
+        let in_chat = self.is_chat_pool_active();
+        let th = if in_chat {
+            &mut self.active_chat_thread
+        } else {
+            &mut self.active_thread
+        };
+        let total_chars_before: usize = th
+            .blocks
+            .iter()
+            .map(|b| match b {
+                TranscriptBlock::UserBubble { text, .. }
+                | TranscriptBlock::AssistantMarkdown { text, .. }
+                | TranscriptBlock::Thinking { text, .. } => text.len(),
+                TranscriptBlock::ToolCard { full_output, summary, .. } => full_output.len() + summary.len(),
+                _ => 32,
+            })
+            .sum();
+        let before = th.meter.used_tokens.max((total_chars_before / 4) as u64).max(1200);
+
+        let keep_tail = 8usize;
+        if th.blocks.len() > keep_tail {
+            let split_at = th.blocks.len() - keep_tail;
+            let older = th.blocks.drain(0..split_at).collect::<Vec<_>>();
+            let mut summary_lines = Vec::new();
+            for blk in older {
+                match blk {
+                    TranscriptBlock::UserBubble { text, .. } => {
+                        let s: String = text.trim().lines().next().unwrap_or("").chars().take(120).collect();
+                        if !s.is_empty() {
+                            summary_lines.push(format!("- User: {s}"));
+                        }
+                    }
+                    TranscriptBlock::AssistantMarkdown { text, .. } => {
+                        let s: String = text.trim().lines().next().unwrap_or("").chars().take(120).collect();
+                        if !s.is_empty() {
+                            summary_lines.push(format!("- Assistant: {s}"));
+                        }
+                    }
+                    TranscriptBlock::ToolCard { tool_name, summary, .. } => {
+                        summary_lines.push(format!("- Tool `{tool_name}`: {}", summary.chars().take(80).collect::<String>()));
+                    }
+                    _ => {}
+                }
+            }
+            let summary_text = if summary_lines.is_empty() {
+                "Earlier conversation turns compacted.".to_string()
+            } else {
+                format!(
+                    "**Compacted Conversation Context ({} earlier events):**\n{}",
+                    summary_lines.len(),
+                    summary_lines.into_iter().take(24).collect::<Vec<_>>().join("\n")
+                )
+            };
+            th.blocks.insert(
+                0,
+                TranscriptBlock::AssistantMarkdown {
+                    message_id: format!("compact-summary-{}", th.blocks.len()),
+                    text: summary_text,
+                },
+            );
+        }
+
+        let total_chars_after: usize = th
+            .blocks
+            .iter()
+            .map(|b| match b {
+                TranscriptBlock::UserBubble { text, .. }
+                | TranscriptBlock::AssistantMarkdown { text, .. }
+                | TranscriptBlock::Thinking { text, .. } => text.len(),
+                TranscriptBlock::ToolCard { full_output, summary, .. } => full_output.len() + summary.len(),
+                _ => 32,
+            })
+            .sum();
+        let after = ((total_chars_after / 4) as u64).max(256).min(before);
+        th.meter.used_tokens = after;
+        let ev = AcpStreamEvent::CompactionCompleted {
+            before_tokens: before,
+            after_tokens: after,
+            summary: format!("Compacted context from {before} to {after} tokens"),
+        };
+        th.apply_event(ev, &mut self.mascot_animator);
+        self.sync_current_thread_to_pool();
+        self.start_mascot_celebrate();
+        self.play_mascot_chime(ChimeEvent::SkillOrCompact);
+    }
+
+    pub fn maybe_auto_compact_current_thread(&mut self) {
+        if !self.settings.auto_compact_enabled {
+            return;
+        }
+        let th = self.current_thread();
+        let max_tok = th.meter.max_tokens.max(1);
+        let pct = (th.meter.used_tokens.saturating_mul(100)) / max_tok;
+        let threshold = self.settings.auto_compact_threshold_pct.clamp(50, 98) as u64;
+        let tid = th.id.clone();
+        if pct >= threshold
+            && th.blocks.len() > 8
+            && !self.v114.auto_compacted_thread_ids.contains(&tid)
+        {
+            if !self.v114.auto_compacted_thread_ids.contains(&tid) {
+                self.v114.auto_compacted_thread_ids.push(tid);
+            }
+            self.compact_current_thread_real();
+        }
+    }
+
+    /// Selects ALL occurrences of the word/selection under the primary caret in the active editor.
+    pub fn select_all_occurrences_multi_cursor(&mut self) {
+        let Some(idx) = self.active_tab_idx else { return; };
+        let Some(OpenTab { kind: OpenDocumentKind::Code(ev_state), .. }) = self.open_tabs.get_mut(idx) else { return; };
+        let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(0));
+        let full = ev_state.buffer.rope.to_string();
+        let needle = if !sel.is_empty() {
+            let r = sel.range();
+            full.get(r.start..r.end).unwrap_or("").to_string()
+        } else {
+            let pt = ev_state.buffer.byte_to_point(sel.head);
+            let line = ev_state.buffer.line_text(pt.row);
+            let col = pt.column.min(line.len());
+            let mut s = col;
+            while s > 0 && line.as_bytes()[s - 1].is_ascii_alphanumeric() || (s > 0 && line.as_bytes()[s - 1] == b'_') {
+                s -= 1;
+            }
+            let mut e = col;
+            while e < line.len() && (line.as_bytes()[e].is_ascii_alphanumeric() || line.as_bytes()[e] == b'_') {
+                e += 1;
+            }
+            line.get(s..e).unwrap_or("").to_string()
+        };
+        if needle.is_empty() {
+            return;
+        }
+        let mut sels = Vec::new();
+        let mut off = 0usize;
+        while let Some(pos) = full[off..].find(&needle) {
+            let abs = off + pos;
+            sels.push(Selection {
+                anchor: abs,
+                head: abs + needle.len(),
+                goal_column: None,
+            });
+            off = abs + needle.len();
+            if sels.len() >= 120 {
+                break;
+            }
+        }
+        if !sels.is_empty() {
+            ev_state.selections = sels;
+        }
+    }
+
+    pub fn execute_command_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        match action {
+            "workspace::OpenThemeSettingsBackdrop" => {
+                self.mode = WorkspaceMode::Editor;
+                self.open_settings_tab(SettingsTab::AppearanceAndTheme);
+            }
+            "workspace::NewFolder" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::Explorer;
+                self.new_folder_mode = true;
+                self.new_file_input_open = true;
+                self.input_target = InputTarget::NewFileName;
+            }
+            "workspace::RevealActiveFile" => {
+                if let Some(p) = self.active_open_path().cloned() {
+                    let dir = p.parent().unwrap_or(&p);
+                    self.open_path_in_os_explorer(dir);
+                } else {
+                    self.open_path_in_os_explorer(&PathBuf::from(&self.project_path));
+                }
+            }
+            "workspace::CopyActiveFilePath" => {
+                if let Some(p) = self.active_open_path().cloned() {
+                    let s = p.to_string_lossy().into_owned();
+                    let _ = computer_use::clipboard_write_raw(&s);
+                    self.settings_status_toast = format!("Copied path: {s}");
+                }
+            }
+            "editor::TogglePreview" => {
+                if let Some(p) = self.active_open_path().cloned() {
+                    if !self.preview_mode_tabs.remove(&p) {
+                        self.preview_mode_tabs.insert(p);
+                    }
+                }
+            }
+            "editor::Find" => {
+                if self.mode == WorkspaceMode::Chat {
+                    self.chat_find_open = true;
+                    self.input_target = InputTarget::ChatTranscriptFind;
+                } else {
+                    self.editor_find_open = true;
+                    self.input_target = InputTarget::EditorFind;
+                }
+            }
+            "editor::Replace" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::Search;
+                self.search_replace_open = true;
+                self.input_target = InputTarget::GlobalReplace;
+            }
+            "editor::AddNextOccurrence" => {
+                self.select_next_occurrence_multi_cursor();
+            }
+            "editor::SelectAllOccurrences" => {
+                self.select_all_occurrences_multi_cursor();
+            }
+            "editor::ToggleSoftWrap" => {
+                self.settings.word_wrap = !self.settings.word_wrap;
+                let _ = self.settings.save_to(&paths::settings_file());
+            }
+            "lsp::GoToDefinition" => {
+                self.trigger_lsp_goto_definition();
+            }
+            "lsp::RenameSymbol" => {
+                self.select_all_occurrences_multi_cursor();
+                self.input_target = InputTarget::Editor;
+            }
+            "view::FocusExplorer" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::Explorer;
+            }
+            "view::FocusSourceControl" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::SourceControl;
+                self.refresh_git_state();
+            }
+            "view::FocusDebugTests" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::DebugAndTests;
+            }
+            "view::FocusExtensions" => {
+                self.settings_open = false;
+                self.standalone_page = StandalonePage::Extensions;
+                self.refresh_installed_extensions();
+            }
+            "view::FocusSkillsMcp" => {
+                self.mode = WorkspaceMode::Editor;
+                self.open_settings_tab(SettingsTab::McpComputerUseRelay);
+            }
+            "view::FocusTodoBoard" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::TodoBoard;
+            }
+            "view::FocusInbox" => {
+                self.mode = WorkspaceMode::Editor;
+                self.docks.left_visible = true;
+                self.docks.active_activity = panels::LeftRailActivity::Inbox;
+            }
+            "view::ExplorerTree" => {
+                self.explorer_view_mode = ExplorerViewMode::Tree;
+            }
+            "view::ExplorerColumns" => {
+                self.explorer_view_mode = ExplorerViewMode::Columns;
+            }
+            "view::ExplorerGrid" => {
+                self.explorer_view_mode = ExplorerViewMode::Grid;
+            }
+            "ai::CompactThread" => {
+                self.compact_current_thread_real();
+            }
             "workspace::OpenProject" | "workspace::OpenFolder" => self.open_folder_dialog(cx),
             "workspace::QuickOpenFile" => self.open_command_palette(""),
             "workspace::CommandPalette" => self.open_command_palette(">"),
@@ -13712,20 +15207,16 @@ fn encode_base64(bytes: &[u8]) -> String {
                 self.input_target = InputTarget::AiComposer;
             }
             "workspace::SwitchModeEditor" | "workspace::ModeEditor" => {
-                self.settings_open = false;
-                self.mode = WorkspaceMode::Editor;
+                self.switch_workspace_mode(WorkspaceMode::Editor);
             }
             "workspace::SwitchModeFleet" | "workspace::ModeFleet" => {
-                self.settings_open = false;
-                self.mode = WorkspaceMode::Fleet;
+                self.switch_workspace_mode(WorkspaceMode::Fleet);
             }
             "workspace::SwitchModeChat" | "workspace::ModeChat" => {
-                self.settings_open = false;
-                self.mode = WorkspaceMode::Chat;
+                self.switch_workspace_mode(WorkspaceMode::Chat);
             }
             "workspace::SwitchModeCreator" | "workspace::ModeCreator" => {
-                self.settings_open = false;
-                self.mode = WorkspaceMode::Creator;
+                self.switch_workspace_mode(WorkspaceMode::Creator);
             }
             "workspace::OpenAnalytics" => {
                 self.settings_open = false;
@@ -13823,13 +15314,9 @@ fn encode_base64(bytes: &[u8]) -> String {
                 self.settings.minimap_enabled = !self.settings.minimap_enabled;
                 let _ = self.settings.save_to(&paths::settings_file());
             }
-            _ => {
-                self.output_channels.push(
-                    "Nakroth",
-                    format!("Executed command: {} ({})", item.title, action),
-                );
-            }
+            _ => return false,
         }
+        true
     }
 
     fn active_input_mut(&mut self) -> Option<&mut String> {
@@ -13893,6 +15380,16 @@ fn encode_base64(bytes: &[u8]) -> String {
             InputTarget::CreateSkillName => Some(&mut self.v114.create_skill_name),
             InputTarget::CreateSkillDesc => Some(&mut self.v114.create_skill_desc),
             InputTarget::TerminalCustomFont => Some(&mut self.v114.terminal_custom_font_draft),
+            InputTarget::FleetNewTaskTitle => Some(&mut self.fleet_new_task_title),
+            InputTarget::FleetNewTaskPrompt => Some(&mut self.fleet_new_task_prompt),
+            InputTarget::FleetTaskComposer => {
+                if let Some(tid) = self.fleet_focused_task_id.clone() {
+                    Some(self.fleet_task_drafts.entry(tid).or_default())
+                } else {
+                    None
+                }
+            }
+            InputTarget::ChatTranscriptFind => Some(&mut self.chat_find_query),
         }
     }
 
@@ -14179,12 +15676,20 @@ fn encode_base64(bytes: &[u8]) -> String {
             }
         }
 
-        // Inline Editor LSP Popup & F12 Go-to-Definition
+        // Inline Editor LSP Popup, F12 Go-to-Definition, F5 Start Debugging
+        if key == "f5" && !ctrl && !alt && self.input_target != InputTarget::TerminalInput {
+            self.start_real_debug_session(cx);
+            cx.notify();
+            return;
+        }
         if self.input_target == InputTarget::Editor {
             if key == "f12" && !ctrl && !alt {
                 self.trigger_lsp_goto_definition();
                 cx.notify();
                 return;
+            }
+            if key == "k" && ctrl && !shift && !alt {
+                self.trigger_lsp_hover_at_cursor();
             }
             if !self.lsp_popup_completions.is_empty() || self.lsp_hover_tooltip.is_some() {
                 if key == "escape" {
@@ -14203,6 +15708,27 @@ fn encode_base64(bytes: &[u8]) -> String {
                         cx.notify();
                         return;
                     }
+                }
+            }
+        }
+
+        // Custom Keyboard Shortcuts Registry dispatch (`keymap.json` — supports custom rebindings & 2-key chords like `ctrl-k ctrl-s`)
+        let is_shortcut_candidate =
+            ctrl || alt || (key.len() >= 2 && key.starts_with('f') && key[1..].chars().all(|c| c.is_ascii_digit()));
+        if is_shortcut_candidate && !matches!(key, "control" | "shift" | "alt" | "platform" | "meta") {
+            let mut parts: Vec<&str> = Vec::new();
+            if ctrl { parts.push("ctrl"); }
+            if shift { parts.push("shift"); }
+            if alt { parts.push("alt"); }
+            parts.push(key);
+            let stroke = parts.join("-");
+            // Only intercept when a custom binding OR non-editor-conflict shortcut resolves cleanly
+            if let Some(bound_action) = self.keymap.dispatch_keystroke(&stroke) {
+                let is_text_conflict = matches!(stroke.as_str(), "ctrl-a" | "ctrl-c" | "ctrl-v" | "ctrl-x" | "ctrl-z" | "ctrl-y")
+                    && self.input_target != InputTarget::None;
+                if !is_text_conflict && self.execute_command_action(&bound_action, cx) {
+                    cx.notify();
+                    return;
                 }
             }
         }
@@ -14415,13 +15941,14 @@ fn encode_base64(bytes: &[u8]) -> String {
                 }
                 "0" => {
                     if self.mode == WorkspaceMode::Fleet {
-                        let name = format!("Captain ({})", self.project_name);
-                        self.fleet.appoint_captain(&name);
-                        self.fleet_decision_log.push((
-                            "Captain Appointed".to_string(),
-                            format!("{name} assigned to coordinate {}", self.git_branch),
-                        ));
-                        self.record_fleet_event("Captain", &format!("Appointed {name}"));
+                        self.fleet_captain_panel_open = !self.fleet_captain_panel_open;
+                        if self.fleet_captain_panel_open {
+                            if self.fleet.captain_appointed.is_none() {
+                                self.fleet_captain_picker_open = true;
+                            } else {
+                                self.input_target = InputTarget::AiComposer;
+                            }
+                        }
                         cx.notify();
                     }
                     return;
@@ -14443,24 +15970,22 @@ fn encode_base64(bytes: &[u8]) -> String {
                     return;
                 }
                 "1" => {
-                    self.mode = WorkspaceMode::Editor;
+                    self.switch_workspace_mode(WorkspaceMode::Editor);
                     cx.notify();
                     return;
                 }
                 "2" => {
-                    self.mode = WorkspaceMode::Fleet;
+                    self.switch_workspace_mode(WorkspaceMode::Fleet);
                     cx.notify();
                     return;
                 }
                 "3" => {
-                    self.mode = WorkspaceMode::Chat;
+                    self.switch_workspace_mode(WorkspaceMode::Chat);
                     cx.notify();
                     return;
                 }
                 "4" => {
-                    self.settings_open = false;
-                    self.standalone_page = StandalonePage::None;
-                    self.mode = WorkspaceMode::Creator;
+                    self.switch_workspace_mode(WorkspaceMode::Creator);
                     cx.notify();
                     return;
                 }
@@ -14503,7 +16028,8 @@ fn encode_base64(bytes: &[u8]) -> String {
                         self.editor_find_open = true;
                         self.input_target = InputTarget::EditorFind;
                     } else if self.mode == WorkspaceMode::Chat {
-                        self.input_target = InputTarget::ChatSearch;
+                        self.chat_find_open = true;
+                        self.input_target = InputTarget::ChatTranscriptFind;
                     }
                     cx.notify();
                     return;
@@ -14768,6 +16294,21 @@ fn encode_base64(bytes: &[u8]) -> String {
                                 InputTarget::TerminalCustomFont => {
                                     self.v114.terminal_custom_font_draft.push_str(&single_line);
                                 }
+                                InputTarget::FleetNewTaskTitle => {
+                                    self.fleet_new_task_title.push_str(&single_line);
+                                }
+                                InputTarget::FleetNewTaskPrompt => {
+                                    self.fleet_new_task_prompt.push_str(&txt);
+                                }
+                                InputTarget::FleetTaskComposer => {
+                                    if let Some(tid) = self.fleet_focused_task_id.clone() {
+                                        self.fleet_task_drafts.entry(tid).or_default().push_str(&txt);
+                                    }
+                                }
+                                InputTarget::ChatTranscriptFind => {
+                                    self.chat_find_query.push_str(&single_line);
+                                    self.chat_find_match_idx = 0;
+                                }
                                 InputTarget::None => {}
                             }
                             cx.notify();
@@ -14964,12 +16505,23 @@ fn encode_base64(bytes: &[u8]) -> String {
                 || self.confirm_close_modal_open
                 || self.symbol_jump_open
                 || self.project_dashboard_open
-                || self.ssh_host_key_prompt.is_some();
+                || self.ssh_host_key_prompt.is_some()
+                || self.active_context_menu.is_some()
+                || self.fleet_captain_picker_open
+                || self.fleet_new_task_open
+                || self.chat_find_open
+                || self.chat_delete_confirm_idx.is_some();
             if !had_overlay && self.mascot_agent_running {
                 self.stop_active_ai_turn();
                 cx.notify();
                 return;
             }
+            let was_model_picker = self.input_target == InputTarget::ModelPickerSearch;
+            self.active_context_menu = None;
+            self.fleet_captain_picker_open = false;
+            self.fleet_new_task_open = false;
+            self.chat_find_open = false;
+            self.chat_delete_confirm_idx = None;
             self.confirm_close_modal_open = false;
             self.symbol_jump_open = false;
             self.project_dashboard_open = false;
@@ -14998,8 +16550,16 @@ fn encode_base64(bytes: &[u8]) -> String {
             self.conn_modal_open = false;
             self.update_changelog_open = false;
             self.update_pill_hovered = false;
-            self.computer_use.on_human_override_or_esc();
-            self.input_target = InputTarget::None;
+            if !had_overlay && computer_use::is_global_computer_use_allowed() {
+                self.computer_use.on_human_override_or_esc();
+                self.settings.computer_use.enabled = false;
+                let _ = self.settings.save_to(&paths::settings_file());
+            }
+            self.input_target = if was_model_picker {
+                InputTarget::AiComposer
+            } else {
+                InputTarget::None
+            };
             cx.notify();
             return;
         }
@@ -15712,6 +17272,22 @@ fn encode_base64(bytes: &[u8]) -> String {
                 cx.notify();
             }
             InputTarget::TerminalInput => {
+                // Route keystrokes to active Fleet per-task PTY when focused in Fleet mode
+                if self.mode == WorkspaceMode::Fleet {
+                    if let Some(tid) = self.fleet_active_terminal_task_id.clone() {
+                        if let Some(pty) = self.fleet_task_ptys.get_mut(&tid) {
+                            if let Some(ch) = typed_str {
+                                let _ = pty.write_input(ch);
+                            } else if key == "enter" {
+                                let _ = pty.write_input("\r");
+                            } else if key == "backspace" {
+                                let _ = pty.write_input("\x7f");
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
                 if self.interactive_pty.is_none() {
                     let prof = self.terminal_shell_profile.clone();
                     self.start_interactive_pty_shell(&prof, None);
@@ -15980,6 +17556,65 @@ fn encode_base64(bytes: &[u8]) -> String {
                 }
                 cx.notify();
             }
+            InputTarget::ChatTranscriptFind => {
+                if key == "backspace" {
+                    self.chat_find_query.pop();
+                    self.chat_find_match_idx = 0;
+                } else if key == "enter" {
+                    if shift {
+                        self.chat_find_match_idx = self.chat_find_match_idx.saturating_sub(1);
+                    } else {
+                        self.chat_find_match_idx = self.chat_find_match_idx.saturating_add(1);
+                    }
+                } else if let Some(ch) = typed_str {
+                    self.chat_find_query.push_str(ch);
+                    self.chat_find_match_idx = 0;
+                }
+                cx.notify();
+            }
+            InputTarget::FleetNewTaskTitle => {
+                if key == "backspace" {
+                    self.fleet_new_task_title.pop();
+                } else if key == "tab" {
+                    self.input_target = InputTarget::FleetNewTaskPrompt;
+                } else if key == "enter" {
+                    self.submit_fleet_new_task_form();
+                } else if let Some(ch) = typed_str {
+                    self.fleet_new_task_title.push_str(ch);
+                }
+                cx.notify();
+            }
+            InputTarget::FleetNewTaskPrompt => {
+                if key == "backspace" {
+                    self.fleet_new_task_prompt.pop();
+                } else if key == "enter" && !shift {
+                    self.submit_fleet_new_task_form();
+                } else if key == "enter" && shift {
+                    self.fleet_new_task_prompt.push('\n');
+                } else if let Some(ch) = typed_str {
+                    self.fleet_new_task_prompt.push_str(ch);
+                }
+                cx.notify();
+            }
+            InputTarget::FleetTaskComposer => {
+                if let Some(tid) = self.fleet_focused_task_id.clone() {
+                    if key == "backspace" {
+                        if let Some(buf) = self.fleet_task_drafts.get_mut(&tid) {
+                            buf.pop();
+                        }
+                    } else if key == "enter" && !shift {
+                        let msg = self.fleet_task_drafts.remove(&tid).unwrap_or_default();
+                        if !msg.trim().is_empty() {
+                            self.send_fleet_task_followup(&tid, &msg);
+                        }
+                    } else if key == "enter" && shift {
+                        self.fleet_task_drafts.entry(tid).or_default().push('\n');
+                    } else if let Some(ch) = typed_str {
+                        self.fleet_task_drafts.entry(tid).or_default().push_str(ch);
+                    }
+                }
+                cx.notify();
+            }
             InputTarget::NewFileName => {
                 if key == "backspace" {
                     self.new_file_draft.pop();
@@ -16104,72 +17739,94 @@ fn encode_base64(bytes: &[u8]) -> String {
                                 ev_state.selections = vec![Selection::caret(b)];
                             }
                             "delete" => {
-                                let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(head));
-                                let range = if !sel.is_empty() {
-                                    sel.range()
+                                let mut sorted: Vec<Selection> = if ev_state.selections.is_empty() {
+                                    vec![Selection::caret(head)]
                                 } else {
-                                    let end = ev_state.buffer.next_char_boundary(head);
-                                    head..end
+                                    ev_state.selections.clone()
                                 };
-                                if range.start < range.end {
-                                    let after = vec![Selection::caret(range.start)];
-                                    if ev_state.buffer.apply_edits(
-                                        vec![TextEdit {
-                                            range,
-                                            new_text: String::new(),
-                                        }],
-                                        before,
-                                        after.clone(),
-                                        false,
-                                    ) {
-                                        ev_state.selections = after;
-                                        *is_dirty = true;
-                                        edited = true;
+                                sorted.sort_by_key(|s| s.range().start);
+                                let mut edits = Vec::new();
+                                let mut after = Vec::new();
+                                let mut delta: isize = 0;
+                                for sel in sorted {
+                                    let range = if !sel.is_empty() {
+                                        sel.range()
+                                    } else {
+                                        let end = ev_state.buffer.next_char_boundary(sel.head);
+                                        sel.head..end
+                                    };
+                                    if range.start < range.end {
+                                        let new_pos = (range.start as isize + delta).max(0) as usize;
+                                        delta -= (range.end - range.start) as isize;
+                                        edits.push(TextEdit { range, new_text: String::new() });
+                                        after.push(Selection::caret(new_pos));
                                     }
+                                }
+                                if !edits.is_empty()
+                                    && ev_state.buffer.apply_edits(edits, before, after.clone(), false)
+                                {
+                                    ev_state.selections = after;
+                                    *is_dirty = true;
+                                    edited = true;
                                 }
                             }
                             "backspace" => {
-                                let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(head));
-                                let range = if !sel.is_empty() {
-                                    sel.range()
-                                } else if head > 0 {
-                                    let start = ev_state
-                                        .buffer
-                                        .clamp_char_boundary(head.saturating_sub(1));
-                                    start..head
+                                let mut sorted: Vec<Selection> = if ev_state.selections.is_empty() {
+                                    vec![Selection::caret(head)]
                                 } else {
-                                    0..0
+                                    ev_state.selections.clone()
                                 };
-                                if range.start < range.end {
-                                    let after = vec![Selection::caret(range.start)];
-                                    if ev_state.buffer.apply_edits(
-                                        vec![TextEdit {
-                                            range,
-                                            new_text: String::new(),
-                                        }],
-                                        before,
-                                        after.clone(),
-                                        false,
-                                    ) {
-                                        ev_state.selections = after;
-                                        *is_dirty = true;
-                                        edited = true;
+                                sorted.sort_by_key(|s| s.range().start);
+                                let mut edits = Vec::new();
+                                let mut after = Vec::new();
+                                let mut delta: isize = 0;
+                                for sel in sorted {
+                                    let range = if !sel.is_empty() {
+                                        sel.range()
+                                    } else if sel.head > 0 {
+                                        let start = ev_state
+                                            .buffer
+                                            .clamp_char_boundary(sel.head.saturating_sub(1));
+                                        start..sel.head
+                                    } else {
+                                        0..0
+                                    };
+                                    if range.start < range.end {
+                                        let new_pos = (range.start as isize + delta).max(0) as usize;
+                                        delta -= (range.end - range.start) as isize;
+                                        edits.push(TextEdit { range, new_text: String::new() });
+                                        after.push(Selection::caret(new_pos));
+                                    } else {
+                                        let new_pos = (sel.head as isize + delta).max(0) as usize;
+                                        after.push(Selection::caret(new_pos));
                                     }
+                                }
+                                if !edits.is_empty()
+                                    && ev_state.buffer.apply_edits(edits, before, after.clone(), false)
+                                {
+                                    ev_state.selections = after;
+                                    *is_dirty = true;
+                                    edited = true;
                                 }
                             }
                             "enter" => {
-                                let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(head));
-                                let range = sel.range();
-                                let after = vec![Selection::caret(range.start + 1)];
-                                if ev_state.buffer.apply_edits(
-                                    vec![TextEdit {
-                                        range,
-                                        new_text: "\n".to_string(),
-                                    }],
-                                    before,
-                                    after.clone(),
-                                    false,
-                                ) {
+                                let mut sorted: Vec<Selection> = if ev_state.selections.is_empty() {
+                                    vec![Selection::caret(head)]
+                                } else {
+                                    ev_state.selections.clone()
+                                };
+                                sorted.sort_by_key(|s| s.range().start);
+                                let mut edits = Vec::new();
+                                let mut after = Vec::new();
+                                let mut delta: isize = 0;
+                                for sel in sorted {
+                                    let range = sel.range();
+                                    let new_pos = (range.start as isize + delta + 1).max(0) as usize;
+                                    delta += 1 - (range.end - range.start) as isize;
+                                    edits.push(TextEdit { range, new_text: "\n".to_string() });
+                                    after.push(Selection::caret(new_pos));
+                                }
+                                if ev_state.buffer.apply_edits(edits, before, after.clone(), false) {
                                     ev_state.selections = after;
                                     *is_dirty = true;
                                     edited = true;
@@ -16235,9 +17892,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                             }
                             _ => {
                                 if let Some(ch) = typed_str {
-                                    let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(head));
-                                    let range = sel.range();
-                                    let closing = if self.settings.auto_close_brackets {
+                                    let closing = if self.settings.auto_close_brackets && ev_state.selections.len() <= 1 {
                                         match ch {
                                             "(" => Some(")"),
                                             "[" => Some("]"),
@@ -16254,16 +17909,26 @@ fn encode_base64(bytes: &[u8]) -> String {
                                     } else {
                                         ch.to_string()
                                     };
-                                    let after = vec![Selection::caret(range.start + ch.len())];
-                                    if ev_state.buffer.apply_edits(
-                                        vec![TextEdit {
+                                    let mut sorted: Vec<Selection> = if ev_state.selections.is_empty() {
+                                        vec![Selection::caret(head)]
+                                    } else {
+                                        ev_state.selections.clone()
+                                    };
+                                    sorted.sort_by_key(|s| s.range().start);
+                                    let mut edits = Vec::new();
+                                    let mut after = Vec::new();
+                                    let mut delta: isize = 0;
+                                    for sel in sorted {
+                                        let range = sel.range();
+                                        let new_pos = (range.start as isize + delta + ch.len() as isize).max(0) as usize;
+                                        delta += inserted.len() as isize - (range.end - range.start) as isize;
+                                        edits.push(TextEdit {
                                             range,
-                                            new_text: inserted,
-                                        }],
-                                        before,
-                                        after.clone(),
-                                        true,
-                                    ) {
+                                            new_text: inserted.clone(),
+                                        });
+                                        after.push(Selection::caret(new_pos));
+                                    }
+                                    if ev_state.buffer.apply_edits(edits, before, after.clone(), true) {
                                         ev_state.selections = after;
                                         *is_dirty = true;
                                         edited = true;
@@ -16279,6 +17944,41 @@ fn encode_base64(bytes: &[u8]) -> String {
                 }
                 if edited {
                     self.notify_mascot_typing();
+                    self.notify_lsp_active_tab_changed();
+                    // Sync live editor buffer into active Collab Room OT server state
+                    if let Some(srv) = &self.collab_room_server {
+                        if let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) {
+                            if let OpenDocumentKind::Code(ed) = &tab.kind {
+                                let full_text = ed.buffer.slice_bytes(0..ed.buffer.len_bytes());
+                                if let Ok(mut st) = srv.state.lock() {
+                                    if st.document != full_text {
+                                        let old_len = st.document.len();
+                                        let base_rev = st.revision;
+                                        if old_len > 0 {
+                                            let del_req = collab_relay::room::SubmitOpRequest {
+                                                peer_id: "host".into(),
+                                                base_revision: base_rev,
+                                                op: collab_relay::ot::OtOp::Delete {
+                                                    pos: 0,
+                                                    len: old_len,
+                                                },
+                                            };
+                                            let _ = collab_relay::room::apply_peer_op_ot(&mut st, &del_req);
+                                        }
+                                        let ins_req = collab_relay::room::SubmitOpRequest {
+                                            peer_id: "host".into(),
+                                            base_revision: st.revision,
+                                            op: collab_relay::ot::OtOp::Insert {
+                                                pos: 0,
+                                                text: full_text,
+                                            },
+                                        };
+                                        let _ = collab_relay::room::apply_peer_op_ot(&mut st, &ins_req);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(host) = &self.node_ext_host {
                         if let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) {
                             if let OpenDocumentKind::Code(ed) = &tab.kind {
@@ -16717,6 +18417,10 @@ impl Render for NakrothRootWindow {
         self.last_render_instant = std::time::Instant::now();
         if dt_ms > 0.2 && dt_ms < 250.0 {
             self.frame_hud.push_frame_ms(dt_ms);
+            let live_fps = self.frame_hud.avg_fps().round() as u32;
+            if live_fps > 0 {
+                self.status.fps_label = format!("{live_fps} FPS");
+            }
         }
         let ui_font = self.settings.ui_font_family.clone();
         let ui_font_sz = (self.settings.ui_font_size * self.ui_zoom.scale).clamp(10.0, 26.0);
@@ -17676,5 +19380,33 @@ mod tests {
         assert!(files.iter().any(|f| f.ends_with(".rs")));
         let tests = super::discover_rust_tests_in_crates(&root.join("crates"));
         assert!(tests.len() >= 10, "expected discovered rust tests, got {}", tests.len());
+    }
+
+    #[test]
+    fn saved_session_state_persists_chat_threads_and_window_bounds() {
+        let mut th = agent_panel::chat::AgentThread::new("chat-1", "Persisted Chat Session", "Nakroth");
+        th.blocks.push(agent_panel::chat::TranscriptBlock::UserBubble {
+            id: "u-1".into(),
+            text: "Hello Nakroth".into(),
+            checkpoint_id: Some("cp-1".into()),
+        });
+        let st = super::session_ipc::SavedSessionState {
+            last_workspace: Some(r"D:\Nakroth\App".into()),
+            chat_threads: vec![th],
+            active_chat_thread_idx: 0,
+            window_bounds: Some(super::session_ipc::SavedWindowBounds {
+                x: 100.0,
+                y: 80.0,
+                width: 1440.0,
+                height: 900.0,
+            }),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&st).unwrap();
+        let back: super::session_ipc::SavedSessionState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.chat_threads.len(), 1);
+        assert_eq!(back.chat_threads[0].title, "Persisted Chat Session");
+        let wb = back.window_bounds.unwrap();
+        assert_eq!((wb.width, wb.height), (1440.0, 900.0));
     }
 }

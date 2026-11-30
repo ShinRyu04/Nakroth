@@ -538,10 +538,10 @@ pub fn query_openvsx_marketplace(
     page_size: u32,
     icon_cache_dir: &Path,
 ) -> Result<MarketplacePage> {
-    let offset = (page_number.saturating_sub(1)) * page_size.clamp(1, 50);
+    let offset = (page_number.saturating_sub(1)) * page_size.clamp(1, 100);
     let mut url = format!(
         "https://open-vsx.org/api/-/search?size={}&offset={}&sortBy=downloadCount&sortOrder=desc",
-        page_size.clamp(1, 50),
+        page_size.clamp(1, 100),
         offset
     );
     if !query_text.trim().is_empty() {

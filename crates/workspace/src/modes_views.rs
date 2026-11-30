@@ -926,19 +926,62 @@ pub fn render_transcript_body(
     } else {
         for (idx, block) in cur_thread.blocks.iter().enumerate() {
             match block {
-                TranscriptBlock::UserBubble { text, .. } => {
+                TranscriptBlock::UserBubble { text, checkpoint_id, .. } => {
+                    let cp_opt = checkpoint_id.clone();
+                    let find_q = ws.chat_find_query.trim().to_ascii_lowercase();
+                    let find_hit = ws.chat_find_open && !find_q.is_empty() && text.to_ascii_lowercase().contains(&find_q);
                     feed = feed.child(
-                        div()
+                        v_flex()
                             .w_full()
                             .px(px(12.0))
                             .py(px(9.0))
+                            .gap(px(5.0))
                             .rounded(px(6.0))
                             .bg(t.bg_elevated)
                             .border_1()
-                            .border_color(palette.primary)
-                            .text_size(px(ws.settings.chat_user_font_size.clamp(8.0, 32.0)))
-                            .text_color(t.text_primary)
-                            .child(text.clone()),
+                            .border_color(if find_hit { t.accent_secondary } else { palette.primary })
+                            .when(find_hit, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(t.accent_secondary)
+                                        .child(format!("★ Match: \"{}\"", ws.chat_find_query.trim())),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(ws.settings.chat_user_font_size.clamp(8.0, 32.0)))
+                                    .text_color(t.text_primary)
+                                    .child(text.clone()),
+                            )
+                            .when_some(cp_opt, |el, cp_id| {
+                                el.child(
+                                    h_flex()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(t.bg_panel)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(palette.primary))
+                                                .text_size(px(9.5))
+                                                .text_color(t.text_secondary)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _ev, _win, cx| {
+                                                        cx.stop_propagation();
+                                                        this.rewind_to_checkpoint(&cp_id);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("↺ Rewind Checkpoint"),
+                                        ),
+                                )
+                            }),
                     );
                 }
                 TranscriptBlock::Thinking {
@@ -1146,7 +1189,30 @@ pub fn render_transcript_body(
                     feed = feed.child(list_col);
                 }
                 TranscriptBlock::AssistantMarkdown { text, .. } => {
-                    feed = feed.child(render_rich_assistant_markdown(text, ws, cx));
+                    let find_q = ws.chat_find_query.trim().to_ascii_lowercase();
+                    let find_hit = ws.chat_find_open && !find_q.is_empty() && text.to_ascii_lowercase().contains(&find_q);
+                    let md = render_rich_assistant_markdown(text, ws, cx);
+                    if find_hit {
+                        feed = feed.child(
+                            v_flex()
+                                .w_full()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(t.accent_secondary)
+                                .p(px(4.0))
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .text_size(px(9.5))
+                                        .text_color(t.accent_secondary)
+                                        .child(format!("★ Match: \"{}\"", ws.chat_find_query.trim())),
+                                )
+                                .child(md),
+                        );
+                    } else {
+                        feed = feed.child(md);
+                    }
                 }
                 TranscriptBlock::ToolCard {
                     tool_name,
@@ -1593,7 +1659,71 @@ pub fn render_transcript_body(
                         }
                     }
                 }))
-                .child(feed),
+                .child(
+                    v_flex()
+                        .w_full()
+                        .when(ws.can_undo_checkpoint_rewind || !ws.checkpoint_toast.is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .mb(px(6.0))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .justify_between()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_panel)
+                                    .border_1()
+                                    .border_color(t.accent_secondary)
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(t.accent_secondary)
+                                            .child(ws.checkpoint_toast.clone()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap(px(5.0))
+                                            .when(ws.can_undo_checkpoint_rewind, |el2| {
+                                                el2.child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.accent_secondary)
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.bg_void)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _ev, _win, cx| {
+                                                                this.undo_last_checkpoint_rewind();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("↷ Undo Rewind"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _ev, _win, cx| {
+                                                            this.checkpoint_toast.clear();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .child(feed),
+                ),
         )
         .child(
             h_flex()
@@ -2688,13 +2818,21 @@ pub fn render_composer_box(
                             }
                         }),
                     )
-                    .child(crate::v114_features::format_text_with_caret(
-                        &cur_thread.draft_input,
-                        ws.v114.composer_cursor,
-                        focused,
-                        ws.v114.caret_visible,
-                        "Ask AI · ←→ move cursor · Shift+Enter newline · @ files · / commands…",
-                    )),
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(4.0))
+                            .when(focused && ws.input_all_selected && !cur_thread.draft_input.is_empty(), |el| {
+                                el.px(px(4.0)).py(px(1.0)).bg(gpui::rgba(0xdc262655))
+                            })
+                            .child(crate::v114_features::format_text_with_caret(
+                                &cur_thread.draft_input,
+                                ws.v114.composer_cursor,
+                                focused,
+                                ws.v114.caret_visible,
+                                "Ask AI · ←→ move cursor · Shift+Enter newline · @ files · / commands…",
+                            )),
+                    ),
             )
             .child({
                 // Row 4: Clean Unified Controls — Permission Mode + ONE Unified Agent/BYOK/Model/Effort Pill + Mic + Voice
@@ -3416,6 +3554,19 @@ pub fn render_right_ai_panel_interactive(
         .child(render_composer_box(ws, cx))
 }
 
+fn chat_bucket_label(epoch_secs: u64, now_secs: u64) -> &'static str {
+    let age = now_secs.saturating_sub(epoch_secs);
+    if age < 86_400 {
+        "Today"
+    } else if age < 172_800 {
+        "Yesterday"
+    } else if age < 604_800 {
+        "Previous 7 Days"
+    } else {
+        "Earlier"
+    }
+}
+
 pub fn render_chat_mode(
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
@@ -3425,15 +3576,36 @@ pub fn render_chat_mode(
 
     let search_focused = ws.input_target == InputTarget::ChatSearch;
     let q = ws.chat_search_query.trim().to_ascii_lowercase();
+    let separated = ws.settings.separate_chat_and_editor_threads;
+    let chat_pool = if separated {
+        &ws.chat_threads
+    } else {
+        &ws.ai_threads
+    };
+    let active_chat_idx = if separated {
+        ws.active_chat_thread_idx
+    } else {
+        ws.active_thread_idx
+    };
+    let archived_count = chat_pool.iter().filter(|th| th.archived).count();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
 
+    // =========================================================================
+    // 1. LEFT CHAT SIDEBAR (New Chat, Full-Text Search, Active/Archived, Date Buckets, Editor Threads)
+    // =========================================================================
     let mut sidebar = v_flex()
-        .w(px(280.0))
+        .w(px(286.0))
         .h_full()
+        .min_h_0()
         .bg(t.bg_panel)
         .border_r_1()
         .border_color(t.border_hairline)
         .p(px(10.0))
-        .gap(px(8.0))
+        .gap(px(7.0))
+        .overflow_hidden()
         .child(
             h_flex()
                 .w_full()
@@ -3450,6 +3622,8 @@ pub fn render_chat_mode(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
+                        this.chat_delete_confirm_idx = None;
+                        this.chat_mode.document_split = None;
                         if this.settings.separate_chat_and_editor_threads {
                             this.create_new_chat_thread(None);
                         } else {
@@ -3489,105 +3663,407 @@ pub fn render_chat_mode(
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(12.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
                         .text_color(if ws.chat_search_query.is_empty() {
                             t.text_muted
                         } else {
                             t.text_primary
                         })
                         .child(if ws.chat_search_query.is_empty() {
-                            if search_focused { "│ Search chats...".to_string() } else { "Search chats".to_string() }
+                            if search_focused {
+                                "│ Search titles & transcripts...".to_string()
+                            } else {
+                                "Search titles & transcripts".to_string()
+                            }
                         } else if search_focused {
                             format!("{}│", ws.chat_search_query)
                         } else {
                             ws.chat_search_query.clone()
                         }),
-                ),
+                )
+                .when(!ws.chat_search_query.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.chat_search_query.clear();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    )
+                }),
         )
         .child(
-            div()
-                .pt(px(4.0))
-                .text_size(px(11.0))
-                .text_color(t.text_muted)
-                .child(i18n::tr("Today")),
+            // Active / Archived filter pill bar
+            h_flex()
+                .w_full()
+                .gap(px(5.0))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if !ws.chat_show_archived { palette.subtle_bg } else { t.bg_editor })
+                        .border_1()
+                        .border_color(if !ws.chat_show_archived { palette.primary } else { t.border_hairline })
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(if !ws.chat_show_archived { palette.primary } else { t.text_muted })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.chat_show_archived = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("Chats ({})", chat_pool.len().saturating_sub(archived_count))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if ws.chat_show_archived { palette.subtle_bg } else { t.bg_editor })
+                        .border_1()
+                        .border_color(if ws.chat_show_archived { palette.primary } else { t.border_hairline })
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(if ws.chat_show_archived { palette.primary } else { t.text_muted })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.chat_show_archived = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("Archived ({archived_count})")),
+                ),
         );
 
-    let separated = ws.settings.separate_chat_and_editor_threads;
-    let chat_pool = if separated {
-        &ws.chat_threads
-    } else {
-        &ws.ai_threads
-    };
-    let active_chat_idx = if separated {
-        ws.active_chat_thread_idx
-    } else {
-        ws.active_thread_idx
-    };
+    // Non-destructive Delete confirmation bar (defaults to keeping chat files on disk!)
+    if let Some(del_idx) = ws.chat_delete_confirm_idx {
+        let del_title = chat_pool
+            .get(del_idx)
+            .map(|th| th.title.clone())
+            .unwrap_or_else(|| "this chat".to_string());
+        sidebar = sidebar.child(
+            v_flex()
+                .w_full()
+                .p(px(8.0))
+                .gap(px(5.0))
+                .rounded(px(6.0))
+                .bg(t.bg_editor)
+                .border_1()
+                .border_color(t.accent_danger)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.text_primary)
+                        .child(format!("Delete `{del_title}`?")),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(5.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(4.0))
+                                .bg(palette.primary)
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(t.bg_void)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        if this.settings.separate_chat_and_editor_threads {
+                                            this.delete_chat_thread_with_files(del_idx, false);
+                                        } else {
+                                            this.chat_delete_confirm_idx = None;
+                                            this.delete_or_close_thread(del_idx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Keep Files"),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(4.0))
+                                .bg(t.accent_danger)
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(t.bg_void)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        if this.settings.separate_chat_and_editor_threads {
+                                            this.delete_chat_thread_with_files(del_idx, true);
+                                        } else {
+                                            this.chat_delete_confirm_idx = None;
+                                            this.delete_or_close_thread(del_idx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Delete + Files"),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(4.0))
+                                .bg(t.bg_elevated)
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.chat_delete_confirm_idx = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Cancel"),
+                        ),
+                ),
+        );
+    }
 
-    for (ti, th) in chat_pool.iter().enumerate() {
-        if !q.is_empty() && !th.title.to_ascii_lowercase().contains(&q) {
+    // Group matching chats into Pinned -> Today -> Yesterday -> Previous 7 Days -> Earlier
+    let mut chat_list_body = v_flex().w_full().gap(px(4.0));
+    let bucket_order = ["Pinned", "Today", "Yesterday", "Previous 7 Days", "Earlier"];
+    let mut any_shown = false;
+
+    for bucket in bucket_order {
+        let mut bucket_rows: Vec<(usize, &agent_panel::chat::AgentThread)> = Vec::new();
+        for (ti, th) in chat_pool.iter().enumerate() {
+            if th.archived != ws.chat_show_archived {
+                continue;
+            }
+            if !q.is_empty() && !th.matches_fulltext(&q) {
+                continue;
+            }
+            let b = if th.pinned {
+                "Pinned"
+            } else {
+                chat_bucket_label(th.last_input_epoch_secs, now_secs)
+            };
+            if b == bucket {
+                bucket_rows.push((ti, th));
+            }
+        }
+        if bucket_rows.is_empty() {
             continue;
         }
-        let active = ti == active_chat_idx;
-        let mut row_el = h_flex()
-            .w_full()
-            .h(px(32.0))
-            .px(px(10.0))
-            .justify_between()
-            .items_center()
-            .rounded(px(6.0))
-            .bg(if active { palette.subtle_bg } else { t.bg_panel })
-            .border_1()
-            .border_color(if active { palette.primary } else { t.bg_panel })
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_elevated))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, _win, cx| {
-                    if this.settings.separate_chat_and_editor_threads {
-                        this.switch_chat_thread(ti);
-                    } else {
-                        this.switch_ai_thread(ti);
-                    }
-                    this.input_target = InputTarget::AiComposer;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(12.0))
-                    .text_color(t.text_primary)
-                    .child(th.title.clone()),
-            );
-        row_el = row_el.child(
+        any_shown = true;
+        chat_list_body = chat_list_body.child(
             div()
+                .pt(px(4.0))
                 .px(px(4.0))
-                .text_size(px(11.0))
-                .text_color(t.text_muted)
-                .hover(|s| s.text_color(t.accent_primary))
+                .text_size(px(10.0))
+                .text_color(if bucket == "Pinned" {
+                    t.accent_secondary
+                } else {
+                    t.text_muted
+                })
+                .child(bucket),
+        );
+        for (ti, th) in bucket_rows {
+            let active = ti == active_chat_idx;
+            let hit_count = if q.is_empty() {
+                0
+            } else {
+                th.count_transcript_matches(&q)
+            };
+            let is_pinned = th.pinned;
+            let is_archived = th.archived;
+
+            let row_el = h_flex()
+                .w_full()
+                .min_h(px(30.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .gap(px(4.0))
+                .justify_between()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(if active { palette.subtle_bg } else { t.bg_panel })
+                .border_1()
+                .border_color(if active { palette.primary } else { t.bg_panel })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
-                        cx.stop_propagation();
+                        this.chat_delete_confirm_idx = None;
                         if this.settings.separate_chat_and_editor_threads {
-                            this.delete_or_close_chat_thread(ti);
+                            this.switch_chat_thread(ti);
                         } else {
-                            this.delete_or_close_thread(ti);
+                            this.switch_ai_thread(ti);
                         }
+                        this.input_target = InputTarget::AiComposer;
                         cx.notify();
                     }),
                 )
-                .child("×"),
-        );
-        sidebar = sidebar.child(row_el);
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .gap(px(4.0))
+                        .items_center()
+                        .overflow_hidden()
+                        .when(is_pinned, |el| {
+                            el.child(div().text_size(px(10.0)).text_color(t.accent_secondary).child("★"))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .text_color(t.text_primary)
+                                .child(th.title.clone()),
+                        )
+                        .when(hit_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .bg(palette.primary)
+                                    .text_size(px(9.0))
+                                    .text_color(t.bg_void)
+                                    .child(format!("{hit_count}")),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(2.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .px(px(3.0))
+                                .text_size(px(10.5))
+                                .text_color(if is_pinned { t.accent_secondary } else { t.text_muted })
+                                .hover(|s| s.text_color(t.accent_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_pin_chat_thread(ti);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("★"),
+                        )
+                        .child(
+                            div()
+                                .px(px(3.0))
+                                .text_size(px(10.0))
+                                .text_color(if is_archived { palette.primary } else { t.text_muted })
+                                .hover(|s| s.text_color(palette.primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_archive_chat_thread(ti);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("▣"),
+                        )
+                        .child(
+                            div()
+                                .px(px(3.0))
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .hover(|s| s.text_color(t.accent_emerald))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.export_chat_thread_markdown(ti);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .px(px(3.0))
+                                .text_size(px(11.0))
+                                .text_color(t.text_muted)
+                                .hover(|s| s.text_color(t.accent_danger))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.chat_delete_confirm_idx = Some(ti);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                );
+            chat_list_body = chat_list_body.child(row_el);
+        }
     }
+
+    if !any_shown {
+        chat_list_body = chat_list_body.child(
+            div()
+                .p(px(8.0))
+                .text_size(px(11.0))
+                .text_color(t.text_muted)
+                .child(if !q.is_empty() {
+                    "No chats match your search."
+                } else if ws.chat_show_archived {
+                    "No archived chats."
+                } else {
+                    "Start a new project-free chat."
+                }),
+        );
+    }
+
+    sidebar = sidebar.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("chat-mode-sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(chat_list_body),
+            ),
+    );
 
     // Bottom Cross-Mode `Editor threads` drawer across ALL projects (Waiting -> Working -> Unread -> Read)
     let all_groups = ws.grouped_project_threads();
-    let mut flat_editor_threads: Vec<(String, String, usize, &agent_panel::chat::AgentThread)> = Vec::new();
+    let mut flat_editor_threads: Vec<(String, String, usize, &agent_panel::chat::AgentThread)> =
+        Vec::new();
     for (p_path, p_name, _, ths, _, _) in &all_groups {
         for (ti, th) in ths.iter().enumerate() {
             flat_editor_threads.push((p_path.clone(), p_name.clone(), ti, th));
@@ -3607,7 +4083,6 @@ pub fn render_chat_mode(
         .max(if ws.mascot_agent_running { 1 } else { 0 });
 
     let mut editor_drawer = v_flex()
-        .mt_auto()
         .w_full()
         .pt(px(8.0))
         .border_t_1()
@@ -3616,12 +4091,25 @@ pub fn render_chat_mode(
         .child(
             div()
                 .px(px(4.0))
+                .cursor_pointer()
+                .hover(|s| s.text_color(t.text_primary))
                 .text_size(px(11.0))
                 .text_color(t.text_muted)
-                .child(format!("▾ Editor threads  {total_ed_threads}")),
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.chat_editor_threads_collapsed = !this.chat_editor_threads_collapsed;
+                        cx.notify();
+                    }),
+                )
+                .child(format!(
+                    "{} Editor threads  {total_ed_threads} · Running {running_n}",
+                    if ws.chat_editor_threads_collapsed { "▸" } else { "▾" }
+                )),
         );
 
-    for (p_path, p_name, ti, th) in flat_editor_threads.iter().take(6) {
+    let drawer_iter_limit = if ws.chat_editor_threads_collapsed { 0 } else { 4 };
+    for (p_path, p_name, ti, th) in flat_editor_threads.iter().take(drawer_iter_limit) {
         let p_path_click = p_path.clone();
         let thread_idx = *ti;
         let is_open_right = ws
@@ -3638,17 +4126,27 @@ pub fn render_chat_mode(
             v_flex()
                 .w_full()
                 .px(px(8.0))
-                .py(px(5.0))
+                .py(px(4.0))
                 .rounded(px(5.0))
-                .bg(if is_open_right { t.bg_elevated } else { Rgba { a: 0.0, ..t.bg_panel } })
+                .bg(if is_open_right {
+                    t.bg_elevated
+                } else {
+                    Rgba { a: 0.0, ..t.bg_panel }
+                })
                 .border_1()
-                .border_color(if is_open_right { palette.primary } else { Rgba { a: 0.0, ..t.bg_panel } })
+                .border_color(if is_open_right {
+                    palette.primary
+                } else {
+                    Rgba { a: 0.0, ..t.bg_panel }
+                })
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
-                        this.chat_inspected_editor_thread = Some((p_path_click.clone(), thread_idx));
+                        this.chat_mode.document_split = None;
+                        this.chat_inspected_editor_thread =
+                            Some((p_path_click.clone(), thread_idx));
                         cx.notify();
                     }),
                 )
@@ -3657,13 +4155,13 @@ pub fn render_chat_mode(
                         .gap(px(6.0))
                         .items_center()
                         .child(div().w(px(5.0)).h(px(5.0)).rounded(px(3.0)).bg(dot_col))
-                        .child(crate::settings_agents::render_colored_agent_logo(&th.provider, 14.0))
+                        .child(crate::settings_agents::render_colored_agent_logo(&th.provider, 13.0))
                         .child(
                             div()
                                 .flex_1()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(if is_open_right || th.needs_attention() {
                                     t.text_primary
                                 } else {
@@ -3675,24 +4173,304 @@ pub fn render_chat_mode(
                 .child(
                     div()
                         .pl(px(11.0))
-                        .text_size(px(10.0))
+                        .text_size(px(9.5))
                         .text_color(t.text_muted)
                         .child(p_name.clone()),
                 ),
         );
     }
-
-    editor_drawer = editor_drawer.child(
-        div()
-            .pt(px(6.0))
-            .px(px(4.0))
-            .border_t_1()
-            .border_color(t.border_hairline)
-            .text_size(px(11.0))
-            .text_color(t.text_muted)
-            .child(format!("Running {running_n} / {total_ed_threads}")),
-    );
     sidebar = sidebar.child(editor_drawer);
+
+    // =========================================================================
+    // 2. CENTER CHAT COLUMN: Project-Free Workspace Header + Ctrl+F Bar + Transcript + Composer
+    // =========================================================================
+    let active_chat_folder = ws.active_chat_thread.chat_workspace_dir.clone();
+    let folder_chip_label = active_chat_folder
+        .as_ref()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+        .map(|n| format!("📁 {n}"))
+        .unwrap_or_else(|| "📁 Project-Free (folder created on first send)".to_string());
+    let folder_open_target = active_chat_folder
+        .clone()
+        .unwrap_or_else(|| ws.effective_chat_dir());
+    let chat_artifacts = ws.list_active_chat_artifacts();
+
+    let chat_header_strip = h_flex()
+        .w_full()
+        .h(px(34.0))
+        .px(px(12.0))
+        .justify_between()
+        .items_center()
+        .bg(t.bg_panel)
+        .border_b_1()
+        .border_color(t.border_hairline)
+        .child(
+            h_flex()
+                .gap(px(8.0))
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(t.bg_editor)
+                        .border_1()
+                        .border_color(t.accent_emerald)
+                        .text_size(px(9.5))
+                        .text_color(t.accent_emerald)
+                        .child("PROJECT-FREE"),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_elevated))
+                        .text_size(px(10.5))
+                        .text_color(t.text_secondary)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, _cx| {
+                                this.open_path_in_os_explorer(&folder_open_target);
+                            }),
+                        )
+                        .child(folder_chip_label),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap(px(5.0))
+                .items_center()
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(if ws.chat_find_open { palette.subtle_bg } else { t.bg_editor })
+                        .border_1()
+                        .border_color(if ws.chat_find_open { palette.primary } else { t.border_hairline })
+                        .cursor_pointer()
+                        .text_size(px(10.0))
+                        .text_color(if ws.chat_find_open { palette.primary } else { t.text_secondary })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.chat_find_open = !this.chat_find_open;
+                                if this.chat_find_open {
+                                    this.input_target = InputTarget::ChatTranscriptFind;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("Find Ctrl+F"),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(t.bg_editor)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.accent_emerald))
+                        .text_size(px(10.0))
+                        .text_color(t.text_secondary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                let _ = this.export_chat_thread_markdown(active_chat_idx);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Export .md"),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(t.bg_editor)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette.primary))
+                        .text_size(px(10.0))
+                        .text_color(t.text_secondary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.open_settings_tab(crate::crash::SettingsTab::General);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Instructions"),
+                ),
+        );
+
+    let mut center_inner = v_flex()
+        .w_full()
+        .max_w(px(780.0))
+        .flex_1()
+        .h_full()
+        .min_h_0()
+        .overflow_hidden()
+        .child(render_companion_bar_interactive(ws, cx));
+
+    // In-transcript Ctrl+F Search Bar
+    if ws.chat_find_open {
+        let fq = ws.chat_find_query.trim().to_ascii_lowercase();
+        let cur_th = ws.current_thread();
+        let match_count = cur_th.count_transcript_matches(&fq);
+        let find_focused = ws.input_target == InputTarget::ChatTranscriptFind;
+
+        let mut matching_snippets: Vec<(String, String)> = Vec::new();
+        if !fq.is_empty() {
+            for blk in &cur_th.blocks {
+                match blk {
+                    TranscriptBlock::UserBubble { text, .. } if text.to_ascii_lowercase().contains(&fq) => {
+                        matching_snippets.push(("You".into(), text.chars().take(110).collect()));
+                    }
+                    TranscriptBlock::AssistantMarkdown { text, .. } if text.to_ascii_lowercase().contains(&fq) => {
+                        matching_snippets.push(("AI".into(), text.chars().take(110).collect()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut find_bar = v_flex()
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .gap(px(5.0))
+            .bg(t.bg_panel)
+            .border_b_1()
+            .border_color(palette.primary)
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.0))
+                            .bg(t.bg_editor)
+                            .border_1()
+                            .border_color(if find_focused { palette.primary } else { t.border_subtle })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.input_target = InputTarget::ChatTranscriptFind;
+                                    cx.notify();
+                                }),
+                            )
+                            .text_size(px(11.0))
+                            .text_color(if ws.chat_find_query.is_empty() {
+                                t.text_muted
+                            } else {
+                                t.text_primary
+                            })
+                            .child(if ws.chat_find_query.is_empty() {
+                                if find_focused { "│ Find in conversation..." } else { "Find in conversation..." }.to_string()
+                            } else if find_focused {
+                                format!("{}│", ws.chat_find_query)
+                            } else {
+                                ws.chat_find_query.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if match_count > 0 { t.accent_emerald } else { t.text_muted })
+                            .child(format!("{match_count} match(es)")),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(t.bg_elevated)
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.chat_find_open = false;
+                                    this.input_target = InputTarget::AiComposer;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Esc ×"),
+                    ),
+            );
+        if !matching_snippets.is_empty() {
+            let active_hit = ws.chat_find_match_idx % matching_snippets.len();
+            let mut hits_box = v_flex().w_full().gap(px(2.0));
+            for (hi, (who, snip)) in matching_snippets.iter().take(4).enumerate() {
+                hits_box = hits_box.child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .bg(if hi == active_hit { palette.subtle_bg } else { t.bg_editor })
+                        .child(div().text_size(px(9.5)).text_color(palette.primary).child(who.clone()))
+                        .child(div().text_size(px(10.0)).text_color(t.text_secondary).child(snip.clone())),
+                );
+            }
+            find_bar = find_bar.child(hits_box);
+        }
+        center_inner = center_inner.child(find_bar);
+    }
+
+    if !ws.chat_export_toast.is_empty() {
+        center_inner = center_inner.child(
+            h_flex()
+                .w_full()
+                .px(px(12.0))
+                .py(px(5.0))
+                .justify_between()
+                .items_center()
+                .bg(t.bg_panel)
+                .border_b_1()
+                .border_color(t.accent_emerald)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.accent_emerald)
+                        .child(ws.chat_export_toast.clone()),
+                )
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.chat_export_toast.clear();
+                                cx.notify();
+                            }),
+                        )
+                        .child("×"),
+                ),
+        );
+    }
+
+    center_inner = center_inner
+        .child(render_transcript_body(ws, cx))
+        .child(render_composer_box(ws, cx));
 
     let mut row = div()
         .flex()
@@ -3708,29 +4486,152 @@ pub fn render_chat_mode(
                 .flex_1()
                 .h_full()
                 .min_h_0()
-                .items_center()
                 .bg(t.bg_editor)
                 .overflow_hidden()
+                .child(chat_header_strip)
                 .child(
                     v_flex()
-                        .w_full()
-                        .max_w(px(760.0))
                         .flex_1()
-                        .h_full()
+                        .w_full()
                         .min_h_0()
+                        .items_center()
                         .overflow_hidden()
-                        .child(render_companion_bar_interactive(ws, cx))
-                        .child(render_transcript_body(ws, cx))
-                        .child(render_composer_box(ws, cx)),
+                        .child(center_inner),
                 ),
         );
 
-    // Interactive Editor Thread Right Pane inside Chat Mode (v1.1.3)
-    if let Some((insp_path, insp_idx)) = ws.chat_inspected_editor_thread.clone() {
+    // =========================================================================
+    // 3. RIGHT SIDE PANE: Artifact Preview Pane | Editor Thread Peek | Chat Artifacts List
+    // =========================================================================
+    if let Some(doc) = ws.chat_mode.document_split.clone() {
+        let open_dir = doc
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| ws.effective_chat_dir());
+        let art_pane = v_flex()
+            .w(px(360.0))
+            .h_full()
+            .min_h_0()
+            .bg(t.bg_panel)
+            .border_l_1()
+            .border_color(t.border_hairline)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(px(36.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.border_hairline)
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(t.text_primary)
+                            .child(format!("📄 {}", doc.title)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(5.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_elevated)
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            this.chat_artifact_preview_source =
+                                                !this.chat_artifact_preview_source;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if ws.chat_artifact_preview_source {
+                                        "Preview"
+                                    } else {
+                                        "Source"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_elevated)
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, _cx| {
+                                            this.open_path_in_os_explorer(&open_dir);
+                                        }),
+                                    )
+                                    .child("Folder"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            this.chat_mode.document_split = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("chat-artifact-doc-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .p(px(12.0))
+                            .bg(t.bg_editor)
+                            .child(if ws.chat_artifact_preview_source {
+                                div()
+                                    .font_family(ws.settings.terminal_font_family.clone())
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.0))
+                                    .text_color(t.text_primary)
+                                    .child(doc.content)
+                            } else {
+                                render_rich_assistant_markdown(&doc.content, ws, cx)
+                            }),
+                    ),
+            );
+        row = row.child(art_pane);
+    } else if let Some((insp_path, insp_idx)) = ws.chat_inspected_editor_thread.clone() {
         let matched = all_groups
             .iter()
             .find(|(pp, _, _, _, _, _)| pp == &insp_path)
-            .and_then(|(_, pname, _, ths, _, _)| ths.get(insp_idx).map(|th| (pname.clone(), th.clone())));
+            .and_then(|(_, pname, _, ths, _, _)| {
+                ths.get(insp_idx).map(|th| (pname.clone(), th.clone()))
+            });
         if let Some((pname, th)) = matched {
             let open_path = insp_path.clone();
             let mut right_pane = v_flex()
@@ -3820,7 +4721,14 @@ pub fn render_chat_mode(
                         ),
                 );
 
-            let mut feed = v_flex().flex_1().w_full().p(px(10.0)).gap(px(7.0)).overflow_hidden();
+            let mut feed = v_flex()
+                .id("chat-editor-peek-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(10.0))
+                .gap(px(7.0))
+                .overflow_y_scroll();
             if th.blocks.is_empty() {
                 feed = feed.child(
                     div()
@@ -3867,14 +4775,16 @@ pub fn render_chat_mode(
                                     .border_color(t.border_hairline)
                                     .text_size(px(10.5))
                                     .text_color(t.text_muted)
-                                    .child(format!("⚙ {title}: {}", summary.chars().take(120).collect::<String>())),
+                                    .child(format!(
+                                        "⚙ {title}: {}",
+                                        summary.chars().take(120).collect::<String>()
+                                    )),
                             );
                         }
                         _ => {}
                     }
                 }
             }
-            // Also show live Allow/Deny buttons if Desktop has pending tool approvals
             if let Some(perm) = ws.pending_permissions.first() {
                 let req_allow = perm.request_id.clone();
                 let req_deny = perm.request_id.clone();
@@ -3940,48 +4850,44 @@ pub fn render_chat_mode(
             right_pane = right_pane.child(feed);
             row = row.child(right_pane);
         }
-    } else if !ws.open_tabs.is_empty() {
-        let mut files_pane = v_flex()
+    } else if !chat_artifacts.is_empty() {
+        let mut arts_pane = v_flex()
             .w(px(240.0))
             .h_full()
             .bg(t.bg_panel)
             .border_l_1()
             .border_color(t.border_hairline)
-            .p(px(12.0))
-            .gap(px(8.0))
+            .p(px(10.0))
+            .gap(px(6.0))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(10.5))
                     .text_color(t.text_secondary)
-                    .child(i18n::tr("OPEN WORKSPACE FILES")),
+                    .child(format!("CHAT ARTIFACTS ({})", chat_artifacts.len())),
             );
-        for tab in ws.open_tabs.iter().take(10) {
-            let p = tab.path.clone();
-            files_pane = files_pane.child(
+        for (name, p) in chat_artifacts.into_iter().take(16) {
+            arts_pane = arts_pane.child(
                 div()
                     .w_full()
-                    .h(px(30.0))
                     .px(px(8.0))
+                    .py(px(5.0))
                     .rounded(px(5.0))
                     .bg(t.bg_elevated)
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg_popover))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
                     .text_color(t.text_primary)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
-                            this.mode = WorkspaceMode::Editor;
-                            this.open_path_in_editor(p.clone(), None);
+                            this.open_chat_artifact_in_pane(p.clone());
                             cx.notify();
                         }),
                     )
-                    .child(tab.title.clone()),
+                    .child(format!("📄 {name}")),
             );
         }
-        row = row.child(files_pane);
+        row = row.child(arts_pane);
     }
 
     row
@@ -4549,12 +5455,17 @@ pub fn render_composer_popup_overlay(
                         .text_color(t.text_muted)
                         .child(i18n::tr("BYOK CONNECTIONS")),
                 );
+                let is_byok_active = matches!(
+                    cur_provider,
+                    AgentProviderKind::NativeCustomOpenAiCompatible { .. }
+                );
                 for conn in &ws.settings.saved_connections {
                     let target_kind = AgentProviderKind::NativeCustomOpenAiCompatible {
                         base_url: conn.id.clone(),
                     };
                     let is_active = cur_provider == target_kind;
-                    let blocked_by_lock = agent_locked && !is_active;
+                    // BYOK connections are stateless HTTP/SSE: allow switching freely between any BYOK connections mid-thread!
+                    let blocked_by_lock = agent_locked && !is_active && !is_byok_active;
                     let first_model = conn
                         .fetched_models
                         .first()
@@ -4657,6 +5568,10 @@ pub fn render_composer_popup_overlay(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .rounded(px(3.0))
+                        .when(search_focused && ws.input_all_selected && !ws.model_picker_search.is_empty(), |el| {
+                            el.px(px(3.0)).bg(gpui::rgba(0xdc262655))
+                        })
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_size(px(11.5))

@@ -1872,7 +1872,9 @@ fn render_settings_computer_use(
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, _win, cx| {
                                             this.computer_use.on_human_override_or_esc();
-                                            this.settings_status_toast = "EMERGENCY STOP — Computer Use paused".into();
+                                            this.settings.computer_use.enabled = false;
+                                            let _ = this.settings.save_to(&paths::settings_file());
+                                            this.settings_status_toast = "EMERGENCY STOP — Computer Use halted".into();
                                             cx.notify();
                                         }),
                                     )
@@ -5037,11 +5039,13 @@ fn render_settings_ssh_wsl(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
-                                    this.run_terminal_command(format!("wsl -d {dc} -- uname -a"));
+                                    this.terminal_shell_profile = format!("wsl -d {dc}");
+                                    this.start_interactive_pty_shell(&format!("wsl -d {dc}"), None);
+                                    this.settings_open = false;
                                     cx.notify();
                                 }),
                             )
-                            .child(i18n::tr("Probe WSL")),
+                            .child(i18n::tr("Open WSL Shell")),
                     ),
             );
         }
@@ -6067,14 +6071,16 @@ pub fn render_fluxdoc_viewer(ws: &NakrothRootWindow, doc: &FluxDocument) -> Div 
     let t = &ws.theme;
     let palette = ws.project_palette();
     let mut col = v_flex()
+        .id("fluxdoc-viewer-scroll")
         .flex_1()
-        .size_full()
+        .min_h_0()
+        .w_full()
         .bg(t.bg_editor)
         .p(px(22.0))
         .gap(px(10.0))
-        .overflow_hidden();
+        .overflow_y_scroll();
 
-    for block in doc.blocks.iter().take(40) {
+    for block in doc.blocks.iter().take(200) {
         match block {
             FluxBlock::Heading { level, text, .. } => {
                 let sz = match level {
@@ -6209,7 +6215,7 @@ pub fn render_fluxdoc_viewer(ws: &NakrothRootWindow, doc: &FluxDocument) -> Div 
             }
         }
     }
-    col
+    v_flex().flex_1().size_full().min_h_0().overflow_hidden().child(col)
 }
 
 /// Interactive Jupyter Notebook `.ipynb` viewer with live Python cell execution.
@@ -6221,12 +6227,14 @@ pub fn render_notebook_viewer(
     let t = &ws.theme;
     let palette = ws.project_palette();
     let mut col = v_flex()
+        .id("notebook-viewer-scroll")
         .flex_1()
-        .size_full()
+        .min_h_0()
+        .w_full()
         .bg(t.bg_editor)
         .p(px(16.0))
         .gap(px(10.0))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .child(
             h_flex()
                 .justify_between()
@@ -6238,24 +6246,50 @@ pub fn render_notebook_viewer(
                         .child(format!("Jupyter Notebook ({} cells)", nb.cells.len())),
                 )
                 .child(
-                    div()
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(5.0))
-                        .bg(t.bg_elevated)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.5))
-                        .text_color(t.text_primary)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
-                                this.clear_active_notebook_outputs();
-                                cx.notify();
-                            }),
+                    h_flex()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(palette.subtle_bg)
+                                .border_1()
+                                .border_color(palette.primary)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .text_color(palette.primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.save_active_tab();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Save .ipynb (Ctrl+S)"),
                         )
-                        .child(i18n::tr("Clear Outputs")),
+                        .child(
+                            div()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(t.bg_elevated)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .text_color(t.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.clear_active_notebook_outputs();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(i18n::tr("Clear Outputs")),
+                        ),
                 ),
         );
 
@@ -6345,7 +6379,7 @@ pub fn render_notebook_viewer(
         }
         col = col.child(card);
     }
-    col
+    v_flex().flex_1().size_full().min_h_0().overflow_hidden().child(col)
 }
 
 /// Interactive Git Diff Review View (`review_view::FileReviewSession`) with per-hunk Accept/Reject.
@@ -6358,12 +6392,14 @@ pub fn render_diff_review_viewer(
     let palette = ws.project_palette();
 
     let mut col = v_flex()
+        .id("diff-review-viewer-scroll")
         .flex_1()
-        .size_full()
+        .min_h_0()
+        .w_full()
         .bg(t.bg_editor)
         .p(px(14.0))
         .gap(px(10.0))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .child(
             h_flex()
                 .justify_between()
@@ -6631,5 +6667,5 @@ pub fn render_diff_review_viewer(
             col = col.child(hunk_card);
         }
     }
-    col
+    v_flex().flex_1().size_full().min_h_0().overflow_hidden().child(col)
 }

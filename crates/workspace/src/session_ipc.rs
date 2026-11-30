@@ -41,6 +41,10 @@ pub struct SavedSessionState {
     pub window_bounds: Option<SavedWindowBounds>,
     #[serde(default)]
     pub project_threads: std::collections::HashMap<String, SavedProjectThreads>,
+    #[serde(default)]
+    pub chat_threads: Vec<agent_panel::chat::AgentThread>,
+    #[serde(default)]
+    pub active_chat_thread_idx: usize,
 }
 
 pub fn session_state_path() -> PathBuf {

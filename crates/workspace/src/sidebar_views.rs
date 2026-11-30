@@ -249,6 +249,10 @@ fn render_explorer_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                 )
                 .child(
                     div()
+                        .rounded(px(3.0))
+                        .when(focused && ws.input_all_selected && !ws.new_file_draft.is_empty(), |el| {
+                            el.px(px(3.0)).bg(gpui::rgba(0xdc262655))
+                        })
                         .text_size(px(12.0))
                         .text_color(if ws.new_file_draft.is_empty() {
                             t.text_muted
@@ -1213,9 +1217,9 @@ fn render_search_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow
         )
 }
 
-/// 1:1 Necoder Source Control Panel (Image 3):
+/// Native Source Control Panel:
 /// Header (Source control | branch | PR | + | x), Commit box (Ctrl+Enter), [✨] [✓ Commit] [↑] [↓],
-/// [⇄ Review changes], Changes list (D/M/U left badges + stage '+'), and INLINE Visual Git History Graph!
+/// Branches & Stash strip, Changes list (D/M/U left badges + stage '+'), and INLINE Visual Git History Graph!
 fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
@@ -1372,7 +1376,10 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.git_commit_draft = git_ui::suggest_commit_message(&this.git_changes);
+                                    this.git_commit_draft = git_ui::suggest_commit_message_from_repo(
+                                        std::path::Path::new(&this.project_path),
+                                        &this.git_changes,
+                                    );
                                     this.input_target = InputTarget::GitCommitMsg;
                                     cx.notify();
                                 }),
@@ -1442,14 +1449,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.run_terminal_command_async("git pull".to_string(), cx);
-                                    this.inbox.push(
-                                        crate::voice_and_awake::InboxPriority::CompletedTask,
-                                        &this.project_name,
-                                        "git",
-                                        "Git Pull",
-                                        &format!("Running git pull on {}", this.git_branch),
-                                    );
+                                    this.git_pull_or_push_async("pull", cx);
                                     cx.notify();
                                 }),
                             )
@@ -1473,14 +1473,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.run_terminal_command_async("git push".to_string(), cx);
-                                    this.inbox.push(
-                                        crate::voice_and_awake::InboxPriority::CompletedTask,
-                                        &this.project_name,
-                                        "git",
-                                        "Git Push",
-                                        &format!("Running git push on {}", this.git_branch),
-                                    );
+                                    this.git_pull_or_push_async("push", cx);
                                     cx.notify();
                                 }),
                             )
@@ -1513,7 +1506,87 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             )
                             .child(i18n::tr("⇄ Diff")),
                     ),
-            ),
+            )
+            .child({
+                let mut row = h_flex().w_full().gap(px(4.0)).items_center();
+                let branches = git_ui::git_list_branches(std::path::Path::new(&ws.project_path));
+                for br in branches.into_iter().take(3) {
+                    let is_cur = br == ws.git_branch;
+                    let br_click = br.clone();
+                    row = row.child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(4.0))
+                            .bg(if is_cur { palette.subtle_bg } else { t.bg_editor })
+                            .border_1()
+                            .border_color(if is_cur { palette.primary } else { t.border_hairline })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .text_color(if is_cur { palette.primary } else { t.text_muted })
+                            .hover(|s| s.border_color(palette.primary).text_color(t.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    if this.git_branch != br_click {
+                                        this.git_checkout_branch_action(&br_click);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(br),
+                    );
+                }
+                row.child(div().flex_1())
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_editor)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .text_color(t.text_secondary)
+                            .hover(|s| s.border_color(t.accent_secondary).text_color(t.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.git_stash_action(false);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Stash"),
+                    )
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_editor)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .text_color(t.text_secondary)
+                            .hover(|s| s.border_color(t.accent_emerald).text_color(t.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.git_stash_action(true);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Pop"),
+                    )
+            }),
     );
 
     // 3. VS Code-grade Staged Changes + Working Changes + History inside ONE real scrollable body!
@@ -1950,12 +2023,7 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
-                            this.debug_running = true;
-                            this.debug_paused = false;
-                            this.docks.bottom_visible = true;
-                            this.docks.active_bottom_tab = crate::panels::BottomPanelTab::DebugConsole;
-                            this.debug_console_lines.push(format!("▶ Starting: {} ({})", active_cfg.0, active_cfg.1));
-                            this.run_terminal_command_async(active_cfg.1.to_string(), cx);
+                            this.start_real_debug_session(cx);
                             cx.notify();
                         }),
                     )
@@ -2052,13 +2120,11 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 this.debug_console_lines.push("↑ Step Out".into());
                             }
                             4 => {
-                                this.debug_console_lines.push("↻ Restarted debug session".into());
+                                this.stop_real_debug_session();
+                                this.start_real_debug_session(cx);
                             }
                             5 => {
-                                this.debug_running = false;
-                                this.debug_paused = false;
-                                this.dap_client = None;
-                                this.debug_console_lines.push("■ Debug session stopped".into());
+                                this.stop_real_debug_session();
                             }
                             _ => {}
                         }
@@ -2115,19 +2181,28 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
             .child(div().text_size(px(10.0)).text_color(t.text_muted).child(badge))
     };
 
-    // 3. VARIABLES
-    col = col.child(sec_hdr("VARIABLES", 0, ws.debug_sections_open[0], if ws.debug_running { "Locals".into() } else { "0".into() }, cx));
+    // 3. VARIABLES (real DAP locals when attached)
+    col = col.child(sec_hdr("VARIABLES", 0, ws.debug_sections_open[0], format!("{}", ws.debug_variables.len()), cx));
     if ws.debug_sections_open[0] {
-        col = col.child(
-            v_flex()
-                .pl(px(12.0))
-                .gap(px(2.0))
-                .child(div().text_size(px(11.0)).text_color(t.text_muted).child(if ws.debug_running {
-                    format!("project = \"{}\"", ws.project_name)
-                } else {
-                    "Not running".to_string()
-                })),
-        );
+        let mut vars = v_flex().pl(px(12.0)).gap(px(2.0));
+        if ws.debug_variables.is_empty() {
+            vars = vars.child(div().text_size(px(11.0)).text_color(t.text_muted).child(if ws.debug_running {
+                "Waiting for DAP pause / breakpoint...".to_string()
+            } else {
+                "Not running".to_string()
+            }));
+        } else {
+            for (k, v) in ws.debug_variables.iter().take(20) {
+                vars = vars.child(
+                    h_flex()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(div().text_size(px(10.5)).text_color(t.text_secondary).child(k.clone()))
+                        .child(div().text_size(px(10.5)).text_color(t.text_primary).child(v.clone())),
+                );
+            }
+        }
+        col = col.child(vars);
     }
 
     // 4. WATCH
@@ -2144,20 +2219,22 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
         }
     }
 
-    // 5. CALL STACK
-    col = col.child(sec_hdr("CALL STACK", 2, ws.debug_sections_open[2], if ws.debug_running { "1".into() } else { "0".into() }, cx));
+    // 5. CALL STACK (real DAP stack frames when paused)
+    col = col.child(sec_hdr("CALL STACK", 2, ws.debug_sections_open[2], format!("{}", ws.debug_call_stack.len()), cx));
     if ws.debug_sections_open[2] {
-        col = col.child(
-            div()
-                .pl(px(12.0))
-                .text_size(px(11.0))
-                .text_color(t.text_muted)
-                .child(if ws.debug_running {
-                    format!("main — {}", active_cfg.0)
-                } else {
-                    "No active stack frames".to_string()
-                }),
-        );
+        let mut frames = v_flex().pl(px(12.0)).gap(px(2.0));
+        if ws.debug_call_stack.is_empty() {
+            frames = frames.child(div().text_size(px(11.0)).text_color(t.text_muted).child(if ws.debug_running {
+                format!("Running — {}", active_cfg.0)
+            } else {
+                "No active stack frames".to_string()
+            }));
+        } else {
+            for f in ws.debug_call_stack.iter().take(16) {
+                frames = frames.child(div().text_size(px(10.5)).text_color(t.text_primary).child(f.clone()));
+            }
+        }
+        col = col.child(frames);
     }
 
     // 6. BREAKPOINTS (click + to add breakpoint at active editor line!)
@@ -4478,6 +4555,7 @@ fn render_settings_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                         MouseButton::Left,
                         cx.listener(|this, _ev, _win, cx| {
                             this.settings.liquid_glass_enabled = !this.settings.liquid_glass_enabled;
+                            let _ = this.settings.save_to(&paths::settings_file());
                             cx.notify();
                         }),
                     )
@@ -4538,6 +4616,7 @@ fn render_settings_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                                 cx.listener(|this, _ev, _win, cx| {
                                     this.settings.editor_font_size =
                                         (this.settings.editor_font_size - 1.0).max(11.0);
+                                    let _ = this.settings.save_to(&paths::settings_file());
                                     cx.notify();
                                 }),
                             )
@@ -4557,6 +4636,7 @@ fn render_settings_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                                 cx.listener(|this, _ev, _win, cx| {
                                     this.settings.editor_font_size =
                                         (this.settings.editor_font_size + 1.0).min(22.0);
+                                    let _ = this.settings.save_to(&paths::settings_file());
                                     cx.notify();
                                 }),
                             )
@@ -4842,9 +4922,9 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                                     MouseButton::Left,
                                     cx.listener(move |this, _ev, _win, cx| {
                                         if !uri_for_shell.is_empty() {
-                                            this.run_terminal_command_async(
-                                                format!("ssh {uri_for_shell}"),
-                                                cx,
+                                            this.start_interactive_pty_shell(
+                                                &format!("ssh {uri_for_shell}"),
+                                                None,
                                             );
                                             cx.notify();
                                         }
@@ -5129,8 +5209,8 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
-                            this.terminal_shell_profile = "wsl".into();
-                            this.run_terminal_command_async(format!("wsl -d {distro} -- pwd"), cx);
+                            this.terminal_shell_profile = format!("wsl -d {distro}");
+                            this.start_interactive_pty_shell(&format!("wsl -d {distro}"), None);
                             cx.notify();
                         }),
                     )

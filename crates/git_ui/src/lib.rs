@@ -292,6 +292,181 @@ pub fn suggest_commit_message(changed_files: &[GitStatusEntry]) -> String {
     }
 }
 
+/// Inspects real staged/unstaged `git diff --stat` and file paths in `repo_root` to synthesize
+/// an accurate Conventional Commit subject line instead of a static placeholder.
+pub fn suggest_commit_message_from_repo(repo_root: &Path, changed_files: &[GitStatusEntry]) -> String {
+    if changed_files.is_empty() {
+        return "chore: update workspace".to_string();
+    }
+    let staged_diff = hidden_git()
+        .current_dir(repo_root)
+        .args(["diff", "--cached", "--stat"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let working_diff = if staged_diff.trim().is_empty() {
+        hidden_git()
+            .current_dir(repo_root)
+            .args(["diff", "--stat"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    } else {
+        staged_diff
+    };
+
+    let all_docs = changed_files
+        .iter()
+        .all(|f| f.path.ends_with(".md") || f.path.starts_with("docs/"));
+    let all_tests = changed_files
+        .iter()
+        .all(|f| f.path.contains("test") || f.path.contains("spec"));
+    let all_added = changed_files
+        .iter()
+        .all(|f| matches!(f.staged, Some(GitFileStatus::Added)) || matches!(f.working, Some(GitFileStatus::Untracked)));
+    let all_deleted = changed_files
+        .iter()
+        .all(|f| matches!(f.staged, Some(GitFileStatus::Deleted)) || matches!(f.working, Some(GitFileStatus::Deleted)));
+
+    let kind = if all_docs {
+        "docs"
+    } else if all_tests {
+        "test"
+    } else if all_deleted {
+        "chore"
+    } else if all_added {
+        "feat"
+    } else if working_diff.to_ascii_lowercase().contains("fix") {
+        "fix"
+    } else {
+        "feat"
+    };
+
+    let mut scopes: Vec<String> = Vec::new();
+    for f in changed_files {
+        let p = f.path.replace('\\', "/");
+        let segs: Vec<&str> = p.split('/').collect();
+        let sc = if segs.len() >= 2 && segs[0] == "crates" {
+            segs[1].to_string()
+        } else if segs.len() >= 2 {
+            segs[0].to_string()
+        } else {
+            Path::new(&p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string()
+        };
+        if !scopes.contains(&sc) {
+            scopes.push(sc);
+        }
+    }
+    let scope_part = if scopes.len() == 1 {
+        format!("({})", scopes[0])
+    } else if scopes.len() == 2 {
+        format!("({},{})", scopes[0], scopes[1])
+    } else {
+        String::new()
+    };
+
+    if changed_files.len() == 1 {
+        let fname = Path::new(&changed_files[0].path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&changed_files[0].path);
+        let verb = if all_added {
+            "add"
+        } else if all_deleted {
+            "remove"
+        } else {
+            "update"
+        };
+        format!("{kind}{scope_part}: {verb} {fname}")
+    } else {
+        let summary_line = working_diff
+            .lines()
+            .last()
+            .map(|l| l.trim())
+            .filter(|l| l.contains("changed"))
+            .unwrap_or("");
+        if !summary_line.is_empty() {
+            format!("{kind}{scope_part}: update {} files ({summary_line})", changed_files.len())
+        } else {
+            format!("{kind}{scope_part}: update {} files", changed_files.len())
+        }
+    }
+}
+
+/// Lists local git branches (`refs/heads/*`).
+pub fn git_list_branches(repo_root: &Path) -> Vec<String> {
+    let Ok(out) = hidden_git()
+        .current_dir(repo_root)
+        .args(["branch", "--format=%(refname:short)"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn git_checkout_branch(repo_root: &Path, branch: &str) -> Result<String> {
+    let out = hidden_git()
+        .current_dir(repo_root)
+        .args(["checkout", branch])
+        .output()?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(format!("Switched to branch `{branch}`"))
+}
+
+pub fn git_stash_push(repo_root: &Path, msg: &str) -> Result<String> {
+    let out = hidden_git()
+        .current_dir(repo_root)
+        .args(["stash", "push", "-u", "-m", msg])
+        .output()?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if stdout.is_empty() { "Stashed working changes".into() } else { stdout })
+}
+
+pub fn git_stash_pop(repo_root: &Path) -> Result<String> {
+    let out = hidden_git()
+        .current_dir(repo_root)
+        .args(["stash", "pop"])
+        .output()?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok("Popped latest git stash".to_string())
+}
+
+pub fn git_show_commit_stat(repo_root: &Path, sha: &str) -> String {
+    let Ok(out) = hidden_git()
+        .current_dir(repo_root)
+        .args(["show", "--stat", "--patch", "--no-color", sha])
+        .output()
+    else {
+        return format!("Failed to inspect commit {sha}");
+    };
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.chars().take(24_000).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +513,19 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         let resolved = conflicts::resolve_conflict(conflicted, &blocks[0], conflicts::ConflictResolution::AcceptIncoming);
         assert!(resolved.contains("let x = 2;") && !resolved.contains("<<<<<<<"));
+    }
+
+    #[test]
+    fn suggest_commit_message_from_repo_uses_real_scopes_and_lists_branches() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let branches = git_list_branches(root);
+        assert!(!branches.is_empty());
+        let doc_entries = vec![GitStatusEntry {
+            path: "docs/README.md".into(),
+            staged: Some(GitFileStatus::Modified),
+            working: None,
+        }];
+        let msg = suggest_commit_message_from_repo(root, &doc_entries);
+        assert!(msg.starts_with("docs(docs):"), "got {msg}");
     }
 }

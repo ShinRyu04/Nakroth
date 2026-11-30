@@ -1505,68 +1505,9 @@ pub fn render_settings_connections_v2(
             );
         }
 
-        for conn in &ws.settings.saved_connections {
-            let cid = conn.id.clone();
-            let cname = conn.name.clone();
-            let is_sel = active_id == cid;
-            let akey_bind = akey.clone();
-            let aname_bind = aname.clone();
-            pill_row = pill_row.child(
-                div()
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(5.0))
-                    .bg(if is_sel { rgba(0x11241dff) } else { t.bg_elevated })
-                    .border_1()
-                    .border_color(if is_sel { t.accent_emerald } else { t.border_subtle })
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(palette.primary))
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.0))
-                    .text_color(if is_sel { t.accent_emerald } else { t.text_primary })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            if akey_bind == "claude" {
-                                this.settings.claude_connection_id = cid.clone();
-                            } else if akey_bind == "opencode" {
-                                this.settings.opencode_connection_id = cid.clone();
-                            }
-                            this.settings.agent_connections.insert(akey_bind.clone(), cid.clone());
-                            this.settings_status_toast = format!("{aname_bind} bound to connection `{cname}`");
-                            let _ = this.settings.save_to(&paths::settings_file());
-                            cx.notify();
-                        }),
-                    )
-                    .child(if is_sel { format!("✓ {}", conn.name) } else { conn.name.clone() }),
-            );
-        }
-
-        pill_row = pill_row.child(
-            div()
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(5.0))
-                .bg(t.bg_elevated)
-                .border_1()
-                .border_color(t.border_subtle)
-                .cursor_pointer()
-                .hover(|s| s.border_color(palette.primary))
-                .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(t.text_primary)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.conn_modal_open = true;
-                        this.conn_modal_step = 0;
-                        cx.notify();
-                    }),
-                )
-                .child(i18n::tr("+ Add API connection")),
-        );
+        let _ = active_id;
+        let _ = akey;
+        let _ = aname;
 
         per_agent_sec = per_agent_sec.child(
             v_flex()

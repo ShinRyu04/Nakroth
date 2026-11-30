@@ -4,25 +4,40 @@ use crate::modes_views::{
 use crate::{FleetRightPane, InputTarget, NakrothRootWindow};
 use agent_panel::sound::ChimeEvent;
 use fleet_core::formation::compute_formation_layout;
-use fleet_core::{FleetFormationLayout, WorkerStatus};
+use fleet_core::{
+    git_ops, FleetFormationLayout, FleetSidePane, FleetTaskNode, ProposalRowStatus, RadarStatus,
+    TaskPhase,
+};
 use gpui::{div, prelude::*, px, rgba, svg, Context, Div, MouseButton, Rgba};
 use theme_core::WorkspaceMode;
 use ui::{h_flex, kbd_badge, v_flex};
 
-/// Nakroth Fleet Mode (Captain + Workers + Formations) in Abyssal Crimson & Dark Steel.
+fn phase_color(phase: TaskPhase, t: &theme_core::NakrothTheme, primary: Rgba) -> Rgba {
+    match phase {
+        TaskPhase::Working | TaskPhase::Integrating => primary,
+        TaskPhase::Blocked | TaskPhase::ChangesRequested => t.accent_secondary,
+        TaskPhase::ReviewReady | TaskPhase::MergeReady | TaskPhase::Integrated => t.accent_emerald,
+        TaskPhase::Failed => t.accent_danger,
+        TaskPhase::Planned => t.text_muted,
+    }
+}
+
+/// Clean-room Nakroth Fleet Mode (`Ctrl+2`):
+/// 1 Task = 1 Branch = 1 Isolated Linked Git Worktree, Read-Only Conflict Radar,
+/// Human-Only Safe Integrate, Structured Captain Proposals, Attention Queue, and 1–3 Column Stage.
 pub fn render_fleet_mode(
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
-    let (added, removed) = ws.fleet.total_diff_counts();
-    let total_added = added + ws.git_changes.len() * 14;
-    let total_removed = removed + ws.git_changes.len() * 3;
+    let (total_added, total_removed) = ws.fleet.total_diff_counts();
     let captain_name = ws.fleet.captain_appointed.clone();
+    let attention_items = ws.fleet.attention_queue();
+    let pending_props = ws.fleet.pending_proposal_count();
 
     // =========================================================================
-    // 1. LEFT FLEET SIDEBAR (Resizable via drag handle!) — Captain Bar, Worktrees, Tasks, [+ Task]
+    // 1. LEFT FLEET SIDEBAR (Captain Bar -> Attention Queue -> Main + Tasks -> Other Worktrees -> Footer)
     // =========================================================================
     let mut left_sidebar = v_flex()
         .w(px(ws.fleet_left_width))
@@ -33,33 +48,41 @@ pub fn render_fleet_mode(
         .border_color(t.border_hairline)
         .overflow_hidden()
         .child(
-            // Captain Bar (Exact Image 5: ⚑ Captain | Not appointed — click to appoint | Ctrl+0)
+            // 1a. Captain Bar (Ctrl+0)
             h_flex()
-                .h(px(38.0))
+                .h(px(40.0))
                 .w_full()
                 .px(px(12.0))
                 .justify_between()
                 .items_center()
                 .border_b_1()
                 .border_color(t.border_hairline)
+                .bg(if ws.fleet_captain_panel_open {
+                    palette.subtle_bg
+                } else {
+                    t.bg_panel
+                })
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.fleet_captain_picker_open = !this.fleet_captain_picker_open;
+                        this.fleet_captain_panel_open = !this.fleet_captain_panel_open;
+                        if this.fleet_captain_panel_open && this.fleet.captain_appointed.is_none() {
+                            this.fleet_captain_picker_open = true;
+                        }
                         cx.notify();
                     }),
                 )
                 .child(
                     h_flex()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
                         .items_center()
                         .overflow_hidden()
                         .child(
                             svg()
                                 .path("fluxicon/git-branch.svg")
-                                .size(px(12.5))
+                                .size(px(13.0))
                                 .text_color(if captain_name.is_some() {
                                     palette.primary
                                 } else {
@@ -67,44 +90,330 @@ pub fn render_fleet_mode(
                                 }),
                         )
                         .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(if captain_name.is_some() {
-                                    palette.primary
-                                } else {
-                                    t.text_primary
-                                })
-                                .child(i18n::tr("Captain")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.text_muted)
+                            v_flex()
                                 .overflow_hidden()
                                 .child(
-                                    captain_name
-                                        .clone()
-                                        .unwrap_or_else(|| "Not appointed — click to appoint".into()),
+                                    h_flex()
+                                        .gap(px(5.0))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(if captain_name.is_some() {
+                                                    palette.primary
+                                                } else {
+                                                    t.text_primary
+                                                })
+                                                .child(i18n::tr("Captain")),
+                                        )
+                                        .when(pending_props > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.accent_secondary)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.bg_void)
+                                                    .child(format!("{pending_props} prop")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(
+                                            captain_name
+                                                .clone()
+                                                .unwrap_or_else(|| "Click to appoint & orchestrate".into()),
+                                        ),
                                 ),
                         ),
                 )
                 .child(kbd_badge("Ctrl+0", t)),
         );
 
-    let mut left_body = v_flex()
-        .flex_1()
+    let mut left_scroll_body = v_flex()
         .w_full()
-        .p(px(12.0))
-        .gap(px(10.0))
-        .overflow_hidden()
-        .child(
+        .p(px(10.0))
+        .gap(px(10.0));
+
+    // 1b. Attention Queue ("Perlu Tindakan")
+    let attn_total = attention_items.len() + pending_props;
+    let mut attn_section = v_flex().w_full().gap(px(5.0)).child(
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(if attn_total > 0 {
+                        t.accent_secondary
+                    } else {
+                        t.text_muted
+                    })
+                    .child(format!("ATTENTION QUEUE · {attn_total}")),
+            )
+            .when(!ws.fleet.tasks.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette.primary))
+                        .text_size(px(9.5))
+                        .text_color(t.text_secondary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                let ids: Vec<String> = this
+                                    .fleet
+                                    .tasks
+                                    .iter()
+                                    .filter(|t| t.phase != TaskPhase::Integrated)
+                                    .map(|t| t.id.clone())
+                                    .collect();
+                                for id in ids {
+                                    this.run_fleet_conflict_radar(&id);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("Radar All"),
+                )
+            }),
+    );
+
+    if attention_items.is_empty() && pending_props == 0 {
+        attn_section = attn_section.child(
             div()
-                .text_size(px(11.0))
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .bg(t.bg_editor)
+                .border_1()
+                .border_color(t.border_hairline)
+                .text_size(px(10.5))
                 .text_color(t.text_muted)
-                .child(format!("Attention  {}", ws.fleet.attention_count())),
-        )
+                .child("All quiet — no blocked, failed, or pending reviews."),
+        );
+    } else {
+        if pending_props > 0 {
+            attn_section = attn_section.child(
+                h_flex()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(t.bg_editor)
+                    .border_1()
+                    .border_color(t.accent_secondary)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_primary)
+                            .child(format!("Captain proposed {pending_props} task(s)")),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.primary)
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(t.bg_void)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    if let Some(pid) = this.fleet.proposals.first().map(|p| p.id.clone()) {
+                                        this.approve_all_captain_proposal(&pid);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("Approve All"),
+                    ),
+            );
+        }
+
+        for item in attention_items.iter().take(6) {
+            let tid_open = item.task_id.clone();
+            let tid_act1 = item.task_id.clone();
+            let tid_act2 = item.task_id.clone();
+            let col = phase_color(item.phase, t, palette.primary);
+
+            let (btn1_lbl, btn2_lbl) = match item.phase {
+                TaskPhase::Blocked => ("Resume", "Open"),
+                TaskPhase::Failed => ("Retry", "Remove"),
+                TaskPhase::ReviewReady | TaskPhase::MergeReady => match &item.radar {
+                    RadarStatus::Clean => ("Integrate", "Changes"),
+                    RadarStatus::Conflicts(_) => ("Ask Fix", "Changes"),
+                    RadarStatus::Unchecked | RadarStatus::Error(_) => ("Radar", "Changes"),
+                },
+                _ => ("OK", "Open"),
+            };
+            let phase_c = item.phase;
+            let radar_c = item.radar.clone();
+
+            attn_section = attn_section.child(
+                v_flex()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .gap(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(t.bg_editor)
+                    .border_1()
+                    .border_color(col)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    this.fleet.focus_task(&tid_open);
+                                    this.fleet_focused_task_id = Some(tid_open.clone());
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(5.0))
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(div().text_size(px(10.5)).text_color(col).child(item.phase.glyph()))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_primary)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .child(item.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(col)
+                                    .child(item.phase.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(item.summary.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(5.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(col)
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(t.bg_void)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            match phase_c {
+                                                TaskPhase::Blocked | TaskPhase::Failed => {
+                                                    this.execute_fleet_task_next_action(&tid_act1);
+                                                }
+                                                TaskPhase::ReviewReady | TaskPhase::MergeReady => {
+                                                    match radar_c {
+                                                        RadarStatus::Clean => {
+                                                            let _ = this.integrate_fleet_task(&tid_act1);
+                                                        }
+                                                        RadarStatus::Conflicts(_) => {
+                                                            this.ask_fleet_task_fix_conflicts(&tid_act1);
+                                                        }
+                                                        _ => {
+                                                            this.run_fleet_conflict_radar(&tid_act1);
+                                                        }
+                                                    }
+                                                }
+                                                _ => {
+                                                    this.fleet.focus_task(&tid_act1);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(btn1_lbl),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(palette.primary))
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            if phase_c == TaskPhase::Failed {
+                                                this.remove_fleet_task_with_cleanup(&tid_act2, true);
+                                            } else {
+                                                this.fleet.focus_task(&tid_act2);
+                                                this.fleet_focused_task_id = Some(tid_act2.clone());
+                                                if matches!(
+                                                    phase_c,
+                                                    TaskPhase::ReviewReady | TaskPhase::MergeReady
+                                                ) {
+                                                    this.refresh_fleet_task_diff(&tid_act2);
+                                                    if let Some(tk) = this
+                                                        .fleet
+                                                        .tasks
+                                                        .iter_mut()
+                                                        .find(|x| x.id == tid_act2)
+                                                    {
+                                                        tk.side_pane = Some(FleetSidePane::Changes);
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(btn2_lbl),
+                            ),
+                    ),
+            );
+        }
+    }
+    left_scroll_body = left_scroll_body.child(attn_section);
+
+    // 1c. Protected Integration Row + Task List
+    let mut tasks_section = v_flex()
+        .w_full()
+        .gap(px(6.0))
         .child(
-            // Project Header Row (● ProjectName ⎇ branch | N Tasks)
             h_flex()
                 .w_full()
                 .justify_between()
@@ -117,31 +426,41 @@ pub fn render_fleet_mode(
                         .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(palette.primary))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(12.0))
                                 .text_color(t.text_primary)
                                 .child(ws.project_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.text_muted)
-                                .child(format!("⎇ {}", ws.git_branch)),
                         ),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(t.text_muted)
-                        .child(format!("{} Tasks", ws.fleet.tasks.len())),
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.accent_emerald)
+                                .child(format!("+{total_added}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.primary)
+                                .child(format!("−{total_removed}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .child(format!("{} Tasks", ws.fleet.tasks.len())),
+                        ),
                 ),
         )
         .child(
-            // Active Integration Worktree Row
+            // Protected Integration Space Row
             v_flex()
                 .w_full()
-                .pl(px(12.0))
-                .py(px(6.0))
-                .pr(px(8.0))
+                .px(px(10.0))
+                .py(px(7.0))
                 .rounded(px(6.0))
                 .bg(t.bg_elevated)
                 .border_1()
@@ -153,169 +472,266 @@ pub fn render_fleet_mode(
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(11.5))
                                 .text_color(t.text_primary)
-                                .child(ws.git_branch.clone()),
+                                .child(format!("⌂ {}", ws.fleet.integration_branch)),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(i18n::tr("Integration · protected")),
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.bg_editor)
+                                .text_size(px(9.5))
+                                .text_color(t.accent_emerald)
+                                .child("protected"),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .text_color(t.text_muted)
                         .child(format!(
-                            "{} branched · {} integrated today",
-                            ws.fleet.tasks.len(),
-                            ws.fleet
-                                .tasks
-                                .iter()
-                                .filter(|x| x.status == WorkerStatus::Done)
-                                .count()
+                            "{} branched · {} integrated · human merge only",
+                            ws.fleet.branched_today, ws.fleet.integrated_today
                         )),
                 ),
         );
 
-    // Spawned Worker Tasks
-    if !ws.fleet.tasks.is_empty() {
-        let mut tlist = v_flex().w_full().gap(px(4.0));
-        for (idx, task) in ws.fleet.tasks.iter().enumerate().take(6) {
-            let st_col = match task.status {
-                WorkerStatus::Working => palette.primary,
-                WorkerStatus::Waiting => t.accent_secondary,
-                WorkerStatus::Done => t.accent_emerald,
-                WorkerStatus::Idle => t.text_muted,
-            };
-            let st_lbl = match task.status {
-                WorkerStatus::Working => "Working",
-                WorkerStatus::Waiting => "Waiting",
-                WorkerStatus::Done => "Done",
-                WorkerStatus::Idle => "Idle",
-            };
-            tlist = tlist.child(
-                h_flex()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(5.0))
-                    .bg(t.bg_editor)
-                    .border_1()
-                    .border_color(t.border_hairline)
-                    .justify_between()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(palette.primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            if let Some(t_node) = this.fleet.tasks.get_mut(idx) {
-                                t_node.status = match t_node.status {
-                                    WorkerStatus::Working => WorkerStatus::Waiting,
-                                    WorkerStatus::Waiting => WorkerStatus::Done,
-                                    WorkerStatus::Done => WorkerStatus::Working,
-                                    WorkerStatus::Idle => WorkerStatus::Working,
-                                };
-                                let title = t_node.title.clone();
-                                let st = format!("{:?}", t_node.status);
-                                this.record_fleet_event("Task", &format!("{title} -> {st}"));
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(
-                        v_flex()
-                            .overflow_hidden()
-                            .child(div().text_size(px(11.5)).text_color(t.text_primary).child(task.title.clone()))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(t.text_muted)
-                                    .child(format!("⎇ {}", task.branch_name)),
-                            ),
-                    )
-                    .child(div().text_size(px(10.5)).text_color(st_col).child(st_lbl)),
-            );
-        }
-        left_body = left_body.child(tlist);
-    }
+    for task in &ws.fleet.tasks {
+        let tid_focus = task.id.clone();
+        let tid_pin = task.id.clone();
+        let is_pinned = ws.fleet.is_pinned(&task.id);
+        let is_focused = ws.fleet_focused_task_id.as_deref() == Some(task.id.as_str());
+        let st_col = phase_color(task.phase, t, palette.primary);
+        let radar_col = match &task.radar {
+            RadarStatus::Clean => t.accent_emerald,
+            RadarStatus::Conflicts(_) => t.accent_danger,
+            RadarStatus::Error(_) => t.accent_secondary,
+            RadarStatus::Unchecked => t.text_muted,
+        };
 
-    // Other Worktrees (N) with crisp Adopt outline button (Exact Image 5)
-    left_body = left_body.child(
-        div()
-            .pt(px(4.0))
-            .text_size(px(11.0))
-            .text_color(t.text_muted)
-            .child(format!("▾ Other worktrees ({})", ws.git_worktrees.len())),
-    );
-    for wt in ws.git_worktrees.iter().take(5) {
-        let wt_path = wt.path.clone();
-        let wt_branch = wt.branch.clone();
-        let wt_name = wt
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("worktree")
-            .to_string();
-        left_body = left_body.child(
-            h_flex()
+        tasks_section = tasks_section.child(
+            v_flex()
                 .w_full()
-                .py(px(4.0))
-                .px(px(6.0))
-                .justify_between()
-                .items_center()
-                .rounded(px(5.0))
-                .hover(|s| s.bg(t.bg_elevated))
+                .px(px(8.0))
+                .py(px(6.0))
+                .gap(px(3.0))
+                .rounded(px(6.0))
+                .bg(if is_focused { palette.subtle_bg } else { t.bg_editor })
+                .border_1()
+                .border_color(if is_pinned {
+                    palette.primary
+                } else {
+                    t.border_hairline
+                })
+                .cursor_pointer()
+                .hover(|s| s.border_color(palette.primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.fleet.focus_task(&tid_focus);
+                        this.fleet_focused_task_id = Some(tid_focus.clone());
+                        this.fleet_captain_panel_open = false;
+                        cx.notify();
+                    }),
+                )
                 .child(
-                    v_flex()
-                        .overflow_hidden()
-                        .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(wt_name))
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(4.0))
                         .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(format!("⎇ {}", wt.branch)),
+                            h_flex()
+                                .gap(px(5.0))
+                                .items_center()
+                                .overflow_hidden()
+                                .child(div().text_size(px(10.5)).text_color(st_col).child(task.phase.glyph()))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_primary)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(task.title.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(if is_pinned { palette.primary } else { t.bg_elevated })
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(if is_pinned { t.bg_void } else { t.text_muted })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                this.fleet.toggle_pin_task(&tid_pin);
+                                                this.fleet_columns = this.fleet.split_columns;
+                                                this.persist_fleet_ledger();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if is_pinned { "◫ Pinned" } else { "◫" }),
+                                ),
                         ),
                 )
                 .child(
-                    div()
-                        .h(px(24.0))
-                        .px(px(9.0))
-                        .rounded(px(5.0))
-                        .bg(t.bg_elevated)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(palette.primary))
-                        .flex()
+                    h_flex()
+                        .w_full()
+                        .justify_between()
                         .items_center()
-                        .text_size(px(11.0))
-                        .text_color(t.text_primary)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _win, cx| {
-                                this.fleet.adopt_worktree(wt_path.clone(), &wt_branch);
-                                this.fleet_decision_log.push((
-                                    "Worktree Adopted".to_string(),
-                                    format!("Adopted branch `{wt_branch}` into Fleet"),
-                                ));
-                                this.record_fleet_event("Worktree", &format!("Adopted {wt_branch}"));
-                                cx.notify();
-                            }),
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(format!("⎇ {} · {}", task.branch_name, task.agent_key)),
                         )
-                        .child(i18n::tr("Adopt")),
+                        .child(
+                            h_flex()
+                                .gap(px(5.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(t.accent_emerald)
+                                        .child(format!("+{}", task.lines_added)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(palette.primary)
+                                        .child(format!("−{}", task.lines_removed)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(radar_col)
+                                        .child(task.radar.short_badge()),
+                                ),
+                        ),
                 ),
         );
     }
+    left_scroll_body = left_scroll_body.child(tasks_section);
 
-    // Pinned Bottom Footer ([+ Task] + legend Working · Waiting · Done · Idle)
+    // 1d. Other Worktrees (not yet adopted)
+    let unadopted: Vec<_> = ws
+        .git_worktrees
+        .iter()
+        .filter(|wt| {
+            wt.branch != ws.fleet.integration_branch
+                && !ws
+                    .fleet
+                    .tasks
+                    .iter()
+                    .any(|t| t.worktree_path == wt.path || t.branch_name == wt.branch)
+        })
+        .collect();
+    if !unadopted.is_empty() {
+        let mut wt_sec = v_flex().w_full().gap(px(4.0)).child(
+            div()
+                .pt(px(2.0))
+                .text_size(px(10.5))
+                .text_color(t.text_muted)
+                .child(format!("OTHER WORKTREES ({})", unadopted.len())),
+        );
+        for wt in unadopted.into_iter().take(6) {
+            let wt_path = wt.path.clone();
+            let wt_branch = wt.branch.clone();
+            let wt_name = wt
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("worktree")
+                .to_string();
+            wt_sec = wt_sec.child(
+                h_flex()
+                    .w_full()
+                    .py(px(4.0))
+                    .px(px(6.0))
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .bg(t.bg_editor)
+                    .child(
+                        v_flex()
+                            .overflow_hidden()
+                            .child(div().text_size(px(11.0)).text_color(t.text_secondary).child(wt_name))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(t.text_muted)
+                                    .child(format!("⎇ {}", wt.branch)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(palette.primary))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .text_color(t.text_primary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    let tid = this.fleet.adopt_worktree(wt_path.clone(), &wt_branch);
+                                    this.fleet_focused_task_id = Some(tid.clone());
+                                    this.run_fleet_conflict_radar(&tid);
+                                    this.record_fleet_ledger_event(
+                                        Some(&tid),
+                                        "User",
+                                        "worktree_adopted",
+                                        &format!("Adopted existing worktree `{wt_branch}`"),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(i18n::tr("Adopt")),
+                    ),
+            );
+        }
+        left_scroll_body = left_scroll_body.child(wt_sec);
+    }
+
+    let left_scroll_wrap = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("fleet-sidebar-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(left_scroll_body),
+        );
+
+    // 1e. Sidebar Footer: Real [+ Task] Form Trigger + [+ Mission] Captain Proposal Trigger
     let left_footer = v_flex()
         .w_full()
         .p(px(10.0))
-        .gap(px(8.0))
+        .gap(px(6.0))
         .border_t_1()
         .border_color(t.border_hairline)
         .child(
@@ -328,33 +744,26 @@ pub fn render_fleet_mode(
                         .justify_center()
                         .items_center()
                         .rounded(px(6.0))
-                        .bg(t.bg_elevated)
-                        .border_1()
-                        .border_color(t.border_subtle)
+                        .bg(palette.primary)
                         .cursor_pointer()
-                        .hover(|s| s.border_color(palette.primary))
-                        .text_size(px(12.0))
-                        .text_color(t.text_primary)
+                        .hover(|s| s.opacity(0.9))
+                        .text_size(px(11.5))
+                        .text_color(t.bg_void)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
-                                let idx = this.fleet.tasks.len() + 1;
-                                let branch = format!("fleet/task-{idx}");
-                                let path = std::path::PathBuf::from(&this.project_path);
-                                let task_title = format!("Task #{idx}");
-                                let task_id = this.fleet.spawn_task(
-                                    &task_title,
-                                    &branch,
-                                    path,
-                                    this.active_thread.provider.clone(),
-                                    None,
-                                );
-                                this.launch_real_fleet_worker(
-                                    task_id,
-                                    format!("Inspect workspace status for {task_title} on branch {branch}"),
-                                );
-                                this.record_fleet_event("Task", &format!("Spawned live worker {task_title} ({branch})"));
-                                this.play_mascot_chime(ChimeEvent::SkillOrCompact);
+                                this.fleet_new_task_open = !this.fleet_new_task_open;
+                                this.fleet_new_task_error.clear();
+                                if this.fleet_new_task_open {
+                                    if this.fleet_new_task_agent.is_empty() {
+                                        this.fleet_new_task_agent =
+                                            acp_client::sync::agent_key_for_provider(
+                                                &this.active_thread.provider,
+                                            )
+                                            .to_string();
+                                    }
+                                    this.input_target = InputTarget::FleetNewTaskTitle;
+                                }
                                 cx.notify();
                             }),
                         )
@@ -362,7 +771,7 @@ pub fn render_fleet_mode(
                 )
                 .child(
                     h_flex()
-                        .px(px(10.0))
+                        .flex_1()
                         .h(px(30.0))
                         .justify_center()
                         .items_center()
@@ -377,317 +786,853 @@ pub fn render_fleet_mode(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
-                                let base = this.fleet.tasks.len();
-                                let path = std::path::PathBuf::from(&this.project_path);
-                                for (k, role) in ["Architect", "Implementer", "Verifier"].iter().enumerate() {
-                                    let task_title = format!("SDLC {role} #{}", base + k + 1);
-                                    let branch = format!("sdlc/{}", role.to_ascii_lowercase());
-                                    let tid = this.fleet.spawn_task(
-                                        &task_title,
-                                        &branch,
-                                        path.clone(),
-                                        this.active_thread.provider.clone(),
-                                        None,
-                                    );
-                                    this.launch_real_fleet_worker(
-                                        tid,
-                                        format!("SDLC {role} lane ({branch}): inspect and plan/execute your scope for {}", this.project_name),
-                                    );
-                                }
-                                this.fleet_decision_log.push((
-                                    "SDLC Mission Decomposed".to_string(),
-                                    "Created 3 parallel lanes: Architect, Implementer, Verifier".into(),
-                                ));
-                                this.record_fleet_event("Mission", "Decomposed 3 SDLC workers");
-                                this.play_mascot_chime(ChimeEvent::SkillOrCompact);
+                                let goal = if !this.fleet.captain_last_directive.trim().is_empty() {
+                                    this.fleet.captain_last_directive.clone()
+                                } else {
+                                    format!("Parallel implementation on {}", this.project_name)
+                                };
+                                this.create_captain_mission_proposal(&goal);
                                 cx.notify();
                             }),
                         )
-                        .child(i18n::tr("+ Mission")),
+                        .child(i18n::tr("+ Proposal")),
                 ),
         )
         .child(
             h_flex()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .items_center()
-                .text_size(px(10.5))
+                .text_size(px(9.5))
                 .text_color(t.text_muted)
-                .child(i18n::tr("● Working"))
-                .child(i18n::tr("▲ Waiting"))
-                .child(i18n::tr("● Done"))
-                .child(i18n::tr("○ Idle")),
+                .child("● Working")
+                .child("▲ Blocked")
+                .child("✓ Merge Ready")
+                .child("✔ Integrated"),
         );
 
-    left_sidebar = left_sidebar.child(left_body).child(left_footer);
+    left_sidebar = left_sidebar.child(left_scroll_wrap).child(left_footer);
 
     // =========================================================================
-    // 2. MAIN RIGHT FLEET AREA: Lineage Bar + Worktree Card (Chat | Right Pane) + Bottom News
+    // 2. MAIN RIGHT FLEET AREA: Thin Lineage Strip -> Form/Proposals -> 1–3 Column Stage -> News Drawer
     // =========================================================================
-    let lineage_bar = h_flex()
+    let mut lineage_chips = h_flex()
+        .gap(px(6.0))
+        .items_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(palette.primary)
+                .text_size(px(10.5))
+                .text_color(t.text_primary)
+                .child(format!("⌂ {}", ws.fleet.integration_branch)),
+        );
+
+    for tk in ws.fleet.tasks.iter().take(6) {
+        let tid = tk.id.clone();
+        let col = phase_color(tk.phase, t, palette.primary);
+        lineage_chips = lineage_chips
+            .child(div().text_size(px(10.0)).text_color(t.text_muted).child("→"))
+            .child(
+                h_flex()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .gap(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(t.bg_editor)
+                    .border_1()
+                    .border_color(col)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_elevated))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            this.fleet.focus_task(&tid);
+                            this.fleet_focused_task_id = Some(tid.clone());
+                            this.fleet_captain_panel_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().text_size(px(9.5)).text_color(col).child(tk.phase.glyph()))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.text_secondary)
+                            .child(tk.branch_name.clone()),
+                    ),
+            );
+    }
+
+    let col_btn = |n: u8, glyph: &'static str, cx: &mut Context<NakrothRootWindow>| {
+        let active = ws.fleet_columns == n;
+        div()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .bg(if active { palette.subtle_bg } else { t.bg_editor })
+            .border_1()
+            .border_color(if active { palette.primary } else { t.border_hairline })
+            .cursor_pointer()
+            .hover(|s| s.border_color(palette.primary))
+            .text_size(px(10.5))
+            .text_color(if active { palette.primary } else { t.text_muted })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _win, cx| {
+                    this.fleet_columns = n;
+                    this.fleet.split_columns = n;
+                    this.persist_fleet_ledger();
+                    cx.notify();
+                }),
+            )
+            .child(glyph)
+    };
+
+    let lineage_strip = h_flex()
         .h(px(34.0))
         .w_full()
-        .px(px(14.0))
+        .px(px(12.0))
         .justify_between()
         .items_center()
         .bg(t.bg_panel)
         .border_b_1()
         .border_color(t.border_hairline)
+        .child(lineage_chips)
         .child(
             h_flex()
-                .gap(px(8.0))
+                .gap(px(5.0))
                 .items_center()
-                .child(div().text_size(px(12.0)).text_color(t.text_muted).child(i18n::tr("Lineage")))
-                .child(div().text_size(px(12.0)).text_color(palette.primary).child(format!("— {}", ws.project_name))),
-        )
-        .child(
-            h_flex()
-                .gap(px(6.0))
-                .items_center()
+                .child(col_btn(1, "□", cx))
+                .child(col_btn(2, "□□", cx))
+                .child(col_btn(3, "□□□", cx))
                 .child(
-                    h_flex()
-                        .ml(px(6.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .gap(px(5.0))
-                        .items_center()
-                        .rounded(px(5.0))
+                    div()
+                        .ml(px(4.0))
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(if ws.fleet_captain_panel_open {
+                            palette.subtle_bg
+                        } else {
+                            t.bg_editor
+                        })
+                        .border_1()
+                        .border_color(if ws.fleet_captain_panel_open {
+                            palette.primary
+                        } else {
+                            t.border_hairline
+                        })
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(if ws.fleet_captain_panel_open {
+                            palette.primary
+                        } else {
+                            t.text_secondary
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.fleet_captain_panel_open = !this.fleet_captain_panel_open;
+                                cx.notify();
+                            }),
+                        )
+                        .child("⚑ Captain"),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(4.0))
                         .bg(if ws.fleet_right_pane == Some(FleetRightPane::Formation) {
                             t.bg_elevated
                         } else {
-                            Rgba { a: 0.0, ..t.bg_panel }
+                            t.bg_editor
+                        })
+                        .border_1()
+                        .border_color(if ws.fleet_right_pane == Some(FleetRightPane::Formation) {
+                            palette.primary
+                        } else {
+                            t.border_hairline
                         })
                         .cursor_pointer()
-                        .hover(|s| s.bg(t.bg_elevated))
-                        .text_size(px(11.5))
+                        .text_size(px(10.5))
                         .text_color(t.text_secondary)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
-                                this.fleet_right_pane = Some(FleetRightPane::Formation);
+                                this.fleet_right_pane =
+                                    if this.fleet_right_pane == Some(FleetRightPane::Formation) {
+                                        None
+                                    } else {
+                                        Some(FleetRightPane::Formation)
+                                    };
                                 cx.notify();
                             }),
                         )
-                        .child(
-                            svg()
-                                .path("fluxicon/git-branch.svg")
-                                .size(px(12.0))
-                                .text_color(t.text_secondary),
-                        )
-                        .child(i18n::tr("Formation")),
+                        .child("Formation"),
                 ),
         );
 
-    let pane_tab = |target: FleetRightPane, label: String, extra_added: Option<(usize, usize)>, cx: &mut Context<NakrothRootWindow>| {
-        let active = ws.fleet_right_pane == Some(target);
-        let mut el = h_flex()
-            .h(px(26.0))
-            .px(px(9.0))
-            .gap(px(5.0))
-            .rounded(px(5.0))
-            .bg(if active { t.bg_elevated } else { Rgba { a: 0.0, ..t.bg_panel } })
-            .border_1()
-            .border_color(if active { t.border_subtle } else { Rgba { a: 0.0, ..t.bg_panel } })
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_elevated))
-            .items_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, _win, cx| {
-                    this.fleet_right_pane = Some(target);
-                    if target == FleetRightPane::Changes {
-                        this.refresh_git_state();
-                        if this.fleet_changes_selected.is_none() {
-                            if let Some(first) = this.git_changes.first().map(|g| g.path.clone()) {
-                                this.load_fleet_change_diff(&first);
-                            }
-                        }
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(if active { t.text_primary } else { t.text_secondary })
-                    .child(label),
-            );
-        if let Some((a, r)) = extra_added {
-            el = el
-                .child(div().text_size(px(11.0)).text_color(t.accent_emerald).child(format!("+{a}")))
-                .child(div().text_size(px(11.0)).text_color(palette.primary).child(format!("−{r}")));
-        }
-        el
-    };
+    let mut stage_stack = v_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .bg(t.bg_void)
+        .overflow_hidden()
+        .child(lineage_strip);
 
-    // Worktree Card Header (2px solid Crimson top accent border — Exact Images 5-12!)
-    let card_header = h_flex()
+    // 2a. Interactive [+ Task] Creation Drawer (Real Worktree + Agent Selector + Prompt)
+    if ws.fleet_new_task_open {
+        stage_stack = stage_stack.child(render_new_task_drawer(ws, cx));
+    }
+
+    // 2b. Captain Structured Proposal Cards (render ALL pending proposals, not just first!)
+    for prop in &ws.fleet.proposals {
+        stage_stack = stage_stack.child(render_captain_proposal_card(ws, prop, cx));
+    }
+
+    // 2c. Optional Expandable Formation Graph Strip (only when explicitly toggled on!)
+    if ws.fleet_right_pane == Some(FleetRightPane::Formation) {
+        stage_stack = stage_stack.child(
+            div()
+                .w_full()
+                .h(px(210.0))
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .child(render_fleet_formation_strip(ws, cx)),
+        );
+    }
+
+    // 2d. 1–3 Column Stage (Pinned Task Cards + Captain Command Card)
+    let max_cols = ws.fleet_columns.clamp(1, 3) as usize;
+    let mut pinned_nodes: Vec<&FleetTaskNode> = ws
+        .fleet
+        .pinned_task_ids
+        .iter()
+        .filter_map(|id| ws.fleet.tasks.iter().find(|tk| tk.id == *id))
+        .take(max_cols)
+        .collect();
+    if pinned_nodes.is_empty() && !ws.fleet.tasks.is_empty() && !ws.fleet_captain_panel_open {
+        pinned_nodes.push(&ws.fleet.tasks[0]);
+    }
+
+    let mut stage_row = h_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(8.0))
+        .gap(px(8.0))
+        .overflow_hidden();
+
+    let show_captain_card = ws.fleet_captain_panel_open || pinned_nodes.is_empty();
+    if show_captain_card {
+        stage_row = stage_row.child(render_captain_stage_card(ws, cx));
+    }
+
+    let task_slots = if show_captain_card {
+        max_cols.saturating_sub(1)
+    } else {
+        max_cols
+    };
+    for task in pinned_nodes.into_iter().take(task_slots.max(if show_captain_card { 0 } else { 1 })) {
+        stage_row = stage_row.child(render_fleet_task_stage_card(ws, task, cx));
+    }
+
+    stage_stack = stage_stack.child(stage_row);
+
+    // 2e. Bottom Collapsible News | Decisions Audit Drawer
+    stage_stack = stage_stack.child(render_fleet_bottom_drawer(ws, cx));
+
+    // =========================================================================
+    // 3. ROOT FLEET LAYOUT WITH DRAGGABLE SIDEBAR DIVIDER
+    // =========================================================================
+    h_flex()
+        .flex_1()
+        .size_full()
+        .min_h_0()
+        .bg(t.bg_void)
+        .overflow_hidden()
+        .child(left_sidebar)
+        .child(
+            div()
+                .w(px(4.0))
+                .h_full()
+                .cursor_col_resize()
+                .hover(|s| s.bg(palette.primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _win, _cx| {
+                        this.active_resize = Some((
+                            crate::ResizeDragTarget::FleetLeftSidebar,
+                            f32::from(ev.position.x),
+                            this.fleet_left_width,
+                        ));
+                    }),
+                ),
+        )
+        .child(stage_stack)
+}
+
+fn render_new_task_drawer(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let title_focused = ws.input_target == InputTarget::FleetNewTaskTitle;
+    let prompt_focused = ws.input_target == InputTarget::FleetNewTaskPrompt;
+    let slug_preview = git_ops::sanitize_branch_slug(if ws.fleet_new_task_title.trim().is_empty() {
+        "new-task"
+    } else {
+        &ws.fleet_new_task_title
+    });
+
+    let agents = ["claude", "agy", "opencode", "omp", "codex", "gemini", "pi", "gh"];
+    let mut agent_row = h_flex().gap(px(5.0)).flex_wrap().items_center();
+    for ag in agents {
+        let active = ws.fleet_new_task_agent == ag;
+        let ag_s = ag.to_string();
+        agent_row = agent_row.child(
+            div()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .bg(if active { palette.subtle_bg } else { t.bg_editor })
+                .border_1()
+                .border_color(if active { palette.primary } else { t.border_hairline })
+                .cursor_pointer()
+                .hover(|s| s.border_color(palette.primary))
+                .text_size(px(10.5))
+                .text_color(if active { palette.primary } else { t.text_secondary })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.fleet_new_task_agent = ag_s.clone();
+                        cx.notify();
+                    }),
+                )
+                .child(ag),
+        );
+    }
+
+    v_flex()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .gap(px(8.0))
+        .bg(t.bg_panel)
+        .border_b_1()
+        .border_color(palette.primary)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.text_primary)
+                                .child("New Isolated Worktree Task"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(t.bg_editor)
+                                .text_size(px(10.0))
+                                .text_color(t.accent_emerald)
+                                .child(format!("⎇ task/{slug_preview}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_elevated))
+                        .text_size(px(11.0))
+                        .text_color(t.text_muted)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.fleet_new_task_open = false;
+                                this.input_target = InputTarget::None;
+                                cx.notify();
+                            }),
+                        )
+                        .child("✕"),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.0))
+                        .bg(t.bg_editor)
+                        .border_1()
+                        .border_color(if title_focused { palette.primary } else { t.border_subtle })
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.input_target = InputTarget::FleetNewTaskTitle;
+                                cx.notify();
+                            }),
+                        )
+                        .text_size(px(11.5))
+                        .text_color(if ws.fleet_new_task_title.is_empty() {
+                            t.text_muted
+                        } else {
+                            t.text_primary
+                        })
+                        .child(if ws.fleet_new_task_title.is_empty() {
+                            if title_focused {
+                                "│ Task title (e.g. Fix auth token refresh)...".to_string()
+                            } else {
+                                "Task title (e.g. Fix auth token refresh)...".to_string()
+                            }
+                        } else if title_focused {
+                            format!("{}│", ws.fleet_new_task_title)
+                        } else {
+                            ws.fleet_new_task_title.clone()
+                        }),
+                )
+                .child(agent_row),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_h(px(46.0))
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .bg(t.bg_editor)
+                .border_1()
+                .border_color(if prompt_focused { palette.primary } else { t.border_subtle })
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.input_target = InputTarget::FleetNewTaskPrompt;
+                        cx.notify();
+                    }),
+                )
+                .text_size(px(11.5))
+                .text_color(if ws.fleet_new_task_prompt.is_empty() {
+                    t.text_muted
+                } else {
+                    t.text_primary
+                })
+                .child(if ws.fleet_new_task_prompt.is_empty() {
+                    if prompt_focused {
+                        "│ Exact prompt for the CLI agent inside this isolated worktree (Enter to create & run)...".to_string()
+                    } else {
+                        "Exact prompt for the CLI agent inside this isolated worktree...".to_string()
+                    }
+                } else if prompt_focused {
+                    format!("{}│", ws.fleet_new_task_prompt)
+                } else {
+                    ws.fleet_new_task_prompt.clone()
+                }),
+        )
+        .when(!ws.fleet_new_task_error.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(t.accent_danger)
+                    .child(ws.fleet_new_task_error.clone()),
+            )
+        })
+        .child(
+            h_flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.fleet_new_task_open = false;
+                                this.input_target = InputTarget::None;
+                                cx.notify();
+                            }),
+                        )
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(palette.primary)
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(t.bg_void)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.submit_fleet_new_task_form();
+                                cx.notify();
+                            }),
+                        )
+                        .child("Create Worktree & Run"),
+                ),
+        )
+}
+
+fn render_captain_proposal_card(
+    ws: &NakrothRootWindow,
+    prop: &fleet_core::CaptainProposal,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let pid_all = prop.id.clone();
+    let pid_dismiss = prop.id.clone();
+    let pending_n = prop
+        .rows
+        .iter()
+        .filter(|r| matches!(r.status, ProposalRowStatus::Pending | ProposalRowStatus::Failed))
+        .count();
+
+    let mut card = v_flex()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .gap(px(6.0))
+        .bg(t.bg_panel)
+        .border_b_1()
+        .border_color(t.accent_secondary)
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(t.accent_secondary)
+                                .text_size(px(9.5))
+                                .text_color(t.bg_void)
+                                .child("CAPTAIN PROPOSAL"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.text_primary)
+                                .child(prop.goal.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .child(prop.created_at.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .when(pending_n > 0, |el| {
+                            el.child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.accent_emerald)
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(t.bg_void)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            this.approve_all_captain_proposal(&pid_all);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("Approve All ({pending_n})")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(t.bg_elevated)
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        this.dismiss_captain_proposal(&pid_dismiss);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Dismiss"),
+                        ),
+                ),
+        );
+
+    for (r_idx, row) in prop.rows.iter().enumerate() {
+        let pid_app = prop.id.clone();
+        let pid_rej = prop.id.clone();
+        let pid_cycle = prop.id.clone();
+        let st_col = match row.status {
+            ProposalRowStatus::Pending => t.accent_secondary,
+            ProposalRowStatus::Running => palette.primary,
+            ProposalRowStatus::Approved => t.accent_emerald,
+            ProposalRowStatus::Rejected => t.text_muted,
+            ProposalRowStatus::Failed => t.accent_danger,
+        };
+        let st_lbl = match row.status {
+            ProposalRowStatus::Pending => "Pending",
+            ProposalRowStatus::Running => "Spawning…",
+            ProposalRowStatus::Approved => "Approved",
+            ProposalRowStatus::Rejected => "Rejected",
+            ProposalRowStatus::Failed => "Failed",
+        };
+        card = card.child(
+            h_flex()
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .gap(px(8.0))
+                .justify_between()
+                .items_center()
+                .rounded(px(5.0))
+                .bg(t.bg_editor)
+                .border_1()
+                .border_color(t.border_hairline)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .overflow_hidden()
+                        .gap(px(2.0))
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_primary)
+                                        .child(row.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .child(format!("⎇ task/{}", row.branch_slug)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(t.bg_elevated)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .cursor_pointer()
+                                        .text_size(px(9.5))
+                                        .text_color(palette.primary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _win, cx| {
+                                                let cycle = ["claude", "agy", "opencode", "omp", "codex", "gemini", "pi"];
+                                                if let Some(r) = this
+                                                    .fleet
+                                                    .proposals
+                                                    .iter_mut()
+                                                    .find(|p| p.id == pid_cycle)
+                                                    .and_then(|p| p.rows.get_mut(r_idx))
+                                                {
+                                                    let cur = cycle
+                                                        .iter()
+                                                        .position(|k| *k == r.agent_key)
+                                                        .unwrap_or(0);
+                                                    r.agent_key = cycle[(cur + 1) % cycle.len()].to_string();
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(format!("agent: {}", row.agent_key)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(if row.error.is_some() {
+                                    t.accent_danger
+                                } else {
+                                    t.text_muted
+                                })
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(
+                                    row.error
+                                        .clone()
+                                        .unwrap_or_else(|| row.prompt.chars().take(120).collect()),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(5.0))
+                        .items_center()
+                        .child(div().text_size(px(10.0)).text_color(st_col).child(st_lbl))
+                        .when(
+                            matches!(row.status, ProposalRowStatus::Pending | ProposalRowStatus::Failed),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(4.0))
+                                        .bg(palette.primary)
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(t.bg_void)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _win, cx| {
+                                                this.approve_captain_proposal_row(&pid_app, r_idx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if row.status == ProposalRowStatus::Failed {
+                                            "Retry"
+                                        } else {
+                                            "Approve"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(4.0))
+                                        .bg(t.bg_elevated)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _win, cx| {
+                                                this.reject_captain_proposal_row(&pid_rej, r_idx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Reject"),
+                                )
+                            },
+                        ),
+                ),
+        );
+    }
+
+    card
+}
+
+fn render_captain_stage_card(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+
+    let header = h_flex()
         .h(px(36.0))
         .w_full()
         .px(px(12.0))
         .justify_between()
         .items_center()
         .bg(t.bg_panel)
-        .border_1()
-        .border_color(palette.primary)
         .border_b_1()
         .border_color(t.border_hairline)
         .child(
             h_flex()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .items_center()
-                .overflow_hidden()
                 .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(palette.primary))
-                .child(div().text_size(px(12.5)).text_color(t.text_primary).child(ws.project_name.clone()))
-                .child(div().text_size(px(11.0)).text_color(t.text_muted).child(format!("⎇ {}", ws.git_branch)))
-                .child(div().text_size(px(10.5)).text_color(t.text_muted).child(i18n::tr("Integration · protected"))),
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.text_primary)
+                        .child(
+                            ws.fleet
+                                .captain_appointed
+                                .clone()
+                                .unwrap_or_else(|| "Fleet Captain (Unappointed)".into()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(t.text_muted)
+                        .child("Proposes parallel worktrees · Human approves & integrates"),
+                ),
         )
         .child(
             h_flex()
-                .gap(px(4.0))
-                .items_center()
-                .child(pane_tab(FleetRightPane::Formation, "Formation".into(), None, cx))
-                .child(pane_tab(FleetRightPane::DecisionLog, "Decision log".into(), None, cx))
-                .child(pane_tab(
-                    FleetRightPane::Changes,
-                    "Changes".into(),
-                    Some((total_added, total_removed)),
-                    cx,
-                ))
-                .child(pane_tab(FleetRightPane::Terminal, "Terminal 1".into(), None, cx))
-                .child(pane_tab(FleetRightPane::Files, "Files".into(), None, cx)),
-        );
-
-    // Center-Left Embedded AI Chat Pane (Exact Image 5 + Image 7 Appoint a Captain Picker!)
-    let mut chat_subtabs = h_flex()
-        .h(px(32.0))
-        .w_full()
-        .px(px(8.0))
-        .gap(px(6.0))
-        .items_center()
-        .bg(t.bg_panel)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .h(px(26.0))
-                .px(px(8.0))
                 .gap(px(5.0))
-                .rounded(px(5.0))
-                .bg(if ws.fleet_captain_picker_open {
-                    t.bg_elevated
-                } else {
-                    Rgba { a: 0.0, ..t.bg_panel }
-                })
-                .border_1()
-                .border_color(if ws.fleet_captain_picker_open {
-                    t.accent_danger
-                } else {
-                    Rgba { a: 0.0, ..t.bg_panel }
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_elevated))
                 .items_center()
-                .text_size(px(11.5))
-                .text_color(if ws.fleet_captain_picker_open {
-                    t.text_primary
-                } else {
-                    t.text_muted
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.fleet_captain_picker_open = !this.fleet_captain_picker_open;
-                        cx.notify();
-                    }),
-                )
                 .child(
-                    svg()
-                        .path("fluxicon/git-branch.svg")
-                        .size(px(12.0))
-                        .text_color(if ws.fleet.captain_appointed.is_some() || ws.fleet_captain_picker_open {
-                            t.accent_danger
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette.primary))
+                        .text_size(px(10.5))
+                        .text_color(t.text_primary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.fleet_captain_picker_open = !this.fleet_captain_picker_open;
+                                cx.notify();
+                            }),
+                        )
+                        .child(if ws.fleet.captain_appointed.is_some() {
+                            "Switch Captain"
                         } else {
-                            t.text_muted
+                            "Appoint Captain"
                         }),
-                )
-                .child(
-                    ws.fleet
-                        .captain_appointed
-                        .clone()
-                        .unwrap_or_else(|| "Appoint a Captain".to_string()),
                 ),
         );
 
-    for (ti, th) in ws.ai_threads.iter().enumerate().take(3) {
-        let active = !ws.fleet_captain_picker_open && ti == ws.active_thread_idx;
-        chat_subtabs = chat_subtabs.child(
-            h_flex()
-                .h(px(26.0))
-                .px(px(8.0))
-                .gap(px(5.0))
-                .rounded(px(5.0))
-                .bg(if active { t.bg_elevated } else { Rgba { a: 0.0, ..t.bg_panel } })
-                .border_1()
-                .border_color(if active { palette.primary } else { Rgba { a: 0.0, ..t.bg_panel } })
-                .cursor_pointer()
-                .items_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _win, cx| {
-                        this.fleet_captain_picker_open = false;
-                        this.switch_ai_thread(ti);
-                        cx.notify();
-                    }),
-                )
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(if active { palette.primary } else { t.text_muted }))
-                .child(div().text_size(px(11.5)).text_color(if active { t.text_primary } else { t.text_secondary }).child(th.title.clone())),
-        );
-    }
-    chat_subtabs = chat_subtabs.child(
-        div()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_elevated))
-            .text_size(px(12.0))
-            .text_color(t.text_secondary)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _win, cx| {
-                    this.fleet_captain_picker_open = false;
-                    this.create_new_ai_thread(None);
-                    cx.notify();
-                }),
-            )
-            .child("+"),
-    )
-    .child(
-        h_flex()
-            .ml_auto()
-            .size(px(22.0))
-            .justify_center()
-            .items_center()
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_elevated))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _win, cx| {
-                    this.open_thread_history();
-                    cx.notify();
-                }),
-            )
-            .child(
-                svg()
-                    .path("fluxicon/clock.svg")
-                    .size(px(13.0))
-                    .text_color(t.text_muted),
-            ),
-    );
-
-    let embedded_chat = if ws.fleet_captain_picker_open {
-        // Exact Image 7: Appoint a Captain picker — ONLY shows agents that are installed AND enabled in Settings -> AI Agents!
+    let body = if ws.fleet_captain_picker_open {
         let enabled_agents: Vec<_> = ws
             .synced_providers
             .iter()
@@ -698,1225 +1643,1189 @@ pub fn render_fleet_mode(
             .cloned()
             .collect();
 
-        let mut agent_btns = h_flex().w_full().flex_wrap().gap(px(10.0)).items_center();
-        if enabled_agents.is_empty() {
+        let mut agent_btns = h_flex().w_full().flex_wrap().gap(px(8.0)).items_center();
+        for ag in enabled_agents {
+            let kind_c = ag.kind.clone();
+            let disp = ag.display_name.clone();
+            let is_cur = ws
+                .fleet
+                .captain_appointed
+                .as_deref()
+                .is_some_and(|c| c.contains(&disp));
             agent_btns = agent_btns.child(
-                v_flex()
+                h_flex()
+                    .h(px(34.0))
+                    .px(px(12.0))
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(t.text_muted)
-                            .child(i18n::tr("No AI agents are currently enabled. Turn on an agent under Settings › AI Agents first.")),
+                    .rounded(px(6.0))
+                    .bg(if is_cur { palette.subtle_bg } else { t.bg_elevated })
+                    .border_1()
+                    .border_color(if is_cur { palette.primary } else { t.border_subtle })
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(palette.primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            let label = format!("{disp} · Captain");
+                            this.fleet.appoint_captain(&label);
+                            this.sync_provider_environment(kind_c.clone());
+                            this.fleet_captain_picker_open = false;
+                            this.record_fleet_ledger_event(
+                                None,
+                                "User",
+                                "captain_appointed",
+                                &format!("Appointed {label}"),
+                            );
+                            this.play_mascot_chime(ChimeEvent::TurnDone);
+                            cx.notify();
+                        }),
                     )
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(palette.primary))
-                            .text_size(px(12.0))
-                            .text_color(t.text_primary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.open_settings_tab(crate::crash::SettingsTab::AiAgentsAndAcp);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(i18n::tr("Open Settings › AI Agents")),
-                    ),
+                    .child(crate::settings_agents::render_colored_agent_logo(&ag.kind, 18.0))
+                    .child(div().text_size(px(12.0)).text_color(t.text_primary).child(ag.display_name)),
             );
-        } else {
-            for ag in enabled_agents {
-                let kind_c = ag.kind.clone();
-                let disp = ag.display_name.clone();
-                let is_cur = ws
-                    .fleet
-                    .captain_appointed
-                    .as_deref()
-                    .is_some_and(|c| c.contains(&disp));
-                agent_btns = agent_btns.child(
-                    h_flex()
-                        .h(px(36.0))
-                        .px(px(14.0))
-                        .gap(px(9.0))
-                        .rounded(px(7.0))
-                        .bg(if is_cur { palette.subtle_bg } else { t.bg_elevated })
-                        .border_1()
-                        .border_color(if is_cur { palette.primary } else { t.border_subtle })
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(palette.primary).bg(t.bg_popover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _win, cx| {
-                                let label = format!("{disp} · Captain");
-                                this.fleet.appoint_captain(&label);
-                                this.sync_provider_environment(kind_c.clone());
-                                this.fleet_captain_picker_open = false;
-                                this.fleet_decision_log.push((
-                                    "Captain Appointed".into(),
-                                    format!("{label} coordinating {}", this.git_branch),
-                                ));
-                                this.record_fleet_event("Captain", &format!("Appointed {label}"));
-                                this.play_mascot_chime(ChimeEvent::TurnDone);
-                                cx.notify();
-                            }),
-                        )
-                        .child(crate::settings_agents::render_colored_agent_logo(&ag.kind, 20.0))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(t.text_primary)
-                                .child(ag.display_name),
-                        ),
-                );
-            }
         }
 
         v_flex()
             .flex_1()
-            .h_full()
-            .min_h_0()
+            .w_full()
+            .p(px(20.0))
+            .gap(px(12.0))
             .bg(t.bg_editor)
-            .overflow_hidden()
-            .child(chat_subtabs)
             .child(
-                v_flex()
-                    .flex_1()
-                    .w_full()
-                    .px(px(36.0))
-                    .justify_center()
-                    .gap(px(14.0))
-                    .child(
-                        h_flex()
-                            .gap(px(9.0))
-                            .items_center()
-                            .child(
-                                svg()
-                                    .path("fluxicon/git-branch.svg")
-                                    .size(px(16.0))
-                                    .text_color(t.accent_danger),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(17.0))
-                                    .text_color(t.text_primary)
-                                    .child(i18n::tr("Appoint a Captain")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(520.0))
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
-                            .text_color(t.text_secondary)
-                            .child(i18n::tr("Give it a goal and it splits the work into Tasks, starts them, and reports back. It writes no code itself.")),
-                    )
-                    .child(agent_btns)
-                    .child(
-                        div()
-                            .pt(px(4.0))
-                            .text_size(px(11.5))
-                            .text_color(t.text_muted)
-                            .child(i18n::tr("Coordination only · Integration and approvals require a human")),
-                    ),
+                div()
+                    .text_size(px(15.0))
+                    .text_color(t.text_primary)
+                    .child("Appoint a Fleet Captain"),
             )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child("Captain plans parallel tasks and emits structured <fleet_proposal> approval cards. Captain never merges directly into your integration branch."),
+            )
+            .child(agent_btns)
     } else {
         v_flex()
             .flex_1()
-            .h_full()
             .min_h_0()
+            .w_full()
             .bg(t.bg_editor)
             .overflow_hidden()
-            .child(chat_subtabs)
             .child(render_companion_bar_interactive(ws, cx))
             .child(render_transcript_body(ws, cx))
             .child(render_composer_box(ws, cx))
     };
 
-    let mut middle_split = div()
-        .flex()
-        .flex_row()
+    v_flex()
         .flex_1()
-        .size_full()
-        .overflow_hidden()
-        .child(embedded_chat);
-
-    // Center-Right Sub-View Pane (Images 6, 7, 8, 9, 10, 11, 12) with real drag splitter!
-    if let Some(pane) = ws.fleet_right_pane {
-        let right_view = match pane {
-            FleetRightPane::Formation => render_fleet_formation_pane(ws, cx),
-            FleetRightPane::DecisionLog => render_fleet_decision_log_pane(ws, cx),
-            FleetRightPane::Changes => render_fleet_changes_pane(ws, cx),
-            FleetRightPane::Terminal => render_fleet_terminal_pane(ws, cx),
-            FleetRightPane::Files => render_fleet_files_pane(ws, cx),
-        };
-        middle_split = middle_split
-            .child(
-                div()
-                    .w(px(5.0))
-                    .h_full()
-                    .cursor_col_resize()
-                    .bg(t.border_hairline)
-                    .hover(|s| s.bg(palette.primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &gpui::MouseDownEvent, _win, _cx| {
-                            let x: f32 = ev.position.x.into();
-                            this.active_resize = Some((
-                                crate::ResizeDragTarget::FleetRightPane,
-                                x,
-                                this.fleet_right_width,
-                            ));
-                        }),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w(px(ws.fleet_right_width))
-                    .h_full()
-                    .min_h_0()
-                    .bg(t.bg_void)
-                    .overflow_hidden()
-                    .child(right_view),
-            );
-    }
-
-    // Bottom Collapsible + Mouse-Draggable Audit / Terminal Drawer (Exact Image 5 + Resizable!)
-    let mut bottom_drawer = v_flex()
-        .w_full()
-        .h(px(if ws.fleet_news_open { ws.fleet_bottom_height } else { 30.0 }))
-        .bg(t.bg_panel)
-        .border_t_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .h(px(28.0))
-                .w_full()
-                .px(px(12.0))
-                .justify_between()
-                .items_center()
-                .child(
-                    h_flex()
-                        .gap(px(8.0))
-                        .items_center()
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(if ws.fleet_bottom_tab == 0 { t.bg_elevated } else { Rgba { a: 0.0, ..t.bg_panel } })
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .text_color(if ws.fleet_bottom_tab == 0 { t.text_primary } else { t.text_muted })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _win, cx| {
-                                        this.fleet_bottom_tab = 0;
-                                        this.fleet_news_open = true;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(i18n::tr("News")),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(if ws.fleet_bottom_tab == 1 { t.bg_elevated } else { Rgba { a: 0.0, ..t.bg_panel } })
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .text_color(if ws.fleet_bottom_tab == 1 { t.text_primary } else { t.text_muted })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _win, cx| {
-                                        this.fleet_bottom_tab = 1;
-                                        this.fleet_news_open = true;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(i18n::tr("Terminal")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(i18n::tr("task_events — Captain decisions land in the same log (auditable)")),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .text_color(t.text_muted)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
-                                this.fleet_news_open = !this.fleet_news_open;
-                                cx.notify();
-                            }),
-                        )
-                        .child(if ws.fleet_news_open { "▾" } else { "▸" }),
-                ),
-        );
-
-    if ws.fleet_news_open {
-        let mut drawer_body = v_flex().flex_1().w_full().px(px(12.0)).py(px(6.0)).gap(px(4.0)).overflow_hidden();
-        if ws.fleet_bottom_tab == 0 {
-            if ws.fleet_news_events.is_empty() {
-                drawer_body = drawer_body.child(
-                    div().text_size(px(11.5)).text_color(t.text_muted).child(i18n::tr("No activity")),
-                );
-            } else {
-                for (title, detail) in ws.fleet_news_events.iter().rev().take(5) {
-                    drawer_body = drawer_body.child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(div().text_size(px(11.0)).text_color(palette.primary).child(title.clone()))
-                            .child(div().text_size(px(11.0)).text_color(t.text_secondary).child(detail.clone())),
-                    );
-                }
-            }
-        } else {
-            let start = ws.terminal_lines.len().saturating_sub(4);
-            for line in &ws.terminal_lines[start..] {
-                drawer_body = drawer_body.child(
-                    div().text_size(px(11.0)).text_color(t.text_secondary).child(line.clone()),
-                );
-            }
-        }
-        bottom_drawer = bottom_drawer.child(drawer_body);
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .flex_1()
-        .size_full()
+        .min_w(px(320.0))
+        .h_full()
         .min_h_0()
+        .rounded(px(8.0))
+        .bg(t.bg_panel)
+        .border_1()
+        .border_color(palette.primary)
         .overflow_hidden()
-        .child(left_sidebar)
-        .child(
-            // Real mouse-draggable vertical divider for Fleet Left Sidebar
-            div()
-                .w(px(5.0))
-                .h_full()
-                .cursor_col_resize()
-                .bg(Rgba { a: 0.0, ..t.bg_panel })
-                .hover(|s| s.bg(palette.primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &gpui::MouseDownEvent, _win, _cx| {
-                        let x: f32 = ev.position.x.into();
-                        this.active_resize = Some((
-                            crate::ResizeDragTarget::FleetLeftSidebar,
-                            x,
-                            this.fleet_left_width,
-                        ));
-                    }),
-                ),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .size_full()
-                .min_h_0()
-                .overflow_hidden()
-                .child(lineage_bar)
-                .child(card_header)
-                .child(middle_split)
-                .child(
-                    // Real mouse-draggable horizontal divider for Fleet Bottom Terminal/News Drawer
-                    div()
-                        .h(px(5.0))
-                        .w_full()
-                        .cursor_row_resize()
-                        .bg(Rgba { a: 0.0, ..t.bg_panel })
-                        .hover(|s| s.bg(palette.primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &gpui::MouseDownEvent, _win, cx| {
-                                let y: f32 = ev.position.y.into();
-                                if !this.fleet_news_open {
-                                    this.fleet_news_open = true;
-                                    cx.notify();
-                                }
-                                this.active_resize = Some((
-                                    crate::ResizeDragTarget::FleetBottomDrawer,
-                                    y,
-                                    this.fleet_bottom_height,
-                                ));
-                            }),
-                        ),
-                )
-                .child(bottom_drawer),
-        )
+        .child(header)
+        .child(body)
 }
 
-fn close_right_pane_btn(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
-    let t = &ws.theme;
-    h_flex()
-        .size(px(22.0))
-        .justify_center()
-        .items_center()
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(t.bg_elevated))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _ev, _win, cx| {
-                this.fleet_right_pane = None;
-                cx.notify();
-            }),
-        )
-        .child(svg().path("fluxicon/x.svg").size(px(12.0)).text_color(t.text_muted))
-}
-
-/// Images 10, 11, 12 — Formation Sub-View (`Hub` | `Fan` | `Tree` | `Card`)
-pub(crate) fn render_fleet_formation_pane(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
+fn render_fleet_task_stage_card(
+    ws: &NakrothRootWindow,
+    task: &FleetTaskNode,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
+    let st_col = phase_color(task.phase, t, palette.primary);
+    let radar_col = match &task.radar {
+        RadarStatus::Clean => t.accent_emerald,
+        RadarStatus::Conflicts(_) => t.accent_danger,
+        RadarStatus::Error(_) => t.accent_secondary,
+        RadarStatus::Unchecked => t.text_muted,
+    };
 
-    let mode_pill = |kind: FleetFormationLayout, label: &'static str, cx: &mut Context<NakrothRootWindow>| {
-        let active = ws.fleet.layout == kind;
+    let tid_next = task.id.clone();
+    let tid_radar = task.id.clone();
+    let tid_changes = task.id.clone();
+    let tid_term = task.id.clone();
+    let tid_files = task.id.clone();
+    let tid_unpin = task.id.clone();
+    let tid_del = task.id.clone();
+    let tid_focus = task.id.clone();
+    let tid_send = task.id.clone();
+    let tid_fix = task.id.clone();
+
+    let next_lbl = task.phase.next_action_label(&task.radar);
+    let composer_focused = ws.input_target == InputTarget::FleetTaskComposer
+        && ws.fleet_focused_task_id.as_deref() == Some(task.id.as_str());
+    let draft_text = ws
+        .fleet_task_drafts
+        .get(&task.id)
+        .cloned()
+        .unwrap_or_default();
+
+    let side_pill = |pane: FleetSidePane,
+                     label: String,
+                     tid_c: String,
+                     active: bool,
+                     cx: &mut Context<NakrothRootWindow>| {
         div()
-            .px(px(8.0))
-            .py(px(2.0))
+            .px(px(7.0))
+            .py(px(2.5))
             .rounded(px(4.0))
-            .bg(if active { t.bg_elevated } else { Rgba { a: 0.0, ..t.bg_panel } })
+            .bg(if active { palette.subtle_bg } else { t.bg_editor })
+            .border_1()
+            .border_color(if active { palette.primary } else { t.border_hairline })
             .cursor_pointer()
-            .hover(|s| s.bg(t.bg_elevated))
-            .text_size(px(11.5))
-            .text_color(if active { t.text_primary } else { t.text_muted })
+            .hover(|s| s.border_color(palette.primary))
+            .text_size(px(10.0))
+            .text_color(if active { palette.primary } else { t.text_secondary })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _win, cx| {
-                    this.fleet.layout = kind;
+                    cx.stop_propagation();
+                    let next_pane = if active { None } else { Some(pane) };
+                    if pane == FleetSidePane::Changes && next_pane.is_some() {
+                        this.refresh_fleet_task_diff(&tid_c);
+                    }
+                    if pane == FleetSidePane::Terminal && next_pane.is_some() {
+                        this.open_fleet_task_terminal(&tid_c);
+                    } else if let Some(tk) = this.fleet.tasks.iter_mut().find(|x| x.id == tid_c) {
+                        tk.side_pane = next_pane;
+                    }
+                    this.persist_fleet_ledger();
                     cx.notify();
                 }),
             )
             .child(label)
     };
 
-    let panel_bg = Rgba { a: 1.0, ..t.bg_panel };
-
-    let subheader = h_flex()
-        .h(px(34.0))
+    // Card Header
+    let card_header = v_flex()
         .w_full()
-        .px(px(12.0))
-        .justify_between()
-        .items_center()
-        .bg(panel_bg)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .gap(px(6.0))
-                .items_center()
-                .child(div().text_size(px(12.0)).text_color(t.text_primary).child(i18n::tr("Formation")))
-                .child(mode_pill(FleetFormationLayout::Hub, "Hub", cx))
-                .child(mode_pill(FleetFormationLayout::Fan, "Fan", cx))
-                .child(mode_pill(FleetFormationLayout::Tree, "Tree", cx))
-                .child(mode_pill(FleetFormationLayout::Card, "Card", cx))
-                .child(
-                    div()
-                        .pl(px(4.0))
-                        .text_size(px(10.5))
-                        .text_color(t.text_muted)
-                        .child(format!("{} Tasks", ws.fleet.tasks.len())),
-                ),
-        )
-        .child(close_right_pane_btn(ws, cx));
-
-    let body = match ws.fleet.layout {
-        FleetFormationLayout::Hub => {
-            // Exact Image 10: Centered crimson-bordered root card + radial worker cards
-            if ws.fleet.tasks.is_empty() {
-                v_flex()
-                    .flex_1()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        v_flex()
-                            .w(px(156.0))
-                            .py(px(12.0))
-                            .px(px(14.0))
-                            .rounded(px(10.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(palette.primary)
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(t.text_primary)
-                                    .child(format!("⎇ {}", ws.project_name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_muted)
-                                    .child(i18n::tr("0 agents")),
-                            ),
-                    )
-            } else {
-                let snap = compute_formation_layout(&ws.fleet, 440.0, 380.0);
-                let mut canvas = div().relative().flex_1().size_full().overflow_hidden();
-                for node in snap.nodes {
-                    canvas = canvas.child(
-                        v_flex()
-                            .absolute()
-                            .left(px(node.pos.x.max(10.0)))
-                            .top(px(node.pos.y.max(10.0)))
-                            .w(px(node.pos.width.min(164.0)))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(if node.is_hub_root { palette.primary } else { t.border_subtle })
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(div().text_size(px(12.0)).text_color(t.text_primary).child(node.label))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(t.text_muted)
-                                    .child(if node.is_hub_root {
-                                        format!("{} agents", ws.fleet.tasks.len())
-                                    } else {
-                                        node.id
-                                    }),
-                            ),
-                    );
-                }
-                canvas
-            }
-        }
-        FleetFormationLayout::Fan => {
-            // Exact Image 11: Dotted Integration Spine `──○··············· main / IntegrationSpine` + fanned rows
-            let mut fan = v_flex().flex_1().w_full().p(px(16.0)).gap(px(14.0)).child(
-                h_flex()
-                    .w_full()
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(div().w(px(24.0)).h(px(2.0)).bg(t.text_muted))
-                    .child(
-                        div()
-                            .size(px(10.0))
-                            .rounded(px(5.0))
-                            .border_2()
-                            .border_color(palette.primary),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_size(px(11.0))
-                            .text_color(t.text_muted)
-                            .child("· · · · · · · · · · · · · · · · · · · · · · · · · ·"),
-                    )
-                    .child(
-                        v_flex()
-                            .items_end()
-                            .child(div().text_size(px(12.0)).text_color(t.text_primary).child(ws.git_branch.clone()))
-                            .child(div().text_size(px(10.5)).text_color(t.text_muted).child("IntegrationSpine")),
-                    ),
-            );
-            for task in &ws.fleet.tasks {
-                fan = fan.child(
-                    h_flex()
-                        .pl(px(28.0))
-                        .gap(px(10.0))
-                        .items_center()
-                        .child(div().w(px(24.0)).h(px(2.0)).bg(palette.primary))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(t.bg_elevated)
-                                .border_1()
-                                .border_color(t.border_subtle)
-                                .justify_between()
-                                .child(div().text_size(px(12.0)).text_color(t.text_primary).child(task.title.clone()))
-                                .child(div().text_size(px(11.0)).text_color(t.text_muted).child(task.branch_name.clone())),
-                        ),
-                );
-            }
-            fan
-        }
-        FleetFormationLayout::Tree => {
-            let mut tree = v_flex().flex_1().w_full().p(px(16.0)).gap(px(8.0)).child(
-                div()
-                    .w(px(160.0))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(palette.primary)
-                    .text_size(px(12.0))
-                    .text_color(t.text_primary)
-                    .child(format!("⎇ {} (root)", ws.git_branch)),
-            );
-            for task in &ws.fleet.tasks {
-                tree = tree.child(
-                    h_flex()
-                        .pl(px(20.0))
-                        .gap(px(8.0))
-                        .items_center()
-                        .child(div().text_size(px(12.0)).text_color(palette.primary).child("└─"))
-                        .child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(t.bg_elevated)
-                                .border_1()
-                                .border_color(t.border_subtle)
-                                .text_size(px(12.0))
-                                .text_color(t.text_primary)
-                                .child(format!("{} ({})", task.title, task.branch_name)),
-                        ),
-                );
-            }
-            tree
-        }
-        FleetFormationLayout::Card => {
-            // Exact Image 12: Clean card grid starting with `⎇ main / base`
-            let mut grid = h_flex().flex_1().w_full().p(px(18.0)).gap(px(12.0)).flex_wrap().items_start().child(
-                v_flex()
-                    .w(px(140.0))
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border_subtle)
-                    .gap(px(4.0))
-                    .child(div().text_size(px(12.5)).text_color(t.text_primary).child(format!("⎇ {}", ws.git_branch)))
-                    .child(div().text_size(px(11.0)).text_color(t.text_muted).child("base")),
-            );
-            for task in &ws.fleet.tasks {
-                grid = grid.child(
-                    v_flex()
-                        .w(px(156.0))
-                        .p(px(12.0))
-                        .rounded(px(8.0))
-                        .bg(t.bg_elevated)
-                        .border_1()
-                        .border_color(palette.primary)
-                        .gap(px(4.0))
-                        .child(div().text_size(px(12.0)).text_color(t.text_primary).child(task.title.clone()))
-                        .child(div().text_size(px(10.5)).text_color(t.text_muted).child(task.branch_name.clone())),
-                );
-            }
-            grid
-        }
-    };
-
-    v_flex()
-        .flex_1()
-        .size_full()
-        .min_h_0()
-        .bg(panel_bg)
-        .overflow_hidden()
-        .child(subheader)
-        .child(body)
-}
-
-/// Image 6 — Decision Log Sub-View
-fn render_fleet_decision_log_pane(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
-    let t = &ws.theme;
-    let subheader = h_flex()
-        .h(px(32.0))
-        .w_full()
-        .px(px(12.0))
-        .justify_between()
-        .items_center()
+        .px(px(10.0))
+        .py(px(7.0))
+        .gap(px(5.0))
         .bg(t.bg_panel)
         .border_b_1()
         .border_color(t.border_hairline)
         .child(
             h_flex()
-                .gap(px(8.0))
+                .w_full()
+                .justify_between()
                 .items_center()
-                .child(div().text_size(px(12.0)).text_color(t.text_primary).child(i18n::tr("Decision log")))
+                .gap(px(6.0))
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .overflow_hidden()
+                        .child(div().text_size(px(11.0)).text_color(st_col).child(task.phase.glyph()))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.text_primary)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(task.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.bg_editor)
+                                .text_size(px(9.5))
+                                .text_color(t.text_muted)
+                                .child(task.agent_key.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(5.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(st_col)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(10.5))
+                                .text_color(t.bg_void)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.execute_fleet_task_next_action(&tid_next);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(next_lbl),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(t.bg_editor)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(t.accent_danger))
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_fleet_task_with_cleanup(&tid_del, true);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("🗑"),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(t.bg_editor)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_elevated))
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.fleet.toggle_pin_task(&tid_unpin);
+                                        this.persist_fleet_ledger();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(format!("⎇ {}", task.branch_name)),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.bg_editor)
+                                .border_1()
+                                .border_color(radar_col)
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(radar_col)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.run_fleet_conflict_radar(&tid_radar);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(task.radar.short_badge()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(4.0))
+                        .items_center()
+                        .child(side_pill(
+                            FleetSidePane::Changes,
+                            format!("Changes +{} −{}", task.lines_added, task.lines_removed),
+                            tid_changes,
+                            task.side_pane == Some(FleetSidePane::Changes),
+                            cx,
+                        ))
+                        .child(side_pill(
+                            FleetSidePane::Terminal,
+                            "Terminal".to_string(),
+                            tid_term,
+                            task.side_pane == Some(FleetSidePane::Terminal),
+                            cx,
+                        ))
+                        .child(side_pill(
+                            FleetSidePane::Files,
+                            "Files".to_string(),
+                            tid_files,
+                            task.side_pane == Some(FleetSidePane::Files),
+                            cx,
+                        )),
+                ),
+        );
+
+    // Left body: conflict/error banner + live task stream + direct intervention composer
+    let mut left_col = v_flex()
+        .flex_1()
+        .min_w(px(220.0))
+        .h_full()
+        .min_h_0()
+        .bg(t.bg_editor)
+        .overflow_hidden();
+
+    if let RadarStatus::Conflicts(files) = &task.radar {
+        left_col = left_col.child(
+            h_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .justify_between()
+                .items_center()
+                .bg(rgba(0x991B1B33))
+                .border_b_1()
+                .border_color(t.accent_danger)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .text_color(t.accent_danger)
+                        .child(format!("Conflicts vs {}: {}", ws.fleet.integration_branch, files.join(", "))),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(t.accent_danger)
+                        .cursor_pointer()
+                        .text_size(px(10.0))
+                        .text_color(t.bg_void)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                this.ask_fleet_task_fix_conflicts(&tid_fix);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Ask Fix"),
+                ),
+        );
+    } else if let Some(err) = &task.error_message {
+        left_col = left_col.child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(rgba(0x991B1B26))
+                .border_b_1()
+                .border_color(t.accent_danger)
+                .text_size(px(10.5))
+                .text_color(t.accent_danger)
+                .child(err.clone()),
+        );
+    }
+
+    // Stream & chat transcript inside this Task Card
+    let mut feed = v_flex().w_full().p(px(10.0)).gap(px(6.0));
+    feed = feed.child(
+        div()
+            .text_size(px(9.5))
+            .text_color(t.text_muted)
+            .child(format!("Worktree: {}", task.worktree_path.display())),
+    );
+    for entry in task.chat_log.iter().rev().take(16).rev() {
+        let (badge_lbl, badge_col, box_bg) = match entry.role.as_str() {
+            "user" => ("You", palette.primary, palette.subtle_bg),
+            "system" => ("Fleet", t.accent_secondary, t.bg_panel),
+            _ => (task.agent_key.as_str(), t.accent_emerald, t.bg_panel),
+        };
+        feed = feed.child(
+            v_flex()
+                .w_full()
+                .p(px(8.0))
+                .gap(px(3.0))
+                .rounded(px(5.0))
+                .bg(box_bg)
+                .border_1()
+                .border_color(t.border_hairline)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(div().text_size(px(10.0)).text_color(badge_col).child(badge_lbl.to_string()))
+                        .child(div().text_size(px(9.5)).text_color(t.text_muted).child(entry.timestamp.clone())),
+                )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(t.text_muted)
-                        .child(i18n::tr("Coordination only · Integration and approvals require a human")),
+                        .text_color(t.text_primary)
+                        .child(entry.text.clone()),
                 ),
-        )
-        .child(close_right_pane_btn(ws, cx));
-
-    let mut body = v_flex().flex_1().w_full().p(px(14.0)).gap(px(8.0)).overflow_hidden();
-    if ws.fleet_decision_log.is_empty() && ws.fleet.decision_log.is_empty() {
-        body = body.child(
-            div().text_size(px(12.5)).text_color(t.text_muted).child(i18n::tr("No decisions yet")),
         );
-    } else {
-        for (title, detail) in ws.fleet_decision_log.iter().rev().take(16) {
-            body = body.child(
-                v_flex()
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border_hairline)
-                    .gap(px(2.0))
-                    .child(div().text_size(px(12.0)).text_color(t.text_primary).child(title.clone()))
-                    .child(div().text_size(px(11.0)).text_color(t.text_muted).child(detail.clone())),
-            );
-        }
     }
-
-    let panel_bg = Rgba { a: 1.0, ..t.bg_panel };
-    v_flex()
-        .flex_1()
-        .size_full()
-        .min_h_0()
-        .bg(panel_bg)
-        .overflow_hidden()
-        .child(subheader)
-        .child(body)
-}
-
-/// Redesigned Vertical-Stacked Changes + Diff Drawer (crisp, zero overlap at 420-480px width)
-pub(crate) fn render_fleet_changes_pane(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
-    let t = &ws.theme;
-    let palette = ws.project_palette();
-    let panel_bg = Rgba { a: 1.0, ..t.bg_panel };
-    let elev_bg = Rgba { a: 1.0, ..t.bg_elevated };
-    let edit_bg = Rgba { a: 1.0, ..t.bg_editor };
-
-    let subheader = h_flex()
-        .h(px(34.0))
-        .w_full()
-        .px(px(12.0))
-        .justify_between()
-        .items_center()
-        .bg(panel_bg)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .gap(px(6.0))
-                .items_center()
-                .child(svg().path("fluxicon/diff.svg").size(px(12.5)).text_color(palette.primary))
-                .child(div().text_size(px(12.0)).text_color(t.text_primary).child(i18n::tr("Changed Files & Diff")))
+    if task.phase == TaskPhase::Working && !task.output_lines.is_empty() {
+        let live_tail = task.output_lines[task.output_lines.len().saturating_sub(14)..].join("\n");
+        feed = feed.child(
+            v_flex()
+                .w_full()
+                .p(px(8.0))
+                .gap(px(3.0))
+                .rounded(px(5.0))
+                .bg(t.bg_void)
+                .border_1()
+                .border_color(palette.primary)
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(elev_bg)
-                        .font_family("JetBrains Mono")
                         .text_size(px(9.5))
+                        .text_color(palette.primary)
+                        .child("● LIVE WORKER OUTPUT"),
+                )
+                .child(
+                    div()
+                        .font_family(ws.settings.terminal_font_family.clone())
+                        .text_size(px(10.5))
                         .text_color(t.text_secondary)
-                        .child(format!("{}", ws.git_changes.len())),
+                        .child(live_tail),
                 ),
-        )
-        .child(close_right_pane_btn(ws, cx));
-
-    let toolbar = h_flex()
-        .h(px(32.0))
-        .w_full()
-        .px(px(10.0))
-        .gap(px(6.0))
-        .items_center()
-        .bg(panel_bg)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .h(px(22.0))
-                .px(px(7.0))
-                .gap(px(4.0))
-                .rounded(px(4.0))
-                .bg(elev_bg)
-                .border_1()
-                .border_color(t.border_subtle)
-                .cursor_pointer()
-                .hover(|s| s.border_color(palette.primary))
-                .items_center()
-                .text_size(px(10.0))
-                .text_color(t.text_primary)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.refresh_git_state();
-                        if let Some(sel) = this.fleet_changes_selected.clone() {
-                            this.load_fleet_change_diff(&sel);
-                        } else if let Some(first) = this.git_changes.first().map(|g| g.path.clone()) {
-                            this.load_fleet_change_diff(&first);
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(svg().path("fluxicon/refresh-cw.svg").size(px(10.0)).text_color(t.text_secondary))
-                .child(i18n::tr("HEAD · Uncommitted")),
-        )
-        .child(
-            div()
-                .h(px(22.0))
-                .px(px(7.0))
-                .rounded(px(4.0))
-                .bg(if ws.fleet_ignore_ws { palette.subtle_bg } else { elev_bg })
-                .border_1()
-                .border_color(if ws.fleet_ignore_ws { palette.primary } else { t.border_subtle })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .text_size(px(10.0))
-                .text_color(if ws.fleet_ignore_ws { t.text_primary } else { t.text_secondary })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.fleet_ignore_ws = !this.fleet_ignore_ws;
-                        if let Some(sel) = this.fleet_changes_selected.clone() {
-                            this.load_fleet_change_diff(&sel);
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(i18n::tr("Ignore WS")),
         );
-
-    // Top scrollable file list (single-line rows, basename + muted dir, ZERO text overlap!)
-    let mut file_rows = v_flex().w_full().p(px(6.0)).gap(px(2.0));
-    if ws.git_changes.is_empty() {
-        file_rows = file_rows.child(
-            div()
-                .p(px(10.0))
-                .text_size(px(11.0))
-                .text_color(t.text_muted)
-                .child(i18n::tr("Working tree clean — no uncommitted changes.")),
-        );
-    } else {
-        for entry in ws.git_changes.iter().take(60) {
-            let rel = entry.path.clone();
-            let rel_open = entry.path.clone();
-            let active = ws.fleet_changes_selected.as_deref() == Some(rel.as_str());
-            let (badge, col) = match (entry.staged, entry.working) {
-                (Some(git_ui::GitFileStatus::Deleted), _)
-                | (_, Some(git_ui::GitFileStatus::Deleted)) => ("D", t.accent_danger),
-                (Some(git_ui::GitFileStatus::Untracked), _)
-                | (_, Some(git_ui::GitFileStatus::Untracked))
-                | (Some(git_ui::GitFileStatus::Added), _)
-                | (_, Some(git_ui::GitFileStatus::Added)) => ("U", t.accent_emerald),
-                _ => ("M", t.accent_secondary),
-            };
-            let normalized = entry.path.replace('\\', "/");
-            let (fname, dir_part) = match normalized.rsplit_once('/') {
-                Some((d, f)) => (f.to_string(), d.to_string()),
-                None => (normalized, String::new()),
-            };
-            file_rows = file_rows.child(
-                h_flex()
-                    .h(px(26.0))
-                    .w_full()
-                    .min_w_0()
-                    .px(px(8.0))
-                    .gap(px(6.0))
-                    .rounded(px(5.0))
-                    .bg(if active { palette.subtle_bg } else { Rgba { a: 0.0, ..panel_bg } })
-                    .border_1()
-                    .border_color(if active { palette.primary } else { Rgba { a: 0.0, ..panel_bg } })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(elev_bg))
-                    .items_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            this.load_fleet_change_diff(&rel);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .flex_shrink_0()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(10.0))
-                            .text_color(col)
-                            .child(badge),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(160.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11.0))
-                            .text_color(t.text_primary)
-                            .child(fname),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(9.5))
-                            .text_color(t.text_muted)
-                            .child(dir_part),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(elev_bg)
-                            .text_size(px(9.0))
-                            .text_color(t.text_secondary)
-                            .hover(|s| s.text_color(palette.primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    cx.stop_propagation();
-                                    let pb = std::path::PathBuf::from(&this.project_path).join(&rel_open);
-                                    if pb.is_file() {
-                                        this.open_path_in_editor(pb, None);
-                                        this.mode = WorkspaceMode::Editor;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(i18n::tr("Open")),
-                    ),
-            );
-        }
     }
 
-    let file_list_pane = div()
-        .id("fleet-diff-files-scroll")
+    let feed_scroll = div()
+        .flex_1()
+        .min_h_0()
         .w_full()
-        .h(px(210.0))
-        .flex_shrink_0()
-        .overflow_y_scroll()
-        .bg(panel_bg)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(file_rows);
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("fleet-task-feed-{}", task.id)))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(feed),
+        );
 
-    // Bottom scrollable full-width diff viewer
-    let sel_file = ws.fleet_changes_selected.clone();
-    let diff_header = h_flex()
-        .h(px(28.0))
+    // Per-Task Direct Intervention Composer (sends straight to THIS task's worktree!)
+    let composer = h_flex()
         .w_full()
-        .px(px(10.0))
-        .justify_between()
+        .p(px(8.0))
+        .gap(px(6.0))
         .items_center()
-        .bg(elev_bg)
-        .border_b_1()
+        .bg(t.bg_panel)
+        .border_t_1()
         .border_color(t.border_hairline)
         .child(
             div()
                 .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .font_family("JetBrains Mono")
-                .text_size(px(10.5))
-                .text_color(t.text_primary)
-                .child(
-                    sel_file
-                        .clone()
-                        .unwrap_or_else(|| "Click any file above to inspect diff".into()),
-                ),
-        )
-        .when_some(sel_file, |el, fp| {
-            el.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(px(4.0))
-                    .bg(palette.primary)
-                    .cursor_pointer()
-                    .text_size(px(9.5))
-                    .text_color(t.text_on_accent)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            let pb = std::path::PathBuf::from(&this.project_path).join(&fp);
-                            if pb.is_file() {
-                                this.open_path_in_editor(pb, None);
-                                this.mode = WorkspaceMode::Editor;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(i18n::tr("Edit")),
-            )
-        });
-
-    let mut diff_lines = v_flex().w_full().py(px(4.0));
-    if ws.fleet_changes_diff.is_empty() {
-        diff_lines = diff_lines.child(
-            div()
-                .p(px(12.0))
+                .min_h(px(30.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .bg(t.bg_editor)
+                .border_1()
+                .border_color(if composer_focused { palette.primary } else { t.border_subtle })
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.fleet_focused_task_id = Some(tid_focus.clone());
+                        this.input_target = InputTarget::FleetTaskComposer;
+                        cx.notify();
+                    }),
+                )
                 .text_size(px(11.0))
-                .text_color(t.text_muted)
-                .child(i18n::tr("Select a file from the list above to inspect its live unified git diff.")),
+                .text_color(if draft_text.is_empty() {
+                    t.text_muted
+                } else {
+                    t.text_primary
+                })
+                .child(if draft_text.is_empty() {
+                    if composer_focused {
+                        "│ Intervene directly in this worktree (Enter to send)...".to_string()
+                    } else {
+                        "Intervene directly in this worktree...".to_string()
+                    }
+                } else if composer_focused {
+                    format!("{draft_text}│")
+                } else {
+                    draft_text
+                }),
+        )
+        .child(
+            div()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .bg(palette.primary)
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .text_color(t.bg_void)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        let msg = this.fleet_task_drafts.remove(&tid_send).unwrap_or_default();
+                        if !msg.trim().is_empty() {
+                            this.send_fleet_task_followup(&tid_send, &msg);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child("Send"),
         );
-    } else {
-        for (ln, line) in ws.fleet_changes_diff.iter().take(200).enumerate() {
-            let is_hunk = line.starts_with("@@");
-            let is_add = line.starts_with('+') && !line.starts_with("+++");
-            let is_del = line.starts_with('-') && !line.starts_with("---");
-            let row_bg = if is_add {
-                rgba(0x10b98120)
-            } else if is_del {
-                rgba(0xe11d4822)
-            } else if is_hunk {
-                elev_bg
-            } else {
-                edit_bg
-            };
-            let txt_col = if is_add {
-                t.accent_emerald
-            } else if is_del {
-                palette.primary
-            } else if is_hunk {
-                t.accent_secondary
-            } else {
-                t.text_secondary
-            };
-            diff_lines = diff_lines.child(
+
+    left_col = left_col.child(feed_scroll).child(composer);
+
+    let mut body_row = h_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(left_col);
+
+    // Toggleable Right Side Pane inside THIS Task Card (Changes | Terminal | Files)
+    if let Some(side) = task.side_pane {
+        body_row = body_row.child(render_task_side_pane(ws, task, side, cx));
+    }
+
+    v_flex()
+        .flex_1()
+        .min_w(px(300.0))
+        .h_full()
+        .min_h_0()
+        .rounded(px(8.0))
+        .bg(t.bg_panel)
+        .border_1()
+        .border_color(st_col)
+        .overflow_hidden()
+        .child(card_header)
+        .child(body_row)
+}
+
+fn render_task_side_pane(
+    ws: &NakrothRootWindow,
+    task: &FleetTaskNode,
+    side: FleetSidePane,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let tid_c = task.id.clone();
+
+    let mut pane = v_flex()
+        .w(px(300.0))
+        .h_full()
+        .min_h_0()
+        .bg(t.bg_panel)
+        .border_l_1()
+        .border_color(t.border_hairline)
+        .overflow_hidden();
+
+    match side {
+        FleetSidePane::Changes => {
+            pane = pane.child(
                 h_flex()
-                    .min_h(px(19.0))
+                    .h(px(28.0))
                     .w_full()
                     .px(px(8.0))
-                    .gap(px(8.0))
-                    .bg(row_bg)
+                    .justify_between()
                     .items_center()
+                    .border_b_1()
+                    .border_color(t.border_hairline)
                     .child(
                         div()
-                            .w(px(26.0))
-                            .flex_shrink_0()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(9.5))
-                            .text_color(t.text_muted)
-                            .child(format!("{}", ln + 1)),
+                            .text_size(px(10.5))
+                            .text_color(t.text_primary)
+                            .child(format!(
+                                "Changes ({} files · +{} −{})",
+                                task.changed_files.len(),
+                                task.lines_added,
+                                task.lines_removed
+                            )),
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(10.5))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(3.0))
+                            .bg(t.bg_elevated)
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(t.text_secondary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    this.refresh_fleet_task_diff(&tid_c);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Refresh"),
+                    ),
+            );
+
+            let mut content = v_flex().w_full().p(px(8.0)).gap(px(4.0));
+            for (path, add, del) in &task.changed_files {
+                let full_p = task.worktree_path.join(path);
+                content = content.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(t.bg_editor)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_elevated))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                if full_p.is_file() {
+                                    this.mode = WorkspaceMode::Editor;
+                                    this.open_path_in_editor(full_p.clone(), None);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.5))
+                                .text_color(t.text_primary)
+                                .child(path.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.0))
+                                .child(div().text_size(px(9.5)).text_color(t.accent_emerald).child(format!("+{add}")))
+                                .child(div().text_size(px(9.5)).text_color(palette.primary).child(format!("−{del}"))),
+                        ),
+                );
+            }
+
+            if task.diff_preview.trim().is_empty() {
+                content = content.child(
+                    div()
+                        .pt(px(6.0))
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .child("No diff yet in this worktree."),
+                );
+            } else {
+                let mut diff_box = v_flex()
+                    .w_full()
+                    .mt(px(4.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(t.bg_void)
+                    .font_family(ws.settings.terminal_font_family.clone());
+                for line in task.diff_preview.lines().take(160) {
+                    let col = if line.starts_with('+') && !line.starts_with("+++") {
+                        t.accent_emerald
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        palette.primary
+                    } else if line.starts_with("@@") {
+                        t.accent_secondary
+                    } else {
+                        t.text_secondary
+                    };
+                    diff_box = diff_box.child(
+                        div()
+                            .text_size(px(10.0))
+                            .line_height(px(14.0))
+                            .text_color(col)
                             .whitespace_nowrap()
-                            .text_color(txt_col)
-                            .child(line.clone()),
+                            .child(line.to_string()),
+                    );
+                }
+                content = content.child(diff_box);
+            }
+
+            pane = pane.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("fleet-side-changes-{}", task.id)))
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_scroll()
+                            .child(content),
+                    ),
+            );
+        }
+        FleetSidePane::Terminal => {
+            let active_pty_here = ws.fleet_task_ptys.contains_key(&task.id);
+            let tid_focus_pty = task.id.clone();
+            pane = pane.child(
+                h_flex()
+                    .h(px(28.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.border_hairline)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_primary)
+                            .child(format!("PTY · {}", task.branch_name)),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(3.0))
+                            .bg(t.bg_elevated)
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(palette.primary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    this.open_fleet_task_terminal(&tid_c);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if active_pty_here { "Restart PTY" } else { "Start PTY here" }),
+                    ),
+            );
+
+            let mut term = v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(8.0))
+                .gap(px(2.0))
+                .bg(t.bg_void)
+                .font_family(ws.settings.terminal_font_family.clone())
+                .cursor_text()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.fleet_active_terminal_task_id = Some(tid_focus_pty.clone());
+                        this.input_target = InputTarget::TerminalInput;
+                        cx.notify();
+                    }),
+                );
+
+            if let Some(pty) = ws.fleet_task_ptys.get(&task.id) {
+                let rows = pty.plain_rows();
+                let last = rows
+                    .iter()
+                    .rposition(|r| !r.is_empty())
+                    .map(|i| i + 1)
+                    .unwrap_or(1);
+                let start = last.saturating_sub(24);
+                for line in &rows[start..last] {
+                    term = term.child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(15.0))
+                            .text_color(t.text_primary)
+                            .whitespace_nowrap()
+                            .child(if line.is_empty() { " ".to_string() } else { line.clone() }),
+                    );
+                }
+            } else {
+                term = term.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .child(format!(
+                            "Click 'Start PTY here' to launch an independent interactive shell in:\n{}",
+                            task.worktree_path.display()
+                        )),
+                );
+            }
+            pane = pane.child(term);
+        }
+        FleetSidePane::Files => {
+            pane = pane.child(
+                h_flex()
+                    .h(px(28.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.border_hairline)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_primary)
+                            .child("Worktree Files (click to edit)"),
+                    ),
+            );
+            let files = git_ops::list_worktree_files_detailed(&task.worktree_path, 45);
+            let mut list = v_flex().w_full().p(px(6.0)).gap(px(2.0));
+            for (rel, badge) in files {
+                let full_p = task.worktree_path.join(rel.trim_end_matches('/'));
+                let badge_col = match badge.as_str() {
+                    "A" | "??" | "?" => t.accent_emerald,
+                    "D" => t.accent_danger,
+                    _ => t.accent_secondary,
+                };
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .justify_between()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_elevated))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                if full_p.is_file() {
+                                    this.mode = WorkspaceMode::Editor;
+                                    this.open_path_in_editor(full_p.clone(), None);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.5))
+                                .text_color(t.text_primary)
+                                .child(rel),
+                        )
+                        .when(!badge.is_empty(), |el| {
+                            el.child(div().text_size(px(9.5)).text_color(badge_col).child(badge))
+                        }),
+                );
+            }
+            pane = pane.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!("fleet-side-files-{}", task.id)))
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(list),
                     ),
             );
         }
     }
 
-    let diff_scroll = div()
-        .id("fleet-diff-body-scroll")
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .overflow_scroll()
-        .bg(edit_bg)
-        .child(diff_lines);
-
-    v_flex()
-        .flex_1()
-        .size_full()
-        .min_h_0()
-        .overflow_hidden()
-        .bg(panel_bg)
-        .child(subheader)
-        .child(toolbar)
-        .child(file_list_pane)
-        .child(diff_header)
-        .child(diff_scroll)
+    pane
 }
 
-/// Image 8 — Embedded Interactive PowerShell Terminal inside Fleet
-pub(crate) fn render_fleet_terminal_pane(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
+fn render_fleet_formation_strip(
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
-    let focused = ws.input_target == InputTarget::TerminalInput;
+    let snap = compute_formation_layout(&ws.fleet, 780.0, 170.0);
 
-    let panel_bg = Rgba { a: 1.0, ..t.bg_panel };
-    let void_bg = Rgba { a: 1.0, ..t.bg_void };
-    let subheader = h_flex()
-        .h(px(32.0))
-        .w_full()
-        .px(px(12.0))
-        .justify_between()
-        .items_center()
-        .bg(panel_bg)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .gap(px(8.0))
-                .items_center()
-                .child(div().text_size(px(12.0)).text_color(t.text_primary).child(i18n::tr("Terminal")))
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(t.bg_elevated)
-                        .text_size(px(11.0))
-                        .text_color(t.text_primary)
-                        .child("1"),
-                )
-                .child(div().text_size(px(11.0)).text_color(t.text_muted).child(format!("⎇ {}", ws.git_branch))),
-        )
-        .child(close_right_pane_btn(ws, cx));
+    let mode_btn = |layout: FleetFormationLayout, label: &'static str, cx: &mut Context<NakrothRootWindow>| {
+        let active = ws.fleet.layout == layout;
+        div()
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .bg(if active { palette.subtle_bg } else { t.bg_editor })
+            .border_1()
+            .border_color(if active { palette.primary } else { t.border_hairline })
+            .cursor_pointer()
+            .text_size(px(10.0))
+            .text_color(if active { palette.primary } else { t.text_muted })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _win, cx| {
+                    this.fleet.layout = layout;
+                    this.persist_fleet_ledger();
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    };
 
-    let mut term = v_flex()
-        .flex_1()
-        .w_full()
-        .p(px(10.0))
-        .gap(px(2.0))
-        .bg(void_bg)
-        .font_family(ws.settings.terminal_font_family.clone())
-        .cursor_text()
-        .overflow_hidden()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _ev, _win, cx| {
-                this.input_target = InputTarget::TerminalInput;
-                this.ensure_primary_terminal_ready();
-                cx.notify();
-            }),
-        );
-
-    if let Some(pty) = &ws.interactive_pty {
-        let rows = pty.plain_rows();
-        let last_non_empty = rows
-            .iter()
-            .rposition(|r| !r.is_empty())
-            .map(|i| i + 1)
-            .unwrap_or(1)
-            .max(1);
-        let visible_start = last_non_empty.saturating_sub(24);
-        for (idx, line) in rows[visible_start..last_non_empty].iter().enumerate() {
-            let is_last = visible_start + idx + 1 == last_non_empty;
-            let text = if is_last && focused {
-                format!("{line}█")
-            } else if line.is_empty() {
-                " ".to_string()
-            } else {
-                line.clone()
-            };
-            term = term.child(
-                div()
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(t.text_primary)
-                    .whitespace_nowrap()
-                    .child(text),
-            );
-        }
-    } else {
-        let start = ws.terminal_lines.len().saturating_sub(18);
-        for line in &ws.terminal_lines[start..] {
-            term = term.child(div().text_size(px(12.0)).text_color(t.text_secondary).child(line.clone()));
-        }
-        term = term.child(
-            h_flex()
-                .mt(px(4.0))
-                .gap(px(6.0))
-                .child(div().text_size(px(12.0)).text_color(palette.primary).child(format!("PS {}>", ws.project_path)))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(t.text_muted)
-                        .child(i18n::tr("Click to start interactive terminal…")),
-                ),
-        );
-    }
-
-    v_flex().flex_1().size_full().child(subheader).child(term)
-}
-
-/// Image 9 — Clickable Workspace Files Tree inside Fleet (`Click to open in Editor`)
-pub(crate) fn render_fleet_files_pane(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
-    let t = &ws.theme;
-    let panel_bg = Rgba { a: 1.0, ..t.bg_panel };
-
-    let subheader = h_flex()
-        .h(px(32.0))
-        .w_full()
-        .px(px(12.0))
-        .justify_between()
-        .items_center()
-        .bg(panel_bg)
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .gap(px(8.0))
-                .items_center()
-                .child(div().text_size(px(12.0)).text_color(t.text_primary).child(i18n::tr("Files")))
-                .child(div().text_size(px(11.0)).text_color(t.text_muted).child(i18n::tr("Click to open in Editor"))),
-        )
-        .child(close_right_pane_btn(ws, cx));
-
-    let mut list = v_flex().flex_1().w_full().py(px(6.0)).bg(panel_bg).overflow_hidden();
-    for row in ws.explorer.rows().iter().take(28) {
-        let p = row.path.clone();
-        let is_dir = row.is_dir;
-        let indent = 10.0 + (row.depth as f32) * 14.0;
-        list = list.child(
-            h_flex()
-                .h(px(24.0))
-                .w_full()
-                .pl(px(indent))
-                .pr(px(10.0))
-                .gap(px(6.0))
-                .items_center()
+    let mut canvas = div().relative().w_full().flex_1().overflow_hidden().bg(t.bg_void);
+    for node in &snap.nodes {
+        let is_hub = node.is_hub_root;
+        let nid = node.id.clone();
+        let branch_lbl = if is_hub {
+            format!("⌂ {}", ws.fleet.integration_branch)
+        } else {
+            ws.fleet
+                .tasks
+                .iter()
+                .find(|tk| tk.id == nid)
+                .map(|tk| format!("⎇ {}", tk.branch_name))
+                .unwrap_or_else(|| "worktree".to_string())
+        };
+        let nx = (node.pos.x - node.pos.width * 0.5).clamp(8.0, 620.0);
+        let ny = (node.pos.y - node.pos.height * 0.5).clamp(6.0, 126.0);
+        canvas = canvas.child(
+            v_flex()
+                .absolute()
+                .left(px(nx))
+                .top(px(ny))
+                .w(px(148.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(if is_hub { palette.subtle_bg } else { t.bg_editor })
+                .border_1()
+                .border_color(if is_hub { palette.primary } else { t.border_subtle })
                 .cursor_pointer()
-                .hover(|s| s.bg(t.bg_elevated))
+                .hover(|s| s.border_color(palette.primary))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
-                        if is_dir {
-                            let _ = this.explorer.toggle_expand(&p);
-                        } else {
-                            this.mode = WorkspaceMode::Editor;
-                            this.open_path_in_editor(p.clone(), None);
+                        if !is_hub {
+                            this.fleet.focus_task(&nid);
+                            this.fleet_focused_task_id = Some(nid.clone());
+                            cx.notify();
                         }
-                        cx.notify();
                     }),
                 )
                 .child(
                     div()
-                        .w(px(10.0))
-                        .text_size(px(10.0))
-                        .text_color(t.text_muted)
-                        .child(if is_dir {
-                            if row.is_expanded { "▾" } else { "▸" }
-                        } else {
-                            ""
-                        }),
+                        .text_size(px(10.5))
+                        .text_color(t.text_primary)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(node.label.clone()),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(if row.is_ignored { t.text_muted } else { t.text_primary })
-                        .child(row.name.clone()),
+                        .text_size(px(9.0))
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(branch_lbl),
                 ),
         );
     }
 
-    v_flex().flex_1().size_full().child(subheader).child(list)
+    v_flex()
+        .size_full()
+        .bg(t.bg_panel)
+        .child(
+            h_flex()
+                .h(px(28.0))
+                .px(px(12.0))
+                .justify_between()
+                .items_center()
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.text_secondary)
+                        .child(format!(
+                            "Fleet Topology ({:?} · {} worktree nodes · {} links)",
+                            ws.fleet.layout,
+                            snap.nodes.len(),
+                            snap.edges.len()
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(4.0))
+                        .child(mode_btn(FleetFormationLayout::Hub, "Hub", cx))
+                        .child(mode_btn(FleetFormationLayout::Fan, "Fan", cx))
+                        .child(mode_btn(FleetFormationLayout::Tree, "Tree", cx))
+                        .child(mode_btn(FleetFormationLayout::Card, "Card", cx)),
+                ),
+        )
+        .child(canvas)
+}
+
+fn render_fleet_bottom_drawer(
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+
+    let header = h_flex()
+        .h(px(28.0))
+        .w_full()
+        .px(px(12.0))
+        .justify_between()
+        .items_center()
+        .bg(t.bg_panel)
+        .border_t_1()
+        .border_color(t.border_hairline)
+        .child(
+            h_flex()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(if ws.fleet_bottom_tab == 0 {
+                            palette.subtle_bg
+                        } else {
+                            t.bg_panel
+                        })
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(if ws.fleet_bottom_tab == 0 {
+                            palette.primary
+                        } else {
+                            t.text_muted
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.fleet_bottom_tab = 0;
+                                this.fleet_news_open = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("News ({})", ws.fleet_news_events.len())),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(if ws.fleet_bottom_tab == 1 {
+                            palette.subtle_bg
+                        } else {
+                            t.bg_panel
+                        })
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(if ws.fleet_bottom_tab == 1 {
+                            palette.primary
+                        } else {
+                            t.text_muted
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.fleet_bottom_tab = 1;
+                                this.fleet_news_open = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("Decisions ({})", ws.fleet.decision_log.len())),
+                ),
+        )
+        .child(
+            div()
+                .px(px(6.0))
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .text_color(t.text_muted)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.fleet_news_open = !this.fleet_news_open;
+                        cx.notify();
+                    }),
+                )
+                .child(if ws.fleet_news_open { "▾ Hide" } else { "▸ Show" }),
+        );
+
+    if !ws.fleet_news_open {
+        return header;
+    }
+
+    let mut list = v_flex().w_full().p(px(8.0)).gap(px(3.0));
+    if ws.fleet_bottom_tab == 0 {
+        if ws.fleet_news_events.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child("Persistent SQLite Fleet ledger — worktree creations, radar scans, and integrations appear here."),
+            );
+        } else {
+            for (tag, detail) in ws.fleet_news_events.iter().rev().take(30) {
+                list = list.child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(div().text_size(px(10.0)).text_color(palette.primary).child(tag.clone()))
+                        .child(div().text_size(px(10.5)).text_color(t.text_secondary).child(detail.clone())),
+                );
+            }
+        }
+    } else if ws.fleet.decision_log.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(t.text_muted)
+                .child("No Captain/User decisions recorded yet."),
+        );
+    } else {
+        for dec in ws.fleet.decision_log.iter().rev().take(30) {
+            list = list.child(
+                h_flex()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.accent_secondary)
+                            .child(format!("{} · {}", dec.actor, dec.kind)),
+                    )
+                    .child(div().text_size(px(10.5)).text_color(t.text_secondary).child(dec.summary.clone())),
+            );
+        }
+    }
+
+    v_flex()
+        .w_full()
+        .h(px(ws.fleet_bottom_height.clamp(96.0, 260.0)))
+        .bg(t.bg_editor)
+        .child(header)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("fleet-news-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(list),
+                ),
+        )
 }

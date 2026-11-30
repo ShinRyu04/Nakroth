@@ -59,7 +59,11 @@ fn main() -> Result<()> {
         println!("  --version, -V    Print version");
         println!("  --help, -h       Print help");
         println!("  --smoke-boot     Initialize storage/logs and exit cleanly");
+        println!("  mcp-stdio        Run local Nakroth MCP JSON-RPC 2.0 server over stdio");
         return Ok(());
+    }
+    if args.get(1).map(|a| a.as_str()) == Some("mcp-stdio") {
+        return agent_skills::mcp::run_mcp_stdio_loop();
     }
 
     let _log_guard = init_logging()?;

@@ -2,7 +2,7 @@
 
 # Nakroth
 
-**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.5`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
+**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.6`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
 
 **Abyssal AI Command IDE & Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI. Open source under GNU AGPL-3.0.**
 
@@ -35,15 +35,12 @@
 
 Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
 
-## What's New in `v1.1.5`
+## What's New in `v1.1.6`
 
-- **Now Open Source (`GNU AGPL-3.0`) & Open for Contributors**: Full 31-crate Pure Rust + GPUI source code is now public — fork, build, open PRs, and evolve Nakroth together! See [CONTRIBUTING.md](CONTRIBUTING.md).
-- **6-Language Localization (`EN` / `ID` / `中文` / `Tiếng Việt` / `ไทย` / `日本語`)**: Instant full-IDE language switching via a clean Language Dropdown in `Settings › General` and quick switcher in the sidebar.
-- **Native OS AI Completion Notifications + Full 21/27 Embedded Voice Pack**: Automatic Windows Action Center Toast / macOS / Linux OS notifications when AI finishes, errors, or awaits approval while unfocused, paired with embedded `RustEmbed` full-length **21 AoV Executioner** & **27 Yuki Kaji Dimension Breaker** voice lines & live voice preview (works out-of-the-box on installer and portable builds).
-- **Creator Mode Permanent Versioning, Inline Diff & 1-Click Rollback**: Every workspace file, skill, rule, Theme Forge look, and Icon Pack edit in Creator Mode is versioned (`v1`, `v2`, …) in `.nakroth/creator-versions.json` with inline Diff preview and instant `↺ Rollback` in Vault.
-- **Pro VT100 ConPTY Terminal Overhaul**: Win32 `EnumFontFamiliesExW` exact monospace font resolution, single-`StyledText` GPU rendering, seamless full-bleed sidebar shading for TUI apps (`opencode`, `omp`, PowerShell 7), SGR 1006 mouse wheel scrolling, and true `CSI 3 J` scrollback clear.
-- **Universal `~/.agents/skills` & Isolated Extension Host**: Automatic discovery of universal agent skills alongside per-provider skill folders, plus crash-isolated Node Extension Host monitoring with automatic recovery.
-- **Flush-Left GitHub Markdown Preview & Native Windows 11 Dragging**: Full-width cached Markdown preview with native GitHub HTML `<table>` 2-column card grids, nested inline bold+code rendering, native Windows 11 Aero Snap / multi-monitor titlebar dragging, global sticky-drag protection, and a decluttered Computer Use control panel.
+- **Universal Computer Use for ALL AI Agents**: Real PNG desktop & window screenshots with automatic downscale-to-native coordinate rescaling, 16 native BYOK OpenAI vision tools with live PNG feedback, enforced `confirm_destructive` (Guarded) safety mode, foreground & matched-title `blocked_apps` checks, human mouse-override drift guard, global `Shift+Esc` / double-`Esc` emergency kill switch, and multithreaded HTTP bridge (`Expect: 100-continue`, JSON object/string args).
+- **Clean-Room Worktree Fleet (`Ctrl+2`) & Chat Mode (`Ctrl+3`) Overhaul**: Real isolated Git worktrees, read-only Conflict Radar (`git merge-tree --write-tree`), structured Captain `<fleet_proposal>` approval cards, independent per-task PTYs, all-CLI + BYOK HTTP Fleet worker fallback, persisted Chat threads with rich Markdown Artifact Preview, collapsible Editor Threads drawer, `Ctrl+F` match highlights, and Shadow Checkpoints with 1-click `↺ Rewind` & `↷ Undo Rewind`.
+- **Live LSP, Real DAP Debugger & Live MCP Runtime**: Auto-start LSP servers on file open with hover & edit sync, real DAP adapter discovery (`codelldb` / `lldb-dap` / `debugpy-adapter` / `dlv`) with live Call Stack & Variables, live BYOK `mcp_list_tools` / `mcp_call`, ACP `.mcp.json` forwarding, real `nakroth mcp-stdio` JSON-RPC 2.0 server, and `SKILL.md` injection respecting `disabled_skills`.
+- **Pro Editor, Git, Remote & Real Power Studios**: Independent Split Editor scrolling/minimap, atomic Multi-Cursor editing, custom `keymap.json` chords, all 17 Command Palette commands active, Git Branches/Stash/Diff-aware AI Commit/Scrollable Graph, interactive WSL2 & SSH PTY shells, Collab Room OT sync, live FPS statusbar, Output channel switcher, Vim Visual range/word-back/macros (`@<reg>`), Creator Mode full-token AI Labs, and real backends across all Power Studios.
 
 ---
 
@@ -98,14 +95,14 @@ Bring your existing CLI subscriptions, local models, or custom BYOK endpoints �
 
 ## Measured Footprint & Responsiveness
 
-Measured on Windows 11 x64 (`v1.1.5` release build):
+Measured on Windows 11 x64 (`v1.1.6` release build):
 
-| Metric | Nakroth (`v1.1.5`) |
+| Metric | Nakroth (`v1.1.6`) |
 | --- | --- |
 | **Baseline smoke RAM** (`--smoke-boot`) | `2.6 MB` |
 | **Active IDE RAM** (Editor + Explorer + Terminal + AI Panel) | `~15–61 MB` |
 | **Frame pacing target** | `120 FPS` native GPU (Direct3D 11 / Vulkan / Metal) |
-| **Windows installer size** (`Nakroth-Setup-1.1.5-x64.exe`) | `31.74 MB` (includes CLI & remote server) |
+| **Windows installer size** (`Nakroth-Setup-1.1.6-x64.exe`) | `31.99 MB` (includes CLI & remote server) |
 | **Local slash commands** (`/status`, `/doctor`, `/cost`, `/context`, `/learn`) | `< 10 ms` (0 tokens spent) |
 | **Windows Explorer Shell Registration** | `< 2 ms` native Win32 Registry FFI (0 UAC prompts) |
 | **Persistent follow-up latency** (Claude / Antigravity `agy` Turn 2) | `~5.8 s` / `~6.6 s` first token (skips ~20s cold boot) |
@@ -124,7 +121,7 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 ---
 
-## Download & Install (`v1.1.5`)
+## Download & Install (`v1.1.6`)
 
 ### One-Line Quick Install
 - **Windows (PowerShell)**:
@@ -140,12 +137,12 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 | Platform | Package | Install / Run |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | `Nakroth-Setup-1.1.5-x64.exe` | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
+| **Windows 10/11 (x64)** | `Nakroth-Setup-1.1.6-x64.exe` | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
 | **Windows Portable (x64)** | `Nakroth-Windows-x64-Portable.zip` | Extract anywhere and run `nakroth.exe` |
-| **Linux — Ubuntu / Debian** | `nakroth_1.1.5_amd64.deb` | `sudo apt install ./nakroth_1.1.5_amd64.deb` |
-| **Linux — Fedora / openSUSE / RHEL** | `nakroth-1.1.5-1.x86_64.rpm` | `sudo dnf install ./nakroth-1.1.5-1.x86_64.rpm` |
-| **Linux — Universal** | `Nakroth-1.1.5-x86_64.AppImage` | `chmod +x Nakroth-1.1.5-x86_64.AppImage && ./Nakroth-1.1.5-x86_64.AppImage` |
-| **macOS (Apple Silicon M1–M4)** | `Nakroth-1.1.5-arm64.dmg` / `.pkg` | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
+| **Linux — Ubuntu / Debian** | `nakroth_1.1.6_amd64.deb` | `sudo apt install ./nakroth_1.1.6_amd64.deb` |
+| **Linux — Fedora / openSUSE / RHEL** | `nakroth-1.1.6-1.x86_64.rpm` | `sudo dnf install ./nakroth-1.1.6-1.x86_64.rpm` |
+| **Linux — Universal** | `Nakroth-1.1.6-x86_64.AppImage` | `chmod +x Nakroth-1.1.6-x86_64.AppImage && ./Nakroth-1.1.6-x86_64.AppImage` |
+| **macOS (Apple Silicon M1–M4)** | `Nakroth-1.1.6-arm64.dmg` / `.pkg` | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
 
 Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every release.
 
@@ -178,26 +175,23 @@ On Linux, install Vulkan/Wayland/X11 build libraries first — see [CONTRIBUTING
 
 ## Bahasa Indonesia
 
-**Nakroth `v1.1.5`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
+**Nakroth `v1.1.6`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
 
-- **Open Source (AGPL-3.0) & Open Contributors**: Seluruh source code Rust kini terbuka untuk publik — siapa saja bebas ikut berkontribusi, bikin fitur baru, memperbaiki bug, dan mengembangkan update Nakroth bareng ke depannya! Cek [CONTRIBUTING.md](CONTRIBUTING.md).
-- **4 Mode Terpadu (`Ctrl+1`–`Ctrl+4`)**: **Editor**, **Fleet** (Fleet Classic + Multi-Agent Session Lanes lintas git worktree), **Chat** (ruang AI fullscreen + Memory Bank SQLite), dan **Creator Mode** (lab kreatif tema/ikon/logo/CSS/API/skill + Diagram & Flow → Studio UI Designer + versioning permanen, inline Diff preview & 1-klik Rollback di Vault).
-- **Notifikasi OS Toast AI + Full 21/27 Suara Maskot Embedded**: Notifikasi desktop Windows Action Center / macOS / Linux otomatis saat AI selesai, error, atau butuh approval, lengkap dengan 21 voice line Executioner & 27 voice line Dimension Breaker Yuki Kaji tertanam langsung di binary.
-- **Terminal ConPTY Pro & Universal `~/.agents/skills`**: Render font monospace native Win32, kompatibel mulus dengan TUI modern (`opencode`, `omp`, PowerShell 7), SGR 1006 mouse scroll, `CSI 3 J`, plus deteksi skill global otomatis.
-- **6 Bahasa Penuh (`EN / ID / 中文 / VI / TH / JA`)** dengan dropdown bersih, Markdown Preview rata kiri + grid kartu HTML GitHub, drag window native Windows 11, dan integrasi Windows Explorer (`<2ms` tanpa UAC).
+- **Computer Use Universal untuk Semua Agent AI**: Screenshot PNG asli + auto-scaling koordinat, 16 tool vision native BYOK OpenAI, mode Guarded (`confirm_destructive`), proteksi `blocked_apps` & override kursor manusia, serta kill-switch global `Shift+Esc` / double-`Esc`.
+- **4 Mode Terpadu (`Ctrl+1`–`Ctrl+4`)**: **Editor** (Live LSP, DAP Debugger, Split Editor, Multi-Cursor, Keymap chord, Vim Visual/makro), **Fleet** (Git worktree terisolasi, Conflict Radar read-only, approval Captain, PTY independen per task, semua CLI + BYOK), **Chat** (persistensi sesi, Markdown Artifact Preview, Shadow Checkpoints & 1-klik Rewind), dan **Creator Mode** (16 lab kreatif AI full-token + versioning/rollback).
+- **MCP Live Runtime, Git, Remote & Power Studios**: Tool BYOK `mcp_list_tools`/`mcp_call`, ACP `.mcp.json`, server `nakroth mcp-stdio`, Git Branches/Stash/Diff-aware AI Commit/Scrollable Graph, PTY interaktif WSL2/SSH, Collab Room OT sync, dan backend live di seluruh Power Studios.
+- **6 Bahasa Penuh (`EN / ID / 中文 / VI / TH / JA`)** + notifikasi OS Toast AI + voice pack 21/27 embedded.
 - **Unduh**: Ambil installer terbaru di [Releases](https://github.com/ShinRyu04/Nakroth/releases/latest).
 
 ---
 
 ## 中文 (Mandarin)
 
-**Nakroth `v1.1.5`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
+**Nakroth `v1.1.6`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
 
-- **开源与欢迎贡献者（AGPL-3.0）**：完整 31 Crate Rust 源码现已公开，欢迎世界各地的开发者提交 Issue 和 Pull Request，与我们一起迭代和共建 Nakroth！详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-- **四大工作区模式 (`Ctrl+1`–`Ctrl+4`)**：**编辑器**、**舰队**（经典编队 + 独立多智能体工作树通道）、**对话** 与 **创作中心**（整合可视化工作室、流程图、主题/图标/品牌/API/技能工坊，支持永久版本记录、内联 Diff 预览与一键回滚）。
-- **原生系统 AI 完成通知与内置完整语音包**：AI 完成任务、报错或等待审批时自动推送系统通知，并内置 21 条 Executioner 与 27 条 Dimension Breaker 完整语音包（安装版与便携版开箱即用）。
-- **专业 VT100 ConPTY 终端与通用 `~/.agents/skills`**：原生等宽字体解析、完美适配 `opencode` / `omp` / PowerShell 7、支持 SGR 1006 滚轮与 `CSI 3 J` 清屏。
-- **完整六语界面（英语 / 印尼语 / 简体中文 / 越南语 / 泰语 / 日语）**、GitHub 卡片式 Markdown 预览与原生 Windows 资源管理器集成。
+- **全智能体通用 Computer Use**：原生 PNG 截屏与坐标自动缩放、16 个 BYOK OpenAI 视觉工具、受保护破坏性操作拦截、防误触鼠标接管与全局 `Shift+Esc` 急停。
+- **四大工作区模式 (`Ctrl+1`–`Ctrl+4`)**：**编辑器**（实时 LSP、DAP 调试器、独立分屏、多光标、自定义快捷键与 Vim 宏）、**舰队**（真实 Git Worktree、只读冲突雷达、任务级独立 PTY、全 CLI 与 BYOK 协同）、**对话**（会话持久化、Markdown 工件预览、影子检查点一键回滚）与 **创作中心**（全 Token 主题与 AI 实验室）。
+- **实时 MCP 运行时、Git/SSH/WSL 与全栈工具链**：内置 `nakroth mcp-stdio`、Git 分支/暂存/提交图谱、WSL2/SSH 交互式 PTY 终端、协作室 OT 同步与全套 Power Studios 实时后端。
 - **立即下载**：前往 [Releases](https://github.com/ShinRyu04/Nakroth/releases/latest) 获取最新版安装包。
 
 ---
