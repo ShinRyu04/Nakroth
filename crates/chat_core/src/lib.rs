@@ -243,11 +243,15 @@ pub fn parse_provider_sse_data(provider: &str, data_json: &str, model_id: &str) 
                 }
             }
             if let Some(u) = val.get("usage") {
+                let inp = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_create = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 out.push(AcpStreamEvent::TokenUsageUpdated {
-                    input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    input_tokens: inp + cache_read + cache_create,
                     output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                    cache_read_tokens: u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    cache_read_tokens: cache_read,
                     context_window_max: max_ctx,
+                    is_cumulative_turn_total: false,
                 });
             }
         }
@@ -286,8 +290,12 @@ pub fn parse_provider_sse_data(provider: &str, data_json: &str, model_id: &str) 
                 out.push(AcpStreamEvent::TokenUsageUpdated {
                     input_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
                     output_tokens: u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                    cache_read_tokens: 0,
+                    cache_read_tokens: u
+                        .pointer("/prompt_tokens_details/cached_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                     context_window_max: max_ctx,
+                    is_cumulative_turn_total: false,
                 });
             }
         }
@@ -324,6 +332,7 @@ pub fn parse_provider_sse_data(provider: &str, data_json: &str, model_id: &str) 
                     output_tokens: u.get("candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(0),
                     cache_read_tokens: u.get("cachedContentTokenCount").and_then(|v| v.as_u64()).unwrap_or(0),
                     context_window_max: max_ctx,
+                    is_cumulative_turn_total: false,
                 });
             }
         }

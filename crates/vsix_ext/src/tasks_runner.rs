@@ -7,7 +7,7 @@ pub struct WorkspaceTask {
     pub label: String,
     pub command: String,
     pub args: Vec<String>,
-    pub source: String, // cargo | npm | tasks.json
+    pub source: String, // cargo | npm | python | go | cmake | dotnet | java | zig | tasks.json
     pub problem_matcher: Option<String>,
 }
 
@@ -18,6 +18,229 @@ pub struct MatchedProblem {
     pub column: usize,
     pub severity: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageRunSpec {
+    pub language_label: String,
+    pub command_line: String,
+    pub compile_only: bool,
+}
+
+fn quote_shell_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    format!("\"{}\"", s.replace('"', "\\\""))
+}
+
+/// Resolves a real, runnable Compile or Run shell command for 20+ languages (VS Code Code Runner / Tasks parity).
+/// Returns `Some(LanguageRunSpec)` with the exact command line to execute in the terminal.
+pub fn resolve_run_or_compile_command(
+    file_path: &Path,
+    workspace_root: &Path,
+    compile_only: bool,
+) -> Option<LanguageRunSpec> {
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let file_q = quote_shell_path(file_path);
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main");
+    let parent = file_path.parent().unwrap_or(workspace_root);
+    let parent_q = quote_shell_path(parent);
+    let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+    let out_bin = parent.join(format!("{stem}{bin_ext}"));
+    let out_q = quote_shell_path(&out_bin);
+
+    let has_cargo = workspace_root.join("Cargo.toml").is_file()
+        || parent.join("Cargo.toml").is_file()
+        || parent.parent().is_some_and(|p| p.join("Cargo.toml").is_file());
+    let has_go_mod = workspace_root.join("go.mod").is_file() || parent.join("go.mod").is_file();
+    let has_tsconfig = workspace_root.join("tsconfig.json").is_file();
+
+    let (lang, cmd) = match ext.as_str() {
+        "rs" => {
+            if has_cargo {
+                if compile_only {
+                    ("Rust", "cargo check".to_string())
+                } else {
+                    ("Rust", "cargo run".to_string())
+                }
+            } else if compile_only {
+                ("Rust", format!("rustc {file_q} -o {out_q}"))
+            } else if cfg!(windows) {
+                ("Rust", format!("rustc {file_q} -o {out_q}; if ($LASTEXITCODE -eq 0) {{ & {out_q} }}"))
+            } else {
+                ("Rust", format!("rustc {file_q} -o {out_q} && {out_q}"))
+            }
+        }
+        "ts" | "tsx" => {
+            if compile_only {
+                if has_tsconfig {
+                    ("TypeScript", "npx tsc --noEmit".to_string())
+                } else {
+                    ("TypeScript", format!("npx tsc --noEmit {file_q}"))
+                }
+            } else {
+                ("TypeScript", format!("npx tsx {file_q}"))
+            }
+        }
+        "js" | "mjs" | "cjs" | "jsx" => {
+            if compile_only {
+                ("JavaScript", format!("node --check {file_q}"))
+            } else {
+                ("JavaScript", format!("node {file_q}"))
+            }
+        }
+        "py" => {
+            if compile_only {
+                ("Python", format!("python -m py_compile {file_q}"))
+            } else {
+                ("Python", format!("python {file_q}"))
+            }
+        }
+        "go" => {
+            if compile_only {
+                if has_go_mod {
+                    ("Go", "go build ./...".to_string())
+                } else {
+                    ("Go", format!("go build {file_q}"))
+                }
+            } else {
+                ("Go", format!("go run {file_q}"))
+            }
+        }
+        "c" => {
+            if compile_only {
+                ("C", format!("gcc -Wall {file_q} -o {out_q}"))
+            } else if cfg!(windows) {
+                ("C", format!("gcc -Wall {file_q} -o {out_q}; if ($LASTEXITCODE -eq 0) {{ & {out_q} }}"))
+            } else {
+                ("C", format!("gcc -Wall {file_q} -o {out_q} && {out_q}"))
+            }
+        }
+        "cpp" | "cc" | "cxx" | "c++" => {
+            if compile_only {
+                ("C++", format!("g++ -std=c++20 -Wall {file_q} -o {out_q}"))
+            } else if cfg!(windows) {
+                ("C++", format!("g++ -std=c++20 -Wall {file_q} -o {out_q}; if ($LASTEXITCODE -eq 0) {{ & {out_q} }}"))
+            } else {
+                ("C++", format!("g++ -std=c++20 -Wall {file_q} -o {out_q} && {out_q}"))
+            }
+        }
+        "java" => {
+            if compile_only {
+                ("Java", format!("javac {file_q}"))
+            } else if cfg!(windows) {
+                ("Java", format!("javac {file_q}; if ($LASTEXITCODE -eq 0) {{ java -cp {parent_q} {stem} }}"))
+            } else {
+                ("Java", format!("javac {file_q} && java -cp {parent_q} {stem}"))
+            }
+        }
+        "cs" => {
+            if compile_only {
+                ("C#", "dotnet build".to_string())
+            } else {
+                ("C#", "dotnet run".to_string())
+            }
+        }
+        "php" => {
+            if compile_only {
+                ("PHP", format!("php -l {file_q}"))
+            } else {
+                ("PHP", format!("php {file_q}"))
+            }
+        }
+        "rb" => {
+            if compile_only {
+                ("Ruby", format!("ruby -c {file_q}"))
+            } else {
+                ("Ruby", format!("ruby {file_q}"))
+            }
+        }
+        "lua" => {
+            if compile_only {
+                ("Lua", format!("luac -p {file_q}"))
+            } else {
+                ("Lua", format!("lua {file_q}"))
+            }
+        }
+        "zig" => {
+            if compile_only {
+                ("Zig", format!("zig build-exe {file_q}"))
+            } else {
+                ("Zig", format!("zig run {file_q}"))
+            }
+        }
+        "kt" | "kts" => {
+            let jar_q = quote_shell_path(&parent.join(format!("{stem}.jar")));
+            if compile_only {
+                ("Kotlin", format!("kotlinc {file_q} -include-runtime -d {jar_q}"))
+            } else if cfg!(windows) {
+                ("Kotlin", format!("kotlinc {file_q} -include-runtime -d {jar_q}; if ($LASTEXITCODE -eq 0) {{ java -jar {jar_q} }}"))
+            } else {
+                ("Kotlin", format!("kotlinc {file_q} -include-runtime -d {jar_q} && java -jar {jar_q}"))
+            }
+        }
+        "dart" => {
+            if compile_only {
+                ("Dart", format!("dart analyze {file_q}"))
+            } else {
+                ("Dart", format!("dart run {file_q}"))
+            }
+        }
+        "swift" => {
+            if compile_only {
+                ("Swift", format!("swiftc {file_q} -o {out_q}"))
+            } else {
+                ("Swift", format!("swift {file_q}"))
+            }
+        }
+        "ps1" => (
+            "PowerShell",
+            format!("powershell -NoProfile -ExecutionPolicy Bypass -File {file_q}"),
+        ),
+        "sh" | "bash" => {
+            if compile_only {
+                ("Bash", format!("bash -n {file_q}"))
+            } else {
+                ("Bash", format!("bash {file_q}"))
+            }
+        }
+        "bat" | "cmd" => ("Batch", format!("cmd /c {file_q}")),
+        "pl" => {
+            if compile_only {
+                ("Perl", format!("perl -c {file_q}"))
+            } else {
+                ("Perl", format!("perl {file_q}"))
+            }
+        }
+        "r" => ("R", format!("Rscript {file_q}")),
+        "v" => {
+            if compile_only {
+                ("V", format!("v {file_q}"))
+            } else {
+                ("V", format!("v run {file_q}"))
+            }
+        }
+        "nim" => {
+            if compile_only {
+                ("Nim", format!("nim c {file_q}"))
+            } else {
+                ("Nim", format!("nim c -r {file_q}"))
+            }
+        }
+        _ => return None,
+    };
+
+    Some(LanguageRunSpec {
+        language_label: lang.to_string(),
+        command_line: cmd,
+        compile_only,
+    })
 }
 
 pub fn auto_detect_workspace_tasks(workspace_root: &Path) -> Vec<WorkspaceTask> {
@@ -38,25 +261,158 @@ pub fn auto_detect_workspace_tasks(workspace_root: &Path) -> Vec<WorkspaceTask> 
             });
         }
     }
+    if workspace_root.join("package.json").is_file() {
+        if let Ok(raw) = std::fs::read_to_string(workspace_root.join("package.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(scripts) = val.get("scripts").and_then(|s| s.as_object()) {
+                    for name in scripts.keys().take(12) {
+                        tasks.push(WorkspaceTask {
+                            label: format!("npm run {name}"),
+                            command: "npm".into(),
+                            args: vec!["run".into(), name.clone()],
+                            source: "npm".into(),
+                            problem_matcher: Some("$tsc".into()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if workspace_root.join("tsconfig.json").is_file() {
+        tasks.push(WorkspaceTask {
+            label: "tsc --noEmit".into(),
+            command: "npx".into(),
+            args: vec!["tsc".into(), "--noEmit".into()],
+            source: "npm".into(),
+            problem_matcher: Some("$tsc".into()),
+        });
+    }
+    if workspace_root.join("go.mod").is_file() {
+        for (lbl, args) in [
+            ("go build ./...", vec!["build", "./..."]),
+            ("go test ./...", vec!["test", "./..."]),
+        ] {
+            tasks.push(WorkspaceTask {
+                label: lbl.into(),
+                command: "go".into(),
+                args: args.into_iter().map(str::to_string).collect(),
+                source: "go".into(),
+                problem_matcher: Some("$go".into()),
+            });
+        }
+    }
+    if workspace_root.join("pyproject.toml").is_file()
+        || workspace_root.join("requirements.txt").is_file()
+    {
+        tasks.push(WorkspaceTask {
+            label: "pytest".into(),
+            command: "pytest".into(),
+            args: vec![],
+            source: "python".into(),
+            problem_matcher: Some("$python".into()),
+        });
+    }
+    if workspace_root.join("CMakeLists.txt").is_file() {
+        tasks.push(WorkspaceTask {
+            label: "cmake --build build".into(),
+            command: "cmake".into(),
+            args: vec!["--build".into(), "build".into()],
+            source: "cmake".into(),
+            problem_matcher: Some("$gcc".into()),
+        });
+    }
+    if workspace_root.join("Makefile").is_file() {
+        tasks.push(WorkspaceTask {
+            label: "make".into(),
+            command: "make".into(),
+            args: vec![],
+            source: "make".into(),
+            problem_matcher: Some("$gcc".into()),
+        });
+    }
+    if workspace_root.join("build.zig").is_file() {
+        tasks.push(WorkspaceTask {
+            label: "zig build".into(),
+            command: "zig".into(),
+            args: vec!["build".into()],
+            source: "zig".into(),
+            problem_matcher: None,
+        });
+    }
+    if workspace_root.join("pom.xml").is_file() {
+        tasks.push(WorkspaceTask {
+            label: "mvn compile".into(),
+            command: "mvn".into(),
+            args: vec!["compile".into()],
+            source: "java".into(),
+            problem_matcher: None,
+        });
+    }
+    if workspace_root.join("build.gradle").is_file()
+        || workspace_root.join("build.gradle.kts").is_file()
+    {
+        tasks.push(WorkspaceTask {
+            label: "gradle build".into(),
+            command: "gradle".into(),
+            args: vec!["build".into()],
+            source: "java".into(),
+            problem_matcher: None,
+        });
+    }
+    // Parse .vscode/tasks.json if present
+    let vscode_tasks = workspace_root.join(".vscode").join("tasks.json");
+    if vscode_tasks.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&vscode_tasks) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = val.get("tasks").and_then(|t| t.as_array()) {
+                    for t in arr.iter().take(16) {
+                        let label = t.get("label").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let command = t.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !label.is_empty() && !command.is_empty() {
+                            let args = t
+                                .get("args")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            tasks.push(WorkspaceTask {
+                                label: label.to_string(),
+                                command: command.to_string(),
+                                args,
+                                source: "tasks.json".into(),
+                                problem_matcher: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     tasks
 }
 
-/// Parses `$rustc` / `$tsc` compiler output lines into structured problems for the Problems Panel.
+/// Parses `$rustc`, `$tsc`, `$gcc`/`$clang`, `$go`, and `$python` compiler output lines
+/// into structured problems for the Problems Panel.
 pub fn run_rustc_problem_matcher(output: &str) -> Vec<MatchedProblem> {
     let mut problems = Vec::new();
-    let header_re = Regex::new(r"^(error(?:\[E\d+\])?|warning):\s+(.+)$").unwrap();
-    let loc_re = Regex::new(r"^\s*-->\s+([^:]+):(\d+):(\d+)").unwrap();
+    let rust_header = Regex::new(r"^(error(?:\[E\d+\])?|warning):\s+(.+)$").unwrap();
+    let rust_loc = Regex::new(r"^\s*-->\s+([^:]+):(\d+):(\d+)").unwrap();
+    let tsc_re = Regex::new(r"^([^\s(][^(]+)\((\d+),(\d+)\):\s+(error|warning)\s+TS\d+:\s+(.+)$").unwrap();
+    let gcc_re = Regex::new(r"^([^:\s][^:]*):(\d+):(\d+):\s+(error|warning|fatal error):\s+(.+)$").unwrap();
     let mut pending: Option<(String, String)> = None;
 
     for line in output.lines() {
-        if let Some(caps) = header_re.captures(line) {
+        if let Some(caps) = rust_header.captures(line) {
             let sev = if caps.get(1).unwrap().as_str().starts_with("error") {
                 "error"
             } else {
                 "warning"
             };
             pending = Some((sev.to_string(), caps.get(2).unwrap().as_str().to_string()));
-        } else if let Some(caps) = loc_re.captures(line) {
+        } else if let Some(caps) = rust_loc.captures(line) {
             if let Some((severity, message)) = pending.take() {
                 let file = PathBuf::from(caps.get(1).unwrap().as_str().trim());
                 let line_no = caps.get(2).unwrap().as_str().parse::<usize>().unwrap_or(1);
@@ -69,7 +425,71 @@ pub fn run_rustc_problem_matcher(output: &str) -> Vec<MatchedProblem> {
                     message,
                 });
             }
+        } else if let Some(caps) = tsc_re.captures(line) {
+            problems.push(MatchedProblem {
+                file: PathBuf::from(caps.get(1).unwrap().as_str().trim()),
+                line: caps.get(2).unwrap().as_str().parse::<usize>().unwrap_or(1),
+                column: caps.get(3).unwrap().as_str().parse::<usize>().unwrap_or(1),
+                severity: caps.get(4).unwrap().as_str().to_string(),
+                message: caps.get(5).unwrap().as_str().to_string(),
+            });
+        } else if let Some(caps) = gcc_re.captures(line) {
+            let sev = if caps.get(4).unwrap().as_str().contains("error") {
+                "error"
+            } else {
+                "warning"
+            };
+            problems.push(MatchedProblem {
+                file: PathBuf::from(caps.get(1).unwrap().as_str().trim()),
+                line: caps.get(2).unwrap().as_str().parse::<usize>().unwrap_or(1),
+                column: caps.get(3).unwrap().as_str().parse::<usize>().unwrap_or(1),
+                severity: sev.to_string(),
+                message: caps.get(5).unwrap().as_str().to_string(),
+            });
         }
     }
     problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_compile_and_run_for_major_languages() {
+        let root = Path::new("D:/proj");
+        assert!(resolve_run_or_compile_command(Path::new("D:/proj/app.py"), root, false)
+            .unwrap()
+            .command_line
+            .contains("python"));
+        assert!(resolve_run_or_compile_command(Path::new("D:/proj/main.cpp"), root, true)
+            .unwrap()
+            .command_line
+            .contains("g++"));
+        assert!(resolve_run_or_compile_command(Path::new("D:/proj/main.go"), root, false)
+            .unwrap()
+            .command_line
+            .contains("go run"));
+        assert!(resolve_run_or_compile_command(Path::new("D:/proj/App.java"), root, false)
+            .unwrap()
+            .command_line
+            .contains("javac"));
+        assert!(resolve_run_or_compile_command(Path::new("D:/proj/index.ts"), root, false)
+            .unwrap()
+            .command_line
+            .contains("tsx"));
+        assert!(resolve_run_or_compile_command(Path::new("D:/proj/mod.zig"), root, false)
+            .unwrap()
+            .command_line
+            .contains("zig run"));
+    }
+
+    #[test]
+    fn matches_rustc_tsc_and_gcc_diagnostics() {
+        let out = "src/app.ts(12,5): error TS2322: Type 'number' is not assignable\nmain.cpp:8:14: error: expected ';'\n";
+        let probs = run_rustc_problem_matcher(out);
+        assert_eq!(probs.len(), 2);
+        assert_eq!(probs[0].line, 12);
+        assert_eq!(probs[1].line, 8);
+    }
 }

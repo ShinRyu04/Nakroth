@@ -18,10 +18,49 @@ use workspace::NakrothRootWindow;
 #[folder = "../../assets"]
 struct EmbeddedAssets;
 
-struct NakrothAssets;
+struct NakrothAssets {
+    live_assets_root: Option<std::path::PathBuf>,
+}
+
+impl NakrothAssets {
+    fn new(dev_enabled: bool) -> Self {
+        let live_assets_root = if dev_enabled {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(src) = std::env::var("NAKROTH_DEV_SOURCE") {
+                candidates.push(std::path::PathBuf::from(src).join("assets"));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("assets"));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cur = exe.parent();
+                for _ in 0..5 {
+                    if let Some(d) = cur {
+                        candidates.push(d.join("assets"));
+                        cur = d.parent();
+                    }
+                }
+            }
+            #[cfg(windows)]
+            candidates.push(std::path::PathBuf::from(r"D:\Nakroth\App\assets"));
+            candidates.into_iter().find(|p| p.is_dir())
+        } else {
+            None
+        };
+        Self { live_assets_root }
+    }
+}
 
 impl AssetSource for NakrothAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(ref root) = self.live_assets_root {
+            let disk_path = root.join(path);
+            if disk_path.is_file() {
+                if let Ok(bytes) = std::fs::read(&disk_path) {
+                    return Ok(Some(Cow::Owned(bytes)));
+                }
+            }
+        }
         Ok(EmbeddedAssets::get(path).map(|f| f.data))
     }
 
@@ -57,9 +96,17 @@ fn main() -> Result<()> {
         println!("Usage: nakroth [OPTIONS] [PATH]");
         println!("  --version, -V    Print version");
         println!("  --help, -h       Print help");
+        println!("  --dev            Enable Developer Mode (live reload & seamless hot-swap)");
         println!("  --smoke-boot     Initialize storage/logs and exit cleanly");
         println!("  mcp-stdio        Run local Nakroth MCP JSON-RPC 2.0 server over stdio");
         return Ok(());
+    }
+    let dev_flag = args.iter().any(|a| a == "--dev")
+        || std::env::var("NAKROTH_DEV")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    if dev_flag {
+        std::env::set_var("NAKROTH_DEV", "1");
     }
     if args.get(1).map(|a| a.as_str()) == Some("mcp-stdio") {
         return agent_skills::mcp::run_mcp_stdio_loop();
@@ -108,15 +155,17 @@ fn main() -> Result<()> {
 
     let mut diff_pair: Option<(String, String)> = None;
     let mut initial_path: Option<String> = None;
-    if args.len() >= 4 && args[1] == "--diff" {
-        diff_pair = Some((args[2].clone(), args[3].clone()));
+    if let Some(pos) = args.iter().position(|a| a == "--diff") {
+        if pos + 2 < args.len() {
+            diff_pair = Some((args[pos + 1].clone(), args[pos + 2].clone()));
+        }
     } else {
-        initial_path = args.get(1).filter(|a| !a.starts_with('-')).cloned();
+        initial_path = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned();
     }
 
     // Single-instance IPC forward: if Nakroth is already running and user opened a file/folder/diff,
     // forward it to the existing window instead of spawning a duplicate process.
-    if !args.iter().any(|a| a == "--new-window") {
+    if !args.iter().any(|a| a == "--new-window" || a == "--hot-swap") {
         let ipc_cmd = if let Some((ref l, ref r)) = diff_pair {
             Some(workspace::session_ipc::IpcCommand::DiffFiles {
                 left: l.clone(),
@@ -150,7 +199,7 @@ fn main() -> Result<()> {
         EmbeddedAssets::get(rel).map(|f| f.data.into_owned())
     });
 
-    Application::new().with_assets(NakrothAssets).run(move |cx: &mut App| {
+    Application::new().with_assets(NakrothAssets::new(dev_flag)).run(move |cx: &mut App| {
         let (win_w, win_h) = saved_bounds
             .as_ref()
             .map(|b| (b.width.clamp(960.0, 3840.0), b.height.clamp(600.0, 2160.0)))

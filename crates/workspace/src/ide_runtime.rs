@@ -314,15 +314,36 @@ impl NakrothRootWindow {
         }
     }
 
-    /// Requests real LSP Hover at the current editor cursor position (or on explicit trigger).
+    /// Requests real LSP & VS Code Extension Host Hover at the current editor cursor position.
     pub fn trigger_lsp_hover_at_cursor(&mut self) {
         let Some(idx) = self.active_tab_idx else { return; };
-        let Some((path, pt)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
-            OpenDocumentKind::Code(ed) => Some((t.path.clone(), ed.active_point())),
+        let Some((path, pt, full_text)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
+            OpenDocumentKind::Code(ed) => Some((
+                t.path.clone(),
+                ed.active_point(),
+                ed.buffer.slice_bytes(0..ed.buffer.len_bytes()),
+            )),
             _ => None,
         }) else {
             return;
         };
+        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
+            self.ensure_lazy_node_ext_host();
+        }
+        if let Some(host) = &self.node_ext_host {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let lang_id = self
+                .vsix_runtime
+                .language_for_ext(&ext)
+                .unwrap_or(ext.as_str());
+            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+            let req_id = format!("hov-{}", self.ext_completion_req_seq);
+            host.request_hover(&req_id, &path, lang_id, &full_text, pt.row, pt.column);
+        }
         self.ensure_lsp_started_for_path(&path);
         if let Some(lsp) = self.lsp_client.as_mut() {
             let uri = path_to_file_uri(&path);
@@ -330,15 +351,89 @@ impl NakrothRootWindow {
         }
     }
 
+    /// Compiles or executes the currently active Editor file across 20+ languages
+    /// (Rust, TS/JS, Python, Go, C/C++, Java, C#, PHP, Ruby, Lua, Zig, Kotlin, Dart, Swift,
+    /// PowerShell, Bash, Batch, Perl, R, V, Nim, HTML browser preview) and streams output
+    /// into the Bottom Terminal + Problems Panel.
+    pub fn run_active_file(&mut self, compile_only: bool, cx: &mut gpui::Context<Self>) {
+        // Save dirty file first so compiler/runtime always sees the latest buffer on disk
+        self.save_active_tab();
+        let Some(active_path) = self.active_open_path().map(|p| p.to_path_buf()) else {
+            self.settings_status_toast = "Open a source file first to Run / Build.".to_string();
+            return;
+        };
+        let ext = active_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "html" | "htm") && !compile_only {
+            let uri = path_to_file_uri(&active_path);
+            self.open_external_url(&uri);
+            self.settings_status_toast = format!(
+                "Opened {} in browser preview",
+                active_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("index.html")
+            );
+            return;
+        }
+        let root = PathBuf::from(&self.project_path);
+        let Some(spec) =
+            vsix_ext::tasks_runner::resolve_run_or_compile_command(&active_path, &root, compile_only)
+        else {
+            self.settings_status_toast = format!(
+                "No runner/compiler configured for `.{ext}` yet."
+            );
+            return;
+        };
+        self.docks.bottom_visible = true;
+        self.docks.active_bottom_tab = crate::panels::BottomPanelTab::Terminal;
+        let action_verb = if compile_only { "Compiling" } else { "Running" };
+        self.output_channels.push(
+            "Build & Run",
+            format!("[{}] {}: {}", spec.language_label, action_verb, spec.command_line),
+        );
+        if !compile_only {
+            // Interactive ConPTY Run: supports real stdin (input(), scanf(), cin, REPLs) + ANSI colors!
+            self.ensure_primary_terminal_ready();
+            if let Some(pty) = &mut self.interactive_pty {
+                self.terminal_split_focused = false;
+                self.input_target = crate::InputTarget::TerminalInput;
+                let _ = pty.write_input(&format!("{}\r\n", spec.command_line));
+                return;
+            }
+        }
+        // Build / Check (or non-PTY fallback): streams output & parses $rustc/$tsc/$gcc diagnostics into Problems Panel
+        self.terminal_lines.push(format!(
+            "▶ [{}] {}: {}",
+            spec.language_label, action_verb, spec.command_line
+        ));
+        self.run_terminal_command_async(spec.command_line, cx);
+    }
+
     /// Starts a real DAP Debug Adapter session if installed (`codelldb`/`lldb-dap`/`debugpy`/`dlv`),
     /// sending `initialize`, all enabled `debug_breakpoints`, and `launch`, with real build/run
-    /// streaming into the Debug Console.
+    /// streaming into the Debug Console (supports all 20+ languages via `resolve_run_or_compile_command`).
     pub fn start_real_debug_session(&mut self, cx: &mut gpui::Context<Self>) {
+        self.save_active_tab();
+        let root = PathBuf::from(&self.project_path);
+        let resolved_active_cmd = self
+            .active_open_path()
+            .and_then(|p| vsix_ext::tasks_runner::resolve_run_or_compile_command(p, &root, false))
+            .map(|s| s.command_line)
+            .unwrap_or_else(|| "cargo run".to_string());
+        let resolved_check_cmd = self
+            .active_open_path()
+            .and_then(|p| vsix_ext::tasks_runner::resolve_run_or_compile_command(p, &root, true))
+            .map(|s| s.command_line)
+            .unwrap_or_else(|| "cargo check".to_string());
         let configs = [
-            ("Launch Active File", "cargo run"),
+            ("Launch Active File", resolved_active_cmd.as_str()),
             ("Cargo Test (workspace)", "cargo test -- --nocapture"),
-            ("Cargo Check", "cargo check"),
-            ("Custom Launch", "cargo run"),
+            ("Build / Check Active File", resolved_check_cmd.as_str()),
+            ("Custom Launch", resolved_active_cmd.as_str()),
         ];
         let active_cfg = configs[self.debug_config_idx % configs.len()];
         self.debug_running = true;
@@ -404,26 +499,50 @@ impl NakrothRootWindow {
         self.debug_console_lines.push("■ Debug session stopped".into());
     }
 
-    /// Creates a fast shadow workspace checkpoint before an Editor AI turn and attaches it to
-    /// the latest `UserBubble` so the user can 1-click `[ ↺ Rewind ]` any turn!
-    pub fn create_ai_turn_checkpoint(&mut self, summary: &str) {
+    /// Creates a lightweight bounded shadow workspace checkpoint off the GPUI UI thread
+    /// before an Editor AI turn and attaches it to the `UserBubble` once ready (0ms UI block!).
+    pub fn create_ai_turn_checkpoint(&mut self, summary: &str, cx: &mut gpui::Context<Self>) {
         if self.is_chat_pool_active() || self.project_path.trim().is_empty() {
             return;
         }
         let root = PathBuf::from(&self.project_path);
+        let store_dir = self.checkpoint_mgr.store_dir().to_path_buf();
         let thread_id = self.active_thread.id.clone();
         let turn_idx = self.active_thread.blocks.len();
-        if let Ok(rec) = self
-            .checkpoint_mgr
-            .create_snapshot(&root, &thread_id, turn_idx, summary)
-        {
-            if let Some(agent_panel::chat::TranscriptBlock::UserBubble { checkpoint_id, .. }) =
-                self.active_thread.blocks.last_mut()
-            {
-                *checkpoint_id = Some(rec.id);
+        let bubble_idx = turn_idx.saturating_sub(1);
+        let seq = self.checkpoint_mgr.records().len() + 1;
+        let summary_owned = summary.to_string();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let snap_res = bg
+                .spawn(async move {
+                    storage::checkpoint::CheckpointManager::build_snapshot_off_thread(
+                        &store_dir,
+                        &root,
+                        &thread_id,
+                        turn_idx,
+                        seq,
+                        &summary_owned,
+                    )
+                })
+                .await;
+            if let Ok(rec) = snap_res {
+                let _ = this.update(cx, |ws, cx| {
+                    let cp_id = rec.id.clone();
+                    ws.checkpoint_mgr.push_record(rec);
+                    if let Some(agent_panel::chat::TranscriptBlock::UserBubble {
+                        checkpoint_id,
+                        ..
+                    }) = ws.active_thread.blocks.get_mut(bubble_idx)
+                    {
+                        *checkpoint_id = Some(cp_id);
+                    }
+                    ws.sync_active_thread_to_pool();
+                    cx.notify();
+                });
             }
-            self.sync_active_thread_to_pool();
-        }
+        })
+        .detach();
     }
 
     /// Rewinds workspace files AND conversation back to a saved turn checkpoint, reloading

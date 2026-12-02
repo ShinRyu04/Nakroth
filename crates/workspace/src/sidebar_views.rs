@@ -4714,12 +4714,12 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                         .h(px(28.0))
                         .rounded(px(5.0))
                         .bg(if ws.ssh_add_form_open {
-                            palette.primary
+                            t.bg_popover
                         } else {
                             palette.subtle_bg
                         })
                         .border_1()
-                        .border_color(palette.primary)
+                        .border_color(t.border_subtle)
                         .cursor_pointer()
                         .flex()
                         .items_center()

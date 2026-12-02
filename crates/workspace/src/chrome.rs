@@ -427,6 +427,64 @@ pub fn render_topbar(
                             ),
                     )
                 })
+                .when(ws.settings.dev_mode, |el| {
+                    let dev_building = ws.dev_runtime.build_in_progress;
+                    let dev_ready = ws.dev_runtime.pending_swap_binary.is_some();
+                    let dot_col = if dev_building {
+                        t.accent_secondary
+                    } else {
+                        t.accent_emerald
+                    };
+                    let lbl = if dev_building {
+                        "DEV · Building…"
+                    } else if dev_ready {
+                        "DEV · Swap ↻"
+                    } else {
+                        "DEV"
+                    };
+                    el.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .gap(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(if ws.dev_runtime.popover_open {
+                                active_pill_bg
+                            } else if dev_ready {
+                                Rgba { a: 0.16, ..t.accent_emerald }
+                            } else {
+                                pill_bg
+                            })
+                            .border_1()
+                            .border_color(if dev_ready {
+                                t.accent_emerald
+                            } else {
+                                border_tinted
+                            })
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.dev_runtime.popover_open = !this.dev_runtime.popover_open;
+                                    this.notification_popover_open = false;
+                                    this.project_menu_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().size(px(6.0)).rounded(px(3.0)).bg(dot_col))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(lbl),
+                            ),
+                    )
+                })
                 .child(bell_btn)
                 .when(ws.mode == WorkspaceMode::Editor, |el| {
                     el.child(dock_btn("fluxicon/panel-left.svg", ws.docks.left_visible, 0, cx))

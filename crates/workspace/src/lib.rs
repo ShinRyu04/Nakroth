@@ -4,6 +4,7 @@ pub mod chat_mode_view;
 pub mod chrome;
 pub mod context_menus;
 pub mod crash;
+pub mod dev_mode;
 pub mod editor_area;
 pub mod fleet_engine;
 pub mod fleet_views;
@@ -11,6 +12,7 @@ pub mod ide_runtime;
 pub mod mascot_soundboard;
 pub mod modes_views;
 pub mod native_dialogs;
+pub mod necoder_parity;
 pub mod panels;
 pub mod persistent_agent;
 pub mod ports;
@@ -230,6 +232,169 @@ pub enum InputTarget {
 pub enum TerminalStreamEvent {
     Line(String),
     Finished(i32),
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorCompletionItem {
+    pub label: String,
+    pub insert_text: String,
+    pub detail: String,
+    pub documentation: String,
+    pub icon_svg_path: Option<String>,
+    pub kind: String,
+    pub source: String,
+    pub additional_edits: Vec<vsix_ext::node_host::HostTextEdit>,
+}
+
+fn builtin_completions_for_ext(ext: &str) -> &'static [(&'static str, &'static str, &'static str, &'static str)] {
+    match ext {
+        "rs" => &[
+            ("fn", "fn ", "Kw", "Function declaration"),
+            ("pub fn", "pub fn ", "Kw", "Public function"),
+            ("pub struct", "pub struct ", "Struct", "Public struct"),
+            ("struct", "struct ", "Struct", "Struct definition"),
+            ("enum", "enum ", "Enum", "Enum definition"),
+            ("impl", "impl ", "Kw", "Implementation block"),
+            ("trait", "trait ", "Iface", "Trait definition"),
+            ("let mut", "let mut ", "Kw", "Mutable binding"),
+            ("match", "match ", "Kw", "Pattern match"),
+            ("if let", "if let Some() = ", "Snip", "If-let pattern"),
+            ("println!", "println!(\"{}\", );", "Snip", "Print line macro"),
+            ("format!", "format!(\"{}\", )", "Snip", "Format string macro"),
+            ("Result", "Result<, >", "Type", "std::result::Result"),
+            ("Option", "Option<>", "Type", "std::option::Option"),
+            ("Vec", "Vec::new()", "Type", "Growable vector"),
+            ("HashMap", "HashMap::new()", "Type", "Hash map"),
+            ("async fn", "async fn ", "Kw", "Async function"),
+            ("derive", "#[derive(Debug, Clone)]", "Snip", "Derive attribute"),
+            ("unwrap_or_default", "unwrap_or_default()", "Method", "Unwrap or default"),
+            ("to_string", "to_string()", "Method", "Convert to String"),
+        ],
+        "html" | "htm" | "vue" | "svelte" | "jsx" | "tsx" => &[
+            ("div", "<div></div>", "Snip", "HTML container"),
+            ("span", "<span></span>", "Snip", "Inline span"),
+            ("button", "<button type=\"button\"></button>", "Snip", "Button element"),
+            ("input", "<input type=\"text\" />", "Snip", "Input field"),
+            ("section", "<section></section>", "Snip", "Section block"),
+            ("header", "<header></header>", "Snip", "Header block"),
+            ("footer", "<footer></footer>", "Snip", "Footer block"),
+            ("nav", "<nav></nav>", "Snip", "Navigation container"),
+            ("main", "<main></main>", "Snip", "Main content"),
+            ("link", "<link rel=\"stylesheet\" href=\"\" />", "Snip", "Stylesheet link"),
+            ("script", "<script src=\"\"></script>", "Snip", "Script tag"),
+            ("style", "<style></style>", "Snip", "Inline stylesheet"),
+            ("class", "class=\"\"", "Prop", "CSS class attribute"),
+            ("href", "href=\"\"", "Prop", "Hyperlink target"),
+            ("src", "src=\"\"", "Prop", "Resource source"),
+            ("onclick", "onclick=\"\"", "Event", "Click handler"),
+            ("i", "<i class=\"\"></i>", "Snip", "Icon element"),
+            ("img", "<img src=\"\" alt=\"\" />", "Snip", "Image element"),
+            ("DOCTYPE", "<!DOCTYPE html>", "Snip", "HTML5 doctype"),
+            ("html5", "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <title>Document</title>\n</head>\n<body>\n  \n</body>\n</html>", "Snip", "HTML5 boilerplate"),
+        ],
+        "css" | "scss" | "less" => &[
+            ("display", "display: flex;", "Prop", "Flex container"),
+            ("flex-direction", "flex-direction: column;", "Prop", "Flex axis"),
+            ("justify-content", "justify-content: center;", "Prop", "Main-axis alignment"),
+            ("align-items", "align-items: center;", "Prop", "Cross-axis alignment"),
+            ("background", "background: #;", "Prop", "Background shorthand"),
+            ("background-color", "background-color: #;", "Prop", "Background color"),
+            ("border-radius", "border-radius: 8px;", "Prop", "Corner radius"),
+            ("box-shadow", "box-shadow: 0 4px 16px rgba(0,0,0,0.2);", "Prop", "Drop shadow"),
+            ("position", "position: relative;", "Prop", "Positioning mode"),
+            ("transition", "transition: all 0.2s ease;", "Prop", "CSS transition"),
+            ("grid-template-columns", "grid-template-columns: repeat(3, 1fr);", "Prop", "Grid columns"),
+            ("font-family", "font-family: sans-serif;", "Prop", "Font stack"),
+            ("overflow", "overflow: hidden;", "Prop", "Overflow clipping"),
+        ],
+        "ts" | "js" | "mjs" | "cjs" => &[
+            ("function", "function () {\n  \n}", "Kw", "Function declaration"),
+            ("const", "const  = ", "Kw", "Constant binding"),
+            ("async", "async function () {\n  \n}", "Kw", "Async function"),
+            ("export", "export ", "Kw", "ES module export"),
+            ("import", "import {  } from '';", "Kw", "ES module import"),
+            ("interface", "interface  {\n  \n}", "Iface", "TypeScript interface"),
+            ("console.log", "console.log();", "Snip", "Log to stdout"),
+            ("return", "return ", "Kw", "Return statement"),
+            ("Promise", "Promise<>", "Type", "JS Promise"),
+            ("try", "try {\n  \n} catch (err) {\n  \n}", "Snip", "Try/catch block"),
+            ("addEventListener", "addEventListener('', () => {});", "Method", "DOM event listener"),
+            ("querySelector", "document.querySelector('')", "Method", "Query DOM element"),
+        ],
+        "py" | "pyw" => &[
+            ("def", "def ():\n    ", "Kw", "Function definition"),
+            ("class", "class :\n    def __init__(self):\n        ", "Class", "Class definition"),
+            ("async def", "async def ():\n    ", "Kw", "Async coroutine"),
+            ("import", "import ", "Kw", "Import module"),
+            ("from", "from  import ", "Kw", "From-import"),
+            ("print", "print()", "Fn", "Print to stdout"),
+            ("return", "return ", "Kw", "Return value"),
+            ("if __name__", "if __name__ == \"__main__\":\n    ", "Snip", "Main entrypoint guard"),
+            ("dataclass", "@dataclass\nclass :", "Snip", "Dataclass decorator"),
+            ("enumerate", "enumerate()", "Fn", "Indexed iterator"),
+            ("isinstance", "isinstance(, )", "Fn", "Type check"),
+        ],
+        "go" => &[
+            ("func", "func () {\n\t\n}", "Kw", "Function declaration"),
+            ("package", "package main", "Kw", "Package declaration"),
+            ("struct", "type  struct {\n\t\n}", "Struct", "Struct type"),
+            ("interface", "type  interface {\n\t\n}", "Iface", "Interface type"),
+            ("fmt.Println", "fmt.Println()", "Fn", "Print line"),
+            ("if err", "if err != nil {\n\treturn err\n}", "Snip", "Error check"),
+            ("return", "return ", "Kw", "Return statement"),
+            ("defer", "defer ", "Kw", "Deferred call"),
+            ("go", "go func() {\n\t\n}()", "Snip", "Goroutine"),
+        ],
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" => &[
+            ("#include", "#include <>", "Kw", "Header include"),
+            ("int main", "int main(int argc, char** argv) {\n    return 0;\n}", "Snip", "Main entrypoint"),
+            ("printf", "printf(\"\\n\");", "Fn", "Formatted print"),
+            ("std::cout", "std::cout <<  << std::endl;", "Snip", "C++ stdout stream"),
+            ("std::vector", "std::vector<>", "Type", "Dynamic array"),
+            ("std::string", "std::string", "Type", "C++ string"),
+            ("struct", "struct  {\n    \n};", "Struct", "Struct definition"),
+            ("class", "class  {\npublic:\n    \n};", "Class", "Class definition"),
+            ("return", "return ", "Kw", "Return statement"),
+        ],
+        "java" | "kt" | "cs" => &[
+            ("public", "public ", "Kw", "Public visibility"),
+            ("private", "private ", "Kw", "Private visibility"),
+            ("class", "class  {\n    \n}", "Class", "Class definition"),
+            ("static", "static ", "Kw", "Static modifier"),
+            ("System.out.println", "System.out.println();", "Snip", "Java print line"),
+            ("Console.WriteLine", "Console.WriteLine();", "Snip", "C# print line"),
+            ("println", "println()", "Fn", "Kotlin print line"),
+            ("return", "return ", "Kw", "Return statement"),
+            ("override", "override ", "Kw", "Override method"),
+        ],
+        "php" => &[
+            ("function", "function () {\n    \n}", "Kw", "PHP function"),
+            ("echo", "echo ;", "Kw", "Output string"),
+            ("class", "class  {\n    \n}", "Class", "PHP class"),
+            ("public function", "public function () {\n    \n}", "Method", "Public method"),
+            ("return", "return ", "Kw", "Return statement"),
+            ("foreach", "foreach ($ as $k => $v) {\n    \n}", "Snip", "Foreach loop"),
+        ],
+        "ps1" | "sh" | "bash" => &[
+            ("function", "function  {\n  \n}", "Kw", "Shell function"),
+            ("Write-Host", "Write-Host \"\"", "Fn", "PowerShell output"),
+            ("echo", "echo \"\"", "Fn", "Shell output"),
+            ("foreach", "foreach ($item in $) {\n  \n}", "Snip", "Loop"),
+            ("return", "return ", "Kw", "Return"),
+        ],
+        "zig" => &[
+            ("const", "const  = ", "Kw", "Constant"),
+            ("pub fn", "pub fn () !void {\n    \n}", "Kw", "Public function"),
+            ("std.debug.print", "std.debug.print(\"{}\\n\", .{});", "Snip", "Debug print"),
+            ("defer", "defer ", "Kw", "Defer execution"),
+        ],
+        _ => &[
+            ("function", "function ", "Kw", "Function"),
+            ("return", "return ", "Kw", "Return"),
+            ("const", "const ", "Kw", "Constant"),
+            ("import", "import ", "Kw", "Import"),
+        ],
+    }
 }
 
 fn count_workspace_crates(root: &Path) -> usize {
@@ -748,9 +913,20 @@ pub struct NakrothRootWindow {
     pub prewarm_in_flight: bool,
     pub pending_permissions: Vec<persistent_agent::StdioPermissionPrompt>,
     pub lsp_client: Option<lang::lsp::LspStdioClient>,
-    pub lsp_popup_completions: Vec<String>,
+    pub lsp_popup_completions: Vec<EditorCompletionItem>,
     pub lsp_popup_selected: usize,
     pub lsp_hover_tooltip: Option<String>,
+    pub lsp_hover_icon_svg: Option<String>,
+    pub editor_ghost_text: Option<String>,
+    pub editor_signature_help: Option<(String, String, usize)>,
+    pub editor_code_actions: Vec<vsix_ext::node_host::HostCodeAction>,
+    pub editor_ext_symbols: Vec<vsix_ext::node_host::HostDocumentSymbol>,
+    pub editor_hover_pending: Option<(usize, usize, std::time::Instant)>,
+    pub ai_ghost_gen: u64,
+    pub ai_ghost_last_edit: Option<std::time::Instant>,
+    pub ai_ghost_rx: Option<std::sync::mpsc::Receiver<(u64, String)>>,
+    pub ext_completion_triggers: Vec<String>,
+    pub ext_completion_req_seq: u64,
     pub dap_client: Option<vsix_ext::debugger::DapStdioClient>,
     pub ipc_rx: Option<std::sync::mpsc::Receiver<session_ipc::IpcCommand>>,
     pub _ipc_guard: Option<session_ipc::IpcServerGuard>,
@@ -814,6 +990,22 @@ pub struct NakrothRootWindow {
     pub output_selected_channel: String,
     pub explorer_clipboard_path: Option<PathBuf>,
     pub keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard,
+    pub expanded_tool_groups: std::collections::HashSet<String>,
+    /// v1.1.8 necoder parity: expanded long UserBubble indices, cross-block chat drag-select,
+    /// composer auto-scroll handle, exact painted terminal bounds, and terminal search navigation.
+    pub expanded_user_bubbles: std::collections::HashSet<usize>,
+    pub chat_selection: necoder_parity::ChatTranscriptSelection,
+    pub composer_input_scroll_handle: gpui::ScrollHandle,
+    pub primary_term_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub split_term_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub terminal_search_match_idx: usize,
+    pub pending_osc52_clipboard: Option<String>,
+    pub dev_runtime: dev_mode::DevRuntimeState,
+    /// Auto-dismiss timers for bottom-right floating notifications & status toasts.
+    pub settings_toast_shown: Option<(String, std::time::Instant)>,
+    pub update_toast_shown_at: Option<std::time::Instant>,
+    pub checkpoint_toast_shown: Option<(String, std::time::Instant)>,
+    pub chat_export_toast_shown: Option<(String, std::time::Instant)>,
 }
 
 impl Drop for NakrothRootWindow {
@@ -824,6 +1016,9 @@ impl Drop for NakrothRootWindow {
         }
         if let Some(mut spty) = self.split_interactive_pty.take() {
             spty.close();
+        }
+        for (_, mut fpty) in self.fleet_task_ptys.drain() {
+            fpty.close();
         }
         if let Some(srv) = self.collab_room_server.take() {
             srv.stop();
@@ -836,6 +1031,7 @@ impl Drop for NakrothRootWindow {
         self.persistent_claude_worker = None;
         self.persistent_agy_worker = None;
         self.persistent_protocol_worker = None;
+        self.node_ext_host = None;
         self.lsp_client = None;
         self.dap_client = None;
         if let Some(mut tunnel) = self.mobile_tunnel.take() {
@@ -1188,11 +1384,14 @@ impl NakrothRootWindow {
                 .map(|m| m.label.clone())
                 .unwrap_or_else(|| "Default (recommended)".to_string())
         };
+        initial_thread.meter.max_tokens =
+            acp_client::infer_context_window_for_model(&initial_thread.model_id);
         let mut initial_chat_thread = AgentThread::new("chat-1", "New chat", "Chat");
         initial_chat_thread.provider = initial_thread.provider.clone();
         initial_chat_thread.policy = initial_thread.policy;
         initial_chat_thread.effort_preset = initial_thread.effort_preset.clone();
         initial_chat_thread.model_id = initial_thread.model_id.clone();
+        initial_chat_thread.meter.max_tokens = initial_thread.meter.max_tokens;
         let mut rail_project_colors = std::collections::HashMap::new();
         rail_project_colors.insert(project_path.clone(), project_color);
         let initial_effort_level = claude_defaults.effort;
@@ -1659,6 +1858,17 @@ impl NakrothRootWindow {
             lsp_popup_completions: Vec::new(),
             lsp_popup_selected: 0,
             lsp_hover_tooltip: None,
+            lsp_hover_icon_svg: None,
+            editor_ghost_text: None,
+            editor_signature_help: None,
+            editor_code_actions: Vec::new(),
+            editor_ext_symbols: Vec::new(),
+            editor_hover_pending: None,
+            ai_ghost_gen: 0,
+            ai_ghost_last_edit: None,
+            ai_ghost_rx: None,
+            ext_completion_triggers: vec![".".into(), ":".into(), "-".into(), "<".into(), "/".into()],
+            ext_completion_req_seq: 0,
             dap_client: None,
             ipc_rx: None,
             _ipc_guard: None,
@@ -1719,7 +1929,26 @@ impl NakrothRootWindow {
             output_selected_channel: "Nakroth".to_string(),
             explorer_clipboard_path: None,
             keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard::default(),
+            expanded_tool_groups: std::collections::HashSet::new(),
+            expanded_user_bubbles: std::collections::HashSet::new(),
+            chat_selection: necoder_parity::ChatTranscriptSelection::new(),
+            composer_input_scroll_handle: gpui::ScrollHandle::new(),
+            primary_term_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            split_term_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            terminal_search_match_idx: 0,
+            pending_osc52_clipboard: None,
+            dev_runtime: dev_mode::DevRuntimeState::new(&root_path.to_string_lossy()),
+            settings_toast_shown: None,
+            update_toast_shown_at: None,
+            checkpoint_toast_shown: None,
+            chat_export_toast_shown: None,
         };
+        if std::env::var("NAKROTH_DEV")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            ws.settings.dev_mode = true;
+        }
         ws.mobile_vps_ssh_port_draft = ws.settings.mobile_vps_ssh_port.to_string();
         ws.active_thread.project_path = ws.project_path.clone();
         if let Some(first) = ws.ai_threads.first_mut() {
@@ -2698,6 +2927,86 @@ impl NakrothRootWindow {
                 }
                 vsix_ext::node_host::NodeHostEvent::TerminalCommand { name, text } => {
                     self.output_channels.push("Extensions", format!("[term:{name}] {text}"));
+                }
+                vsix_ext::node_host::NodeHostEvent::CompletionProviderRegistered { triggers } => {
+                    for trig in triggers {
+                        if !trig.is_empty() && !self.ext_completion_triggers.contains(&trig) {
+                            self.ext_completion_triggers.push(trig);
+                        }
+                    }
+                    self.output_channels.push(
+                        "Extensions",
+                        format!(
+                            "Registered completion provider (triggers: {:?})",
+                            self.ext_completion_triggers
+                        ),
+                    );
+                }
+                vsix_ext::node_host::NodeHostEvent::CompletionsResult { items, .. } => {
+                    if !items.is_empty() {
+                        let mut merged: Vec<EditorCompletionItem> = items
+                            .into_iter()
+                            .map(|it| EditorCompletionItem {
+                                label: it.label,
+                                insert_text: it.insert_text,
+                                detail: it.detail,
+                                documentation: it.documentation,
+                                icon_svg_path: it.icon_svg_path,
+                                kind: it.kind,
+                                source: "ext".to_string(),
+                                additional_edits: it.additional_edits,
+                            })
+                            .collect();
+                        let mut seen: std::collections::HashSet<String> = merged
+                            .iter()
+                            .map(|m| m.label.to_ascii_lowercase())
+                            .collect();
+                        for existing in std::mem::take(&mut self.lsp_popup_completions) {
+                            if seen.insert(existing.label.to_ascii_lowercase()) && merged.len() < 40 {
+                                merged.push(existing);
+                            }
+                        }
+                        self.lsp_popup_completions = merged;
+                        self.lsp_popup_selected = 0;
+                        self.recompute_editor_ghost_text();
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::HoverResult {
+                    contents,
+                    icon_svg_path,
+                    ..
+                } => {
+                    if !contents.trim().is_empty() || icon_svg_path.is_some() {
+                        self.lsp_hover_tooltip = Some(contents);
+                        self.lsp_hover_icon_svg = icon_svg_path;
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::InlineCompletionsResult { text, .. } => {
+                    if !text.is_empty() {
+                        self.editor_ghost_text = Some(text);
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::DefinitionResult { path, line, .. } => {
+                    let target = PathBuf::from(&path);
+                    if target.is_file() {
+                        self.open_path_in_editor(target, Some(line + 1));
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::SignatureHelpResult {
+                    label,
+                    documentation,
+                    active_parameter,
+                    ..
+                } => {
+                    if !label.trim().is_empty() {
+                        self.editor_signature_help = Some((label, documentation, active_parameter));
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::CodeActionsResult { actions, .. } => {
+                    self.editor_code_actions = actions;
+                }
+                vsix_ext::node_host::NodeHostEvent::DocumentSymbolsResult { symbols, .. } => {
+                    self.editor_ext_symbols = symbols;
                 }
                 vsix_ext::node_host::NodeHostEvent::Log { level, message } => {
                     self.output_channels
@@ -5696,9 +6005,84 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         } else {
             false
         };
+        let mut toast_changed = false;
         if let Some((_, ts)) = self.ai_done_toast {
-            if ts.elapsed().as_secs() >= 6 {
+            if ts.elapsed().as_millis() >= 4500 {
                 self.ai_done_toast = None;
+                toast_changed = true;
+            }
+        }
+        // Auto-dismiss bottom-right settings_status_toast after 4.5s (without touching any setter site)
+        if self.settings_status_toast.is_empty() {
+            self.settings_toast_shown = None;
+        } else {
+            let expired = match &self.settings_toast_shown {
+                Some((prev, ts)) if prev == &self.settings_status_toast => {
+                    ts.elapsed().as_millis() >= 4500
+                }
+                _ => {
+                    self.settings_toast_shown =
+                        Some((self.settings_status_toast.clone(), now));
+                    false
+                }
+            };
+            if expired {
+                self.settings_status_toast.clear();
+                self.settings_toast_shown = None;
+                toast_changed = true;
+            }
+        }
+        // Auto-dismiss floating update toast after 8s (Topbar "↓ Update" pill remains accessible)
+        if self.available_update.is_some() && !self.update_toast_dismissed && !self.update_changelog_open {
+            match self.update_toast_shown_at {
+                Some(ts) if ts.elapsed().as_secs() >= 8 => {
+                    self.update_toast_dismissed = true;
+                    self.update_toast_shown_at = None;
+                    toast_changed = true;
+                }
+                None => {
+                    self.update_toast_shown_at = Some(now);
+                }
+                _ => {}
+            }
+        } else {
+            self.update_toast_shown_at = None;
+        }
+        // Auto-dismiss checkpoint_toast (5s) and chat_export_toast (4.5s)
+        if self.checkpoint_toast.is_empty() {
+            self.checkpoint_toast_shown = None;
+        } else {
+            let expired = match &self.checkpoint_toast_shown {
+                Some((prev, ts)) if prev == &self.checkpoint_toast => {
+                    ts.elapsed().as_secs() >= 5
+                }
+                _ => {
+                    self.checkpoint_toast_shown = Some((self.checkpoint_toast.clone(), now));
+                    false
+                }
+            };
+            if expired {
+                self.checkpoint_toast.clear();
+                self.checkpoint_toast_shown = None;
+                toast_changed = true;
+            }
+        }
+        if self.chat_export_toast.is_empty() {
+            self.chat_export_toast_shown = None;
+        } else {
+            let expired = match &self.chat_export_toast_shown {
+                Some((prev, ts)) if prev == &self.chat_export_toast => {
+                    ts.elapsed().as_millis() >= 4500
+                }
+                _ => {
+                    self.chat_export_toast_shown = Some((self.chat_export_toast.clone(), now));
+                    false
+                }
+            };
+            if expired {
+                self.chat_export_toast.clear();
+                self.chat_export_toast_shown = None;
+                toast_changed = true;
             }
         }
         if self.settings.auto_save_delay_ms > 0 {
@@ -5717,6 +6101,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         let ext_changed = self.poll_node_ext_host();
+        let fim_hover_changed = self.poll_ai_fim_ghost_and_hover();
         let term_changed = self.poll_streaming_terminal();
         let live_subsystems = self.poll_live_workers_and_relays();
         let caret_toggled = self.window_is_focused
@@ -5728,9 +6113,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             || bg_moved
             || (self.mascot_agent_running && self.mascot_idle_tick_div % 2 == 0)
             || ext_changed
+            || fim_hover_changed
             || term_changed
             || live_subsystems
             || caret_toggled
+            || toast_changed
     }
 
     /// Adaptive ticker interval: 33ms (~30 FPS) when animating/streaming, 65ms when mascot/BG
@@ -6260,11 +6647,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let (desired_pty_cols, desired_pty_rows) = self.compute_terminal_grid_size();
         let mut pty_dirty = false;
         let mut pty_done = false;
+        let mut osc52_clip: Option<String> = None;
         if let Some(pty) = &mut self.interactive_pty {
             if can_resize_pty {
                 pty.resize(desired_pty_cols, desired_pty_rows);
             }
             pty_dirty = pty.poll_bytes();
+            if let Some(txt) = pty.take_osc52_clipboard() {
+                osc52_clip = Some(txt);
+            }
             if !pty.is_running() {
                 pty_done = true;
             }
@@ -6277,8 +6668,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             if spty.poll_bytes() {
                 pty_dirty = true;
             }
+            if let Some(txt) = spty.take_osc52_clipboard() {
+                osc52_clip = Some(txt);
+            }
             if !spty.is_running() {
                 spty_done = true;
+            }
+        }
+        if let Some(clip_txt) = osc52_clip {
+            if !clip_txt.is_empty() {
+                self.pending_osc52_clipboard = Some(clip_txt);
+                changed = true;
             }
         }
         if pty_dirty {
@@ -6295,6 +6695,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         // 2b. Single-Instance IPC Commands (nk <file:line:col>, --diff)
+        if self.poll_dev_mode() {
+            changed = true;
+        }
         let mut pending_ipc = Vec::new();
         if let Some(rx) = &self.ipc_rx {
             while let Ok(cmd) = rx.try_recv() {
@@ -6512,8 +6915,29 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     }
                     lang::lsp::LspEvent::Completions(list) => {
                         if !list.is_empty() {
-                            self.lsp_popup_completions = list.clone();
+                            let mut merged: Vec<EditorCompletionItem> = list
+                                .iter()
+                                .map(|s| EditorCompletionItem {
+                                    label: s.clone(),
+                                    insert_text: s.clone(),
+                                    detail: "LSP".to_string(),
+                                    documentation: String::new(),
+                                    icon_svg_path: None,
+                                    kind: "LSP".to_string(),
+                                    source: "lsp".to_string(),
+                                    additional_edits: Vec::new(),
+                                })
+                                .collect();
+                            let mut seen: std::collections::HashSet<String> =
+                                merged.iter().map(|m| m.label.to_ascii_lowercase()).collect();
+                            for existing in std::mem::take(&mut self.lsp_popup_completions) {
+                                if seen.insert(existing.label.to_ascii_lowercase()) && merged.len() < 40 {
+                                    merged.push(existing);
+                                }
+                            }
+                            self.lsp_popup_completions = merged;
                             self.lsp_popup_selected = 0;
+                            self.recompute_editor_ghost_text();
                         }
                         self.output_channels.push("LSP", format!("Completions: {}", list.join(", ")));
                     }
@@ -6676,16 +7100,19 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             .terminal_running_pid
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         if pid != 0 {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = hidden_command("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .output();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-            }
+            let pid_str = pid.to_string();
+            std::thread::spawn(move || {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = hidden_command("taskkill")
+                        .args(["/F", "/T", "/PID", &pid_str])
+                        .output();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = Command::new("kill").args(["-9", &pid_str]).output();
+                }
+            });
             self.terminal_lines
                 .push(format!("^C [killed process PID {pid}]"));
             self.terminal_stream_rx = None;
@@ -7048,6 +7475,202 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.voice_pack = VoicePack::NakrothExecutioner;
         self.terminal_shell_profile = self.settings.terminal_default_shell.clone();
         self.settings_status_toast = "Settings reset to defaults.".to_string();
+    }
+
+    /// Dev Mode (0ms, ZERO restart): hot-reloads settings, theme, locale, project rules,
+    /// extensions, global skills, and MCP server list straight into live memory.
+    pub fn dev_reload_runtime_now(&mut self) {
+        let keep_dev = self.settings.dev_mode;
+        if let Ok(mut fresh) = NakrothSettings::load_from(&paths::settings_file()) {
+            if keep_dev {
+                fresh.dev_mode = true;
+            }
+            self.settings = fresh;
+        }
+        self.themes.switch(&self.settings.theme);
+        self.theme = self.themes.active().clone();
+        i18n::set_locale(i18n::Locale::from_code(&self.settings.locale));
+        let root_path = PathBuf::from(&self.project_path);
+        self.project_settings = settings_core::NakrothProjectSettings::load_for_workspace(&root_path);
+        self.project_rules_text = settings_core::NakrothProjectSettings::load_rules_for_workspace(&root_path);
+        self.installed_extensions = scan_installed_extensions();
+        self.discovered_mcp_servers = scan_discovered_mcp_servers(&root_path);
+        let (skills, total) = scan_global_agent_skills(&root_path, 5000);
+        self.discovered_global_skills = skills;
+        self.discovered_global_skills_total = total;
+        self.loaded_skills = discover_skills_in_dirs(&[
+            root_path.join(".nakroth").join("skills"),
+            root_path.join(".agents").join("skills"),
+            paths::app_data_dir().join("skills"),
+        ])
+        .unwrap_or_default();
+        self.dev_runtime.last_settings_mtime = dev_mode::file_mtime(&paths::settings_file());
+        self.dev_runtime.last_project_settings_mtime =
+            dev_mode::file_mtime(&root_path.join(".nakroth").join("settings.json"));
+        self.dev_runtime.last_rules_mtime =
+            dev_mode::file_mtime(&root_path.join(".nakroth").join("rules.md"));
+        self.dev_runtime.last_ext_mtime = dev_mode::file_mtime(&paths::vscode_extensions_dir());
+        self.dev_runtime.runtime_reload_count = self.dev_runtime.runtime_reload_count.saturating_add(1);
+        self.dev_runtime.last_reload_label = format!(
+            "Live reloaded #{} (0ms, no restart)",
+            self.dev_runtime.runtime_reload_count
+        );
+        self.ai_done_toast = Some((
+            format!("DEV · Reloaded #{} (no restart)", self.dev_runtime.runtime_reload_count),
+            std::time::Instant::now(),
+        ));
+        self.settings_status_toast = self.dev_runtime.last_reload_label.clone();
+    }
+
+    /// Dev Mode: compiles Nakroth on a background thread without freezing the UI,
+    /// then stages `target/dev/nakroth-next.exe` for seamless state-preserving hot-swap.
+    pub fn start_dev_rebuild(&mut self, release: bool) {
+        if self.dev_runtime.build_in_progress {
+            return;
+        }
+        let Some(src_dir) =
+            dev_mode::detect_dev_source_dir(&self.settings.dev_source_dir, &self.project_path)
+        else {
+            self.dev_runtime.build_status =
+                "Source repo not found (open D:\\Nakroth\\App)".to_string();
+            return;
+        };
+        self.dev_runtime.build_in_progress = true;
+        self.dev_runtime.build_status = if release {
+            "Building release binary in background…".to_string()
+        } else {
+            "Building fast dev binary in background…".to_string()
+        };
+        self.dev_runtime.build_rx = Some(dev_mode::spawn_background_cargo_build(src_dir, release));
+    }
+
+    /// Dev Mode: persists the complete live session (tabs, AI chats, drafts, docks),
+    /// launches the freshly built binary from `%LOCALAPPDATA%/Nakroth/dev-bin/`, and exits cleanly.
+    pub fn trigger_dev_hot_swap(&mut self) {
+        let Some(new_bin) = self.dev_runtime.pending_swap_binary.clone() else {
+            return;
+        };
+        let src_dir =
+            dev_mode::detect_dev_source_dir(&self.settings.dev_source_dir, &self.project_path);
+        self.persist_session_snapshot(None);
+        match dev_mode::spawn_hot_swap_relaunch(&new_bin, &self.project_path, src_dir.as_deref()) {
+            Ok(_) => {
+                // Clean up child processes before fast exit so no orphan PTY/workers linger
+                if let Some(mut pty) = self.interactive_pty.take() {
+                    pty.close();
+                }
+                if let Some(mut spty) = self.split_interactive_pty.take() {
+                    spty.close();
+                }
+                for (_, mut fpty) in self.fleet_task_ptys.drain() {
+                    fpty.close();
+                }
+                self.persistent_claude_worker = None;
+                self.persistent_agy_worker = None;
+                self.persistent_protocol_worker = None;
+                self.node_ext_host = None;
+                std::process::exit(0);
+            }
+            Err(err) => {
+                self.dev_runtime.build_status = format!("Hot-swap error: {err}");
+                self.dev_runtime.pending_swap_binary = None;
+            }
+        }
+    }
+
+    /// Polls Dev Mode live runtime file watchers, background builds, and staged hot-swap binaries.
+    pub fn poll_dev_mode(&mut self) -> bool {
+        if !self.settings.dev_mode {
+            return false;
+        }
+        let mut dirty = false;
+
+        // 1. Check background cargo build completion
+        let build_result = self
+            .dev_runtime
+            .build_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = build_result {
+            self.dev_runtime.build_in_progress = false;
+            self.dev_runtime.build_rx = None;
+            dirty = true;
+            match res {
+                Ok(staged_path) => {
+                    self.dev_runtime.pending_swap_binary = Some(staged_path);
+                    self.dev_runtime.build_status = "New build ready for hot-swap!".to_string();
+                    if self.settings.dev_auto_hot_swap && !self.mascot_agent_running {
+                        self.trigger_dev_hot_swap();
+                    }
+                }
+                Err(err) => {
+                    self.dev_runtime.build_status = format!("Build failed: {err}");
+                    self.ai_done_toast =
+                        Some((format!("DEV · Build failed: {err}"), std::time::Instant::now()));
+                }
+            }
+        }
+
+        // Throttle filesystem polling to every 750ms
+        if self.dev_runtime.last_poll.elapsed() < std::time::Duration::from_millis(750) {
+            return dirty;
+        }
+        self.dev_runtime.last_poll = std::time::Instant::now();
+
+        // 2. Zero-restart live runtime file watch (settings, rules, extensions)
+        if self.settings.dev_live_runtime_reload {
+            let root = PathBuf::from(&self.project_path);
+            let s_mt = dev_mode::file_mtime(&paths::settings_file());
+            let ps_mt = dev_mode::file_mtime(&root.join(".nakroth").join("settings.json"));
+            let r_mt = dev_mode::file_mtime(&root.join(".nakroth").join("rules.md"));
+            let e_mt = dev_mode::file_mtime(&paths::vscode_extensions_dir());
+            if s_mt != self.dev_runtime.last_settings_mtime
+                || ps_mt != self.dev_runtime.last_project_settings_mtime
+                || r_mt != self.dev_runtime.last_rules_mtime
+                || e_mt != self.dev_runtime.last_ext_mtime
+            {
+                self.dev_reload_runtime_now();
+                dirty = true;
+            }
+        }
+
+        // 3. Watch for external newly compiled binaries (`scripts/dev-watch.ps1` or `cargo build`)
+        if self.dev_runtime.pending_swap_binary.is_none() && !self.dev_runtime.build_in_progress {
+            if let Some(src_dir) =
+                dev_mode::detect_dev_source_dir(&self.settings.dev_source_dir, &self.project_path)
+            {
+                let cur_exe = std::env::current_exe().ok();
+                if let Some((cand, mt, len)) = dev_mode::find_newer_binary(
+                    &src_dir,
+                    cur_exe.as_deref(),
+                    self.dev_runtime.launch_exe_mtime,
+                ) {
+                    let ready = match &self.dev_runtime.seen_candidate {
+                        Some((p, prev_mt, prev_len, first_seen))
+                            if *p == cand && *prev_mt == mt && *prev_len == len =>
+                        {
+                            first_seen.elapsed() >= std::time::Duration::from_millis(600)
+                        }
+                        _ => {
+                            self.dev_runtime.seen_candidate =
+                                Some((cand.clone(), mt, len, std::time::Instant::now()));
+                            false
+                        }
+                    };
+                    if ready {
+                        self.dev_runtime.pending_swap_binary = Some(cand);
+                        self.dev_runtime.build_status =
+                            "Detected fresh Nakroth binary — ready to hot-swap".to_string();
+                        dirty = true;
+                        if self.settings.dev_auto_hot_swap && !self.mascot_agent_running {
+                            self.trigger_dev_hot_swap();
+                        }
+                    }
+                }
+            }
+        }
+
+        dirty
     }
 
     pub fn set_animated_scene(&mut self, kind: AnimatedSceneKind) {
@@ -7930,21 +8553,19 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             )
                         })
                         .await;
-                    let _ = cx.update(|cx| {
-                        let _ = this.update(cx, |ws, _cx| {
-                            ws.prewarm_in_flight = false;
-                            if let Ok(mut worker) = res {
-                                if !ws.mascot_agent_running
-                                    && ws.current_thread().provider == AgentProviderKind::ClaudeCodeCli
-                                    && ws.persistent_claude_worker.is_none()
-                                {
-                                    ws.persistent_claude_worker = Some(worker);
-                                    ws.persistent_claude_meta = Some(meta_key);
-                                } else {
-                                    worker.kill();
-                                }
+                    let _ = this.update(cx, |ws, _cx| {
+                        ws.prewarm_in_flight = false;
+                        if let Ok(mut worker) = res {
+                            if !ws.mascot_agent_running
+                                && ws.current_thread().provider == AgentProviderKind::ClaudeCodeCli
+                                && ws.persistent_claude_worker.is_none()
+                            {
+                                ws.persistent_claude_worker = Some(worker);
+                                ws.persistent_claude_meta = Some(meta_key);
+                            } else {
+                                worker.kill();
                             }
-                        });
+                        }
                     });
                 })
                 .detach();
@@ -7987,21 +8608,19 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             )
                         })
                         .await;
-                    let _ = cx.update(|cx| {
-                        let _ = this.update(cx, |ws, _cx| {
-                            ws.prewarm_in_flight = false;
-                            if let Ok(mut worker) = res {
-                                if !ws.mascot_agent_running
-                                    && ws.current_thread().provider == AgentProviderKind::AntigravityCli
-                                    && ws.persistent_agy_worker.is_none()
-                                {
-                                    ws.persistent_agy_worker = Some(worker);
-                                    ws.persistent_agy_meta = Some(meta_key);
-                                } else {
-                                    worker.kill();
-                                }
+                    let _ = this.update(cx, |ws, _cx| {
+                        ws.prewarm_in_flight = false;
+                        if let Ok(mut worker) = res {
+                            if !ws.mascot_agent_running
+                                && ws.current_thread().provider == AgentProviderKind::AntigravityCli
+                                && ws.persistent_agy_worker.is_none()
+                            {
+                                ws.persistent_agy_worker = Some(worker);
+                                ws.persistent_agy_meta = Some(meta_key);
+                            } else {
+                                worker.kill();
                             }
-                        });
+                        }
                     });
                 })
                 .detach();
@@ -8080,19 +8699,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             worker.warm_up_persistent().map(|_| worker)
                         })
                         .await;
-                    let _ = cx.update(|cx| {
-                        let _ = this.update(cx, |ws, _cx| {
-                            ws.prewarm_in_flight = false;
-                            if let Ok(worker) = res {
-                                if !ws.mascot_agent_running
-                                    && ws.current_thread().provider == target_provider
-                                    && ws.persistent_protocol_meta.as_ref() != Some(&meta_key)
-                                {
-                                    ws.persistent_protocol_worker = Some(worker);
-                                    ws.persistent_protocol_meta = Some(meta_key);
-                                }
+                    let _ = this.update(cx, |ws, _cx| {
+                        ws.prewarm_in_flight = false;
+                        if let Ok(worker) = res {
+                            if !ws.mascot_agent_running
+                                && ws.current_thread().provider == target_provider
+                                && ws.persistent_protocol_meta.as_ref() != Some(&meta_key)
+                            {
+                                ws.persistent_protocol_worker = Some(worker);
+                                ws.persistent_protocol_meta = Some(meta_key);
                             }
-                        });
+                        }
                     });
                 })
                 .detach();
@@ -8103,6 +8720,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn select_synced_model(&mut self, label: &str) {
         self.current_thread_mut().model_id = label.to_string();
+        self.current_thread_mut().meter.max_tokens =
+            acp_client::infer_context_window_for_model(label);
         self.composer_popup = None;
         self.model_picker_search.clear();
         self.input_target = InputTarget::AiComposer;
@@ -8933,6 +9552,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn refresh_git_state(&mut self) {
         let root = PathBuf::from(&self.project_path);
         self.git_branch = detect_git_branch(&root);
+        if !self.git_branch.is_empty() {
+            self.fleet.integration_branch = self.git_branch.clone();
+        }
         self.status.git_branch = self.git_branch.clone();
         self.git_changes = git_status_porcelain(&root).unwrap_or_default();
         self.status.dirty_count = self.git_changes.len();
@@ -10668,24 +11290,22 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let res = bg
                 .spawn(async move { collab_relay::CloudflaredTunnel::start(port) })
                 .await;
-            let _ = cx.update(|cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match res {
-                        Ok(tunnel) => {
-                            let full_url = format!("{}/?token={token}", tunnel.public_url.trim_end_matches('/'));
-                            if let Some(sess) = &mut ws.mobile_relay {
-                                sess.public_url = Some(full_url.clone());
-                            }
-                            ws.mobile_tunnel = Some(tunnel);
-                            ws.sync_mobile_relay_snapshot();
-                            ws.settings_status_toast = format!("4G/5G Tunnel active: {full_url}");
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(tunnel) => {
+                        let full_url = format!("{}/?token={token}", tunnel.public_url.trim_end_matches('/'));
+                        if let Some(sess) = &mut ws.mobile_relay {
+                            sess.public_url = Some(full_url.clone());
                         }
-                        Err(err) => {
-                            ws.settings_status_toast = format!("Tunnel unavailable: {err}");
-                        }
+                        ws.mobile_tunnel = Some(tunnel);
+                        ws.sync_mobile_relay_snapshot();
+                        ws.settings_status_toast = format!("4G/5G Tunnel active: {full_url}");
                     }
-                    cx.notify();
-                });
+                    Err(err) => {
+                        ws.settings_status_toast = format!("Tunnel unavailable: {err}");
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -10757,27 +11377,25 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     )
                 })
                 .await;
-            let _ = cx.update(|cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match res {
-                        Ok(tunnel) => {
-                            let full_url = format!(
-                                "{}/?token={token}",
-                                tunnel.public_url.trim_end_matches('/')
-                            );
-                            if let Some(sess) = &mut ws.mobile_relay {
-                                sess.public_url = Some(full_url.clone());
-                            }
-                            ws.mobile_vps_tunnel = Some(tunnel);
-                            ws.sync_mobile_relay_snapshot();
-                            ws.settings_status_toast = format!("VPS Relay live: {full_url}");
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(tunnel) => {
+                        let full_url = format!(
+                            "{}/?token={token}",
+                            tunnel.public_url.trim_end_matches('/')
+                        );
+                        if let Some(sess) = &mut ws.mobile_relay {
+                            sess.public_url = Some(full_url.clone());
                         }
-                        Err(err) => {
-                            ws.settings_status_toast = err;
-                        }
+                        ws.mobile_vps_tunnel = Some(tunnel);
+                        ws.sync_mobile_relay_snapshot();
+                        ws.settings_status_toast = format!("VPS Relay live: {full_url}");
                     }
-                    cx.notify();
-                });
+                    Err(err) => {
+                        ws.settings_status_toast = err;
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -10800,20 +11418,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     collab_relay::VpsRelayTunnel::test_ssh_connection(&ssh_target, ssh_port)
                 })
                 .await;
-            let _ = cx.update(|cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match res {
-                        Ok(ok_msg) => {
-                            ws.vps_test_status = Some(ok_msg.clone());
-                            ws.settings_status_toast = ok_msg;
-                        }
-                        Err(err) => {
-                            ws.vps_test_status = Some(err.clone());
-                            ws.settings_status_toast = err;
-                        }
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(ok_msg) => {
+                        ws.vps_test_status = Some(ok_msg.clone());
+                        ws.settings_status_toast = ok_msg;
                     }
-                    cx.notify();
-                });
+                    Err(err) => {
+                        ws.vps_test_status = Some(err.clone());
+                        ws.settings_status_toast = err;
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -11015,41 +11631,567 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
-    pub fn trigger_lsp_completions(&mut self) {
-        let Some(idx) = self.active_tab_idx else { return };
-        let Some(tab) = self.open_tabs.get(idx) else { return };
-        let OpenDocumentKind::Code(ed) = &tab.kind else { return };
+    pub fn clear_editor_completions(&mut self) {
+        self.lsp_popup_completions.clear();
+        self.lsp_popup_selected = 0;
+        self.lsp_hover_tooltip = None;
+        self.lsp_hover_icon_svg = None;
+        self.editor_ghost_text = None;
+        self.editor_signature_help = None;
+        self.editor_code_actions.clear();
+    }
+
+    pub fn trigger_editor_signature_help(&mut self) {
+        let Some((tab_path, ext, _, pt, full_text)) = self.active_editor_word_prefix() else {
+            return;
+        };
+        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
+            self.ensure_lazy_node_ext_host();
+        }
+        if let Some(host) = &self.node_ext_host {
+            let lang_id = self
+                .vsix_runtime
+                .language_for_ext(&ext)
+                .unwrap_or(ext.as_str());
+            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+            let req_id = format!("sig-{}", self.ext_completion_req_seq);
+            host.request_signature_help(&req_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
+        }
+    }
+
+    pub fn trigger_editor_code_actions(&mut self) {
+        let Some((tab_path, ext, _, pt, full_text)) = self.active_editor_word_prefix() else {
+            return;
+        };
+        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
+            self.ensure_lazy_node_ext_host();
+        }
+        if let Some(host) = &self.node_ext_host {
+            let lang_id = self
+                .vsix_runtime
+                .language_for_ext(&ext)
+                .unwrap_or(ext.as_str());
+            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+            let req_id = format!("act-{}", self.ext_completion_req_seq);
+            host.request_code_actions(&req_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
+        }
+    }
+
+    pub fn apply_editor_code_action(&mut self, action: &vsix_ext::node_host::HostCodeAction) {
+        for e in &action.edits {
+            let target_p = PathBuf::from(&e.path);
+            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.path == target_p) {
+                if let OpenDocumentKind::Code(ev_state) = &mut tab.kind {
+                    let start_b = ev_state.buffer.point_to_byte(editor_core::Point {
+                        row: e.start_line.min(ev_state.buffer.len_lines().saturating_sub(1)),
+                        column: e.start_char,
+                    });
+                    let end_b = ev_state.buffer.point_to_byte(editor_core::Point {
+                        row: e.end_line.min(ev_state.buffer.len_lines().saturating_sub(1)),
+                        column: e.end_char,
+                    });
+                    let range = start_b.min(end_b)..start_b.max(end_b);
+                    let before = ev_state.selections.clone();
+                    if ev_state.buffer.apply_edits(
+                        vec![TextEdit {
+                            range,
+                            new_text: e.new_text.clone(),
+                        }],
+                        before.clone(),
+                        before,
+                        false,
+                    ) {
+                        tab.is_dirty = true;
+                    }
+                }
+            }
+        }
+        if !action.command.trim().is_empty() {
+            self.execute_extension_command(&action.command);
+        }
+        self.editor_code_actions.clear();
+    }
+
+    pub fn trigger_lsp_hover_at_pos(&mut self, row: usize, col: usize) {
+        let Some(idx) = self.active_tab_idx else { return; };
+        let Some((path, full_text)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
+            OpenDocumentKind::Code(ed) => Some((
+                t.path.clone(),
+                ed.buffer.slice_bytes(0..ed.buffer.len_bytes()),
+            )),
+            _ => None,
+        }) else {
+            return;
+        };
+        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
+            self.ensure_lazy_node_ext_host();
+        }
+        if let Some(host) = &self.node_ext_host {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let lang_id = self
+                .vsix_runtime
+                .language_for_ext(&ext)
+                .unwrap_or(ext.as_str());
+            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+            let req_id = format!("hov-{}", self.ext_completion_req_seq);
+            host.request_hover(&req_id, &path, lang_id, &full_text, row, col);
+        }
+        if let Some(lsp) = self.lsp_client.as_mut() {
+            let uri = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
+            let _ = lsp.request_hover(&uri, row as u32, col as u32);
+        }
+    }
+
+    /// Polls automatic mouse hover dwell (380ms) and debounced AI FIM Ghost Text (450ms pause).
+    pub fn poll_ai_fim_ghost_and_hover(&mut self) -> bool {
+        let mut changed = false;
+
+        // 1. Automatic mouse hover dwell on code lines
+        if let Some((h_row, h_col, started)) = self.editor_hover_pending {
+            if started.elapsed().as_millis() >= 380 {
+                self.editor_hover_pending = None;
+                self.trigger_lsp_hover_at_pos(h_row, h_col);
+                changed = true;
+            }
+        }
+
+        // 2. Receive completed AI FIM Ghost Text from background thread
+        if let Some(rx) = &self.ai_ghost_rx {
+            match rx.try_recv() {
+                Ok((gen, suggestion)) => {
+                    self.ai_ghost_rx = None;
+                    if gen == self.ai_ghost_gen
+                        && self.input_target == InputTarget::Editor
+                        && self.lsp_popup_completions.is_empty()
+                        && !suggestion.is_empty()
+                    {
+                        self.editor_ghost_text = Some(suggestion);
+                        changed = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ai_ghost_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 3. Debounced AI FIM Ghost Text dispatch (~450ms after typing pause when a BYOK connection exists)
+        if let Some(last_edit) = self.ai_ghost_last_edit {
+            if last_edit.elapsed().as_millis() >= 450 {
+                self.ai_ghost_last_edit = None;
+                if self.input_target == InputTarget::Editor
+                    && self.lsp_popup_completions.is_empty()
+                    && self.ai_ghost_rx.is_none()
+                    && !self.settings.saved_connections.is_empty()
+                {
+                    if let Some((tab_path, ext, _, pt, _)) = self.active_editor_word_prefix() {
+                        if let Some(OpenTab {
+                            kind: OpenDocumentKind::Code(ed),
+                            ..
+                        }) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i))
+                        {
+                            let line_txt = ed.buffer.line_text(pt.row);
+                            if line_txt.trim().len() >= 2 {
+                                let start_r = pt.row.saturating_sub(30);
+                                let end_r = (pt.row + 12).min(ed.buffer.len_lines());
+                                let mut prefix_ctx = String::new();
+                                for r in start_r..pt.row {
+                                    prefix_ctx.push_str(&ed.buffer.line_text(r));
+                                    prefix_ctx.push('\n');
+                                }
+                                let mut col_b = pt.column.min(line_txt.len());
+                                while col_b > 0 && !line_txt.is_char_boundary(col_b) {
+                                    col_b -= 1;
+                                }
+                                prefix_ctx.push_str(&line_txt[..col_b]);
+                                let mut suffix_ctx = line_txt[col_b..].to_string();
+                                for r in (pt.row + 1)..end_r {
+                                    suffix_ctx.push('\n');
+                                    suffix_ctx.push_str(&ed.buffer.line_text(r));
+                                }
+                                let conn = self.settings.saved_connections[0].clone();
+                                let api_key = self
+                                    .secret_box
+                                    .get(&conn.id)
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default();
+                                let mdl = conn
+                                    .fetched_models
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| "gpt-4o-mini".to_string());
+                                let fname = tab_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("file")
+                                    .to_string();
+                                let gen = self.ai_ghost_gen;
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.ai_ghost_rx = Some(rx);
+                                std::thread::spawn(move || {
+                                    let base = conn.base_url.trim().trim_end_matches('/');
+                                    if base.is_empty() {
+                                        return;
+                                    }
+                                    let prompt = format!(
+                                        "You are an inline code autocomplete engine (Fill-in-the-Middle) for `{fname}` (.{ext}).\n\
+                                         Return ONLY the raw code continuation to insert at <CURSOR> (max 3 short lines, no markdown fences, no commentary, do not repeat text before <CURSOR>).\n\n\
+                                         <PREFIX>\n{prefix_ctx}<CURSOR>{suffix_ctx}\n</SUFFIX>"
+                                    );
+                                    let fmt_low = conn.api_format.to_ascii_lowercase();
+                                    let (url, body_json, mode) = if fmt_low.contains("anthropic") {
+                                        let ep = if base.ends_with("/messages") { base.to_string() } else { format!("{base}/messages") };
+                                        let body = serde_json::json!({
+                                            "model": mdl,
+                                            "max_tokens": 96,
+                                            "temperature": 0.1,
+                                            "messages": [{"role": "user", "content": prompt}]
+                                        });
+                                        (ep, body.to_string(), "anthropic")
+                                    } else if fmt_low.contains("gemini") {
+                                        let ep = format!("{base}/models/{mdl}:generateContent?key={api_key}");
+                                        let body = serde_json::json!({
+                                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                                            "generationConfig": {"maxOutputTokens": 96, "temperature": 0.1}
+                                        });
+                                        (ep, body.to_string(), "gemini")
+                                    } else {
+                                        let ep = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+                                        let body = serde_json::json!({
+                                            "model": mdl,
+                                            "max_tokens": 96,
+                                            "temperature": 0.1,
+                                            "messages": [{"role": "user", "content": prompt}]
+                                        });
+                                        (ep, body.to_string(), "openai")
+                                    };
+                                    #[cfg(windows)]
+                                    let mut c = hidden_command("curl.exe");
+                                    #[cfg(not(windows))]
+                                    let mut c = hidden_command("curl");
+                                    c.args(["-sS", "--max-time", "7", "-X", "POST", &url, "-H", "Content-Type: application/json"]);
+                                    if mode == "anthropic" {
+                                        if !api_key.is_empty() {
+                                            c.args(["-H", &format!("x-api-key: {api_key}"), "-H", "anthropic-version: 2023-06-01"]);
+                                        }
+                                    } else if mode != "gemini" && !api_key.is_empty() {
+                                        c.args(["-H", &format!("Authorization: Bearer {api_key}")]);
+                                    }
+                                    c.args(["-d", &body_json]);
+                                    if let Ok(out) = c.output() {
+                                        let raw = String::from_utf8_lossy(&out.stdout);
+                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+                                            let txt = match mode {
+                                                "anthropic" => val.pointer("/content/0/text").and_then(|v| v.as_str()).unwrap_or(""),
+                                                "gemini" => val.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()).unwrap_or(""),
+                                                _ => val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
+                                            };
+                                            let cleaned = txt
+                                                .trim_matches('\r')
+                                                .trim_start_matches("```")
+                                                .lines()
+                                                .filter(|l| !l.trim_start().starts_with("```"))
+                                                .take(3)
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            if !cleaned.trim().is_empty() && cleaned.len() <= 240 {
+                                                let _ = tx.send((gen, cleaned));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+
+    pub fn active_editor_word_prefix(&self) -> Option<(PathBuf, String, String, editor_core::Point, String)> {
+        let idx = self.active_tab_idx?;
+        let tab = self.open_tabs.get(idx)?;
+        let OpenDocumentKind::Code(ed) = &tab.kind else { return None; };
         let pt = ed.active_point();
         let line = ed.buffer.line_text(pt.row);
-        let before = &line[..pt.column.min(line.len())];
+        let mut col = pt.column.min(line.len());
+        while col > 0 && !line.is_char_boundary(col) {
+            col -= 1;
+        }
+        let before = &line[..col];
         let prefix: String = before
             .chars()
             .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect::<String>()
-            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '#' || *c == '.')
+            .collect::<Vec<_>>()
+            .into_iter()
             .rev()
             .collect();
+        let ext = tab
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let full_text = ed.buffer.slice_bytes(0..ed.buffer.len_bytes());
+        Some((tab.path.clone(), ext, prefix, pt, full_text))
+    }
+
+    pub fn recompute_editor_ghost_text(&mut self) {
+        let Some((_, _, prefix, _, _)) = self.active_editor_word_prefix() else {
+            self.editor_ghost_text = None;
+            return;
+        };
+        if prefix.is_empty() {
+            self.editor_ghost_text = None;
+            return;
+        }
+        let Some(item) = self
+            .lsp_popup_completions
+            .get(self.lsp_popup_selected)
+            .or_else(|| self.lsp_popup_completions.first())
+        else {
+            self.editor_ghost_text = None;
+            return;
+        };
+        let candidate_full = if item.insert_text.is_empty() {
+            item.label.as_str()
+        } else {
+            item.insert_text.as_str()
+        };
+        let first_line = candidate_full.lines().next().unwrap_or(candidate_full);
+        let p_low = prefix.to_ascii_lowercase();
+        let c_low = first_line.to_ascii_lowercase();
+        if c_low.starts_with(&p_low) && first_line.len() > prefix.len() {
+            let suffix = first_line[prefix.len()..].to_string();
+            self.editor_ghost_text = if suffix.is_empty() { None } else { Some(suffix) };
+        } else if let Some(pos) = c_low.find(&p_low) {
+            let after_idx = pos + prefix.len();
+            if after_idx < first_line.len() && first_line.is_char_boundary(after_idx) {
+                let suffix = first_line[after_idx..].to_string();
+                self.editor_ghost_text = if suffix.is_empty() { None } else { Some(suffix) };
+            } else {
+                self.editor_ghost_text = None;
+            }
+        } else {
+            self.editor_ghost_text = None;
+        }
+    }
+
+    pub fn accept_editor_ghost_text(&mut self) -> bool {
+        if let Some(chosen) = self
+            .lsp_popup_completions
+            .get(self.lsp_popup_selected)
+            .cloned()
+        {
+            self.insert_lsp_completion(&chosen);
+            return true;
+        }
+        let Some(ghost) = self.editor_ghost_text.take() else {
+            return false;
+        };
+        if ghost.is_empty() {
+            return false;
+        }
+        let Some(idx) = self.active_tab_idx else { return false; };
+        let Some(OpenTab {
+            kind: OpenDocumentKind::Code(ed),
+            is_dirty,
+            ..
+        }) = self.open_tabs.get_mut(idx)
+        else {
+            return false;
+        };
+        let head = ed.selections.first().map(|s| s.head).unwrap_or(0);
+        let prev_sel = ed.selections.clone();
+        let after = vec![Selection::caret(head + ghost.len())];
+        if ed.buffer.apply_edits(
+            vec![TextEdit {
+                range: head..head,
+                new_text: ghost,
+            }],
+            prev_sel,
+            after.clone(),
+            false,
+        ) {
+            ed.selections = after;
+            *is_dirty = true;
+            self.clear_editor_completions();
+            return true;
+        }
+        false
+    }
+
+    pub fn refresh_editor_completions_and_ghost(&mut self, typed_char: Option<&str>) {
+        let Some((tab_path, ext, prefix, pt, full_text)) = self.active_editor_word_prefix() else {
+            self.clear_editor_completions();
+            return;
+        };
+        let is_trigger = typed_char.is_some_and(|ch| {
+            self.ext_completion_triggers.iter().any(|t| t == ch)
+                || matches!(ch, "." | ":" | "-" | "<" | "/")
+        });
+        let explicit_invoke = typed_char.is_none();
+        if !explicit_invoke && !is_trigger && prefix.len() < 2 {
+            self.clear_editor_completions();
+            return;
+        }
+
+        // Ensure Node Extension Host is alive if user has installed JS extensions (e.g., Janne252.fontawesome-autocomplete)
+        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
+            self.ensure_lazy_node_ext_host();
+        }
+
+        // 1. Async query to VS Code Node Extension Host (Font Awesome, JS language providers, inline providers)
+        if let Some(host) = &self.node_ext_host {
+            let lang_id = self
+                .vsix_runtime
+                .language_for_ext(&ext)
+                .unwrap_or(ext.as_str());
+            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+            let req_id = format!("cmp-{}", self.ext_completion_req_seq);
+            host.request_completions(
+                &req_id,
+                &tab_path,
+                lang_id,
+                &full_text,
+                pt.row,
+                pt.column,
+                if is_trigger { typed_char } else { None },
+            );
+            let inline_id = format!("inl-{}", self.ext_completion_req_seq);
+            host.request_inline_completions(&inline_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
+        }
+
+        // 2. Async query to native LSP server if running
         if let Some(lsp) = &mut self.lsp_client {
-            let uri = format!("file:///{}", tab.path.to_string_lossy().replace('\\', "/"));
+            let uri = format!("file:///{}", tab_path.to_string_lossy().replace('\\', "/"));
             let _ = lsp.request_completion(&uri, pt.row as u32, pt.column as u32);
         }
-        // Instant local buffer identifier completions so Ctrl+Space responds in 0ms
-        let full = ed.buffer.rope.to_string();
-        let mut set = std::collections::BTreeSet::new();
-        for tok in full.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if tok.len() >= 2 && tok != prefix && (prefix.is_empty() || tok.starts_with(&prefix)) {
-                set.insert(tok.to_string());
-                if set.len() >= 12 {
+
+        // 3. Instant 0ms local completions: VSIX snippets + built-in language keywords/tags + buffer identifiers
+        let p_low = prefix.to_ascii_lowercase();
+        let mut items: Vec<EditorCompletionItem> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // 3a. VSIX Snippets matching extension
+        let mapped_lang = self
+            .vsix_runtime
+            .language_for_ext(&ext)
+            .unwrap_or(ext.as_str())
+            .to_ascii_lowercase();
+        for (snip_lang, entries) in &self.vsix_runtime.snippets_by_lang {
+            let lang_match = snip_lang == "*"
+                || snip_lang.is_empty()
+                || snip_lang.eq_ignore_ascii_case(&ext)
+                || snip_lang.eq_ignore_ascii_case(&mapped_lang);
+            if !lang_match {
+                continue;
+            }
+            for snip in entries {
+                if !prefix.is_empty() && !snip.prefix.to_ascii_lowercase().starts_with(&p_low) {
+                    continue;
+                }
+                if seen.insert(snip.prefix.to_ascii_lowercase()) {
+                    items.push(EditorCompletionItem {
+                        label: snip.prefix.clone(),
+                        insert_text: snip.body.clone(),
+                        detail: if snip.description.is_empty() {
+                            "VSIX Snippet".to_string()
+                        } else {
+                            snip.description.clone()
+                        },
+                        documentation: snip.body.chars().take(240).collect(),
+                        icon_svg_path: None,
+                        kind: "Snip".to_string(),
+                        source: "vsix".to_string(),
+                        additional_edits: Vec::new(),
+                    });
+                }
+                if items.len() >= 10 {
+                    break;
+                }
+            }
+            if items.len() >= 10 {
+                break;
+            }
+        }
+
+        // 3b. Built-in multi-language keywords, HTML tags, CSS properties, idioms
+        if !prefix.is_empty() || explicit_invoke {
+            for (lbl, ins, kind, detail) in builtin_completions_for_ext(&ext) {
+                let l_low = lbl.to_ascii_lowercase();
+                if !p_low.is_empty() && !l_low.starts_with(&p_low) {
+                    continue;
+                }
+                if l_low == p_low && *ins == *lbl {
+                    continue;
+                }
+                if seen.insert(l_low) {
+                    items.push(EditorCompletionItem {
+                        label: (*lbl).to_string(),
+                        insert_text: (*ins).to_string(),
+                        detail: (*detail).to_string(),
+                        documentation: String::new(),
+                        icon_svg_path: None,
+                        kind: (*kind).to_string(),
+                        source: "lang".to_string(),
+                        additional_edits: Vec::new(),
+                    });
+                }
+                if items.len() >= 20 {
                     break;
                 }
             }
         }
-        self.lsp_popup_completions = set.into_iter().collect();
+
+        // 3c. Buffer identifier completions
+        if !prefix.is_empty() || explicit_invoke {
+            let mut local_ids = std::collections::BTreeSet::new();
+            for tok in full_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+                if tok.len() >= 2
+                    && tok != prefix
+                    && (p_low.is_empty() || tok.to_ascii_lowercase().starts_with(&p_low))
+                {
+                    local_ids.insert(tok.to_string());
+                    if local_ids.len() >= 14 {
+                        break;
+                    }
+                }
+            }
+            for tok in local_ids {
+                if seen.insert(tok.to_ascii_lowercase()) {
+                    items.push(EditorCompletionItem {
+                        label: tok.clone(),
+                        insert_text: tok,
+                        detail: "Buffer".to_string(),
+                        documentation: String::new(),
+                        icon_svg_path: None,
+                        kind: "Var".to_string(),
+                        source: "buf".to_string(),
+                        additional_edits: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        self.lsp_popup_completions = items;
         self.lsp_popup_selected = 0;
+        self.recompute_editor_ghost_text();
     }
 
-    pub fn insert_lsp_completion(&mut self, label: &str) {
+    pub fn trigger_lsp_completions(&mut self) {
+        self.refresh_editor_completions_and_ghost(None);
+    }
+
+    pub fn insert_lsp_completion(&mut self, item: &EditorCompletionItem) {
         let Some(idx) = self.active_tab_idx else { return };
         let Some(OpenTab {
             kind: OpenDocumentKind::Code(ed),
@@ -11059,23 +12201,82 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         else {
             return;
         };
+        let insert_text = if item.insert_text.is_empty() {
+            item.label.as_str()
+        } else {
+            item.insert_text.as_str()
+        };
         let head = ed.selections.first().map(|s| s.head).unwrap_or(0);
         let pt = ed.buffer.byte_to_point(head);
         let line = ed.buffer.line_text(pt.row);
-        let before = &line[..pt.column.min(line.len())];
+        let mut col = pt.column.min(line.len());
+        while col > 0 && !line.is_char_boundary(col) {
+            col -= 1;
+        }
+        let before = &line[..col];
+        let prev_sel = ed.selections.clone();
+
+        if !item.additional_edits.is_empty() {
+            // Apply VS Code extension additionalTextEdits (e.g. Font Awesome trigger-word auto-clear) + insertion
+            let mut edits = Vec::new();
+            let mut insert_at = head;
+            for ae in &item.additional_edits {
+                let s_b = ed.buffer.point_to_byte(editor_core::Point {
+                    row: ae.start_line.min(ed.buffer.len_lines().saturating_sub(1)),
+                    column: ae.start_char,
+                });
+                let e_b = ed.buffer.point_to_byte(editor_core::Point {
+                    row: ae.end_line.min(ed.buffer.len_lines().saturating_sub(1)),
+                    column: ae.end_char,
+                });
+                let r = s_b.min(e_b)..s_b.max(e_b);
+                if r.end <= head {
+                    insert_at = insert_at.saturating_sub(r.end - r.start) + ae.new_text.len();
+                }
+                if r.start <= head && head <= r.end && ae.new_text.is_empty() {
+                    // Replace the cleared trigger range directly with insert_text in a single clean edit
+                    edits.push(TextEdit {
+                        range: r.clone(),
+                        new_text: insert_text.to_string(),
+                    });
+                    let after = vec![Selection::caret(r.start + insert_text.len())];
+                    if ed.buffer.apply_edits(edits, prev_sel, after.clone(), false) {
+                        ed.selections = after;
+                        *is_dirty = true;
+                    }
+                    self.clear_editor_completions();
+                    return;
+                }
+                edits.push(TextEdit {
+                    range: r,
+                    new_text: ae.new_text.clone(),
+                });
+            }
+            edits.push(TextEdit {
+                range: head..head,
+                new_text: insert_text.to_string(),
+            });
+            let after = vec![Selection::caret(insert_at + insert_text.len())];
+            if ed.buffer.apply_edits(edits, prev_sel, after.clone(), false) {
+                ed.selections = after;
+                *is_dirty = true;
+            }
+            self.clear_editor_completions();
+            return;
+        }
+
         let prefix_len = before
             .chars()
             .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '#')
             .map(|c| c.len_utf8())
             .sum::<usize>();
         let start_b = head.saturating_sub(prefix_len);
-        let prev_sel = ed.selections.clone();
-        let after = vec![Selection::caret(start_b + label.len())];
+        let after = vec![Selection::caret(start_b + insert_text.len())];
         if ed.buffer.apply_edits(
             vec![TextEdit {
                 range: start_b..head,
-                new_text: label.to_string(),
+                new_text: insert_text.to_string(),
             }],
             prev_sel,
             after.clone(),
@@ -11084,10 +12285,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             ed.selections = after;
             *is_dirty = true;
         }
-        self.lsp_popup_completions.clear();
+        self.clear_editor_completions();
     }
 
     pub fn trigger_lsp_goto_definition(&mut self) {
+        if let Some((tab_path, ext, _, pt, full_text)) = self.active_editor_word_prefix() {
+            if let Some(host) = &self.node_ext_host {
+                let lang_id = self
+                    .vsix_runtime
+                    .language_for_ext(&ext)
+                    .unwrap_or(ext.as_str());
+                self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+                let req_id = format!("def-{}", self.ext_completion_req_seq);
+                host.request_definition(&req_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
+            }
+        }
         let Some(idx) = self.active_tab_idx else { return };
         let Some(tab) = self.open_tabs.get(idx) else { return };
         let OpenDocumentKind::Code(ed) = &tab.kind else { return };
@@ -11573,7 +12785,7 @@ fn encode_base64(bytes: &[u8]) -> String {
         self.current_thread_mut().attachments.clear();
         self.composer_suggest_selected = 0;
         self.current_thread_mut().push_user_message(&display_text);
-        self.create_ai_turn_checkpoint(&display_text);
+        self.create_ai_turn_checkpoint(&display_text, cx);
         self.current_thread_mut().mark_working();
         self.transcript_auto_follow = true;
         self.transcript_scroll_handle.scroll_to_bottom();
@@ -12302,7 +13514,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 } else {
                     !self.settings.editor_connectors_enabled
                 };
-                // Fast Path (Items #1-#4): Persistent Stream-JSON Claude Worker (0ms cold-boot on follow-up turns!)
+                // Fast Path (Items #1-#4): Persistent Stream-JSON Claude Worker
+                // Cold boot runs off the UI thread (`cx.background_executor`) + async stdin writer
+                // + non-blocking child reaper so GPUI NEVER freezes (eliminates AppHangB1).
                 if bin_name == "claude" {
                     let meta_key = (
                         cwd.clone(),
@@ -12319,41 +13533,97 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             .as_ref()
                             .map(|w| w.is_alive())
                             .unwrap_or(false);
-                    if !reuse_ok {
+                    if reuse_ok {
+                        self.ai_active_tool_hint = "Thinking...".into();
+                        if let Some(worker) = &mut self.persistent_claude_worker {
+                            self.persistent_claude_in_chat = in_chat;
+                            self.persistent_claude_target_thread = cur_thread_id.clone();
+                            self.active_worker_slot = 1;
+                            self.ai_cancel_pid
+                                .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
+                            if worker.send_user_message(&prompt_text).is_ok() {
+                                return;
+                            }
+                        }
+                    } else {
                         self.ai_active_tool_hint = "Booting Claude Code...".into();
                         if let Some(mut old) = self.persistent_claude_worker.take() {
                             old.kill();
                         }
-                        let conn_ref = active_conn_env
-                            .as_ref()
-                            .map(|(u, k)| (u.as_str(), k.as_str()));
-                        if let Ok(worker) = persistent_agent::PersistentClaudeWorker::spawn(
-                            &bin_path,
-                            &cwd,
-                            raw_model.as_deref(),
-                            &perm_cli_val,
-                            resume_sid.as_deref(),
-                            &effort_now,
-                            conn_ref,
-                            disable_claudeai_connectors,
-                        ) {
-                            self.ai_cancel_pid
-                                .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
-                            self.persistent_claude_worker = Some(worker);
-                            self.persistent_claude_meta = Some(meta_key);
-                        }
-                    } else {
-                        self.ai_active_tool_hint = "Thinking...".into();
-                    }
-                    if let Some(worker) = &mut self.persistent_claude_worker {
+                        self.persistent_claude_meta = None;
                         self.persistent_claude_in_chat = in_chat;
                         self.persistent_claude_target_thread = cur_thread_id.clone();
                         self.active_worker_slot = 1;
-                        self.ai_cancel_pid
-                            .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
-                        if worker.send_user_message(&prompt_text).is_ok() {
-                            return;
-                        }
+                        let bg = cx.background_executor().clone();
+                        let bin_bg = bin_path.clone();
+                        let cwd_bg = cwd.clone();
+                        let model_bg = raw_model.clone();
+                        let perm_bg = perm_cli_val.clone();
+                        let resume_bg = resume_sid.clone();
+                        let eff_bg = effort_now.clone();
+                        let conn_bg = active_conn_env.clone();
+                        let prompt_bg = prompt_text.clone();
+                        let tid_bg = cur_thread_id.clone();
+                        cx.spawn(async move |this, cx| {
+                            let spawn_res = bg
+                                .spawn(async move {
+                                    let conn_ref = conn_bg
+                                        .as_ref()
+                                        .map(|(u, k)| (u.as_str(), k.as_str()));
+                                    let mut worker = persistent_agent::PersistentClaudeWorker::spawn(
+                                        &bin_bg,
+                                        &cwd_bg,
+                                        model_bg.as_deref(),
+                                        &perm_bg,
+                                        resume_bg.as_deref(),
+                                        &eff_bg,
+                                        conn_ref,
+                                        disable_claudeai_connectors,
+                                    )?;
+                                    worker.send_user_message(&prompt_bg)?;
+                                    Ok::<_, anyhow::Error>(worker)
+                                })
+                                .await;
+                            let _ = this.update(cx, |ws, cx| {
+                                if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                    if let Ok(mut w) = spawn_res {
+                                        w.kill();
+                                    }
+                                    return;
+                                }
+                                match spawn_res {
+                                    Ok(worker) => {
+                                        ws.ai_cancel_pid.store(
+                                            worker.pid(),
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                        ws.persistent_claude_worker = Some(worker);
+                                        ws.persistent_claude_meta = Some(meta_key);
+                                        ws.persistent_claude_in_chat = in_chat;
+                                        ws.persistent_claude_target_thread = tid_bg;
+                                        ws.active_worker_slot = 1;
+                                        ws.ai_active_tool_hint = "Thinking...".into();
+                                    }
+                                    Err(err) => {
+                                        ws.mascot_agent_running = false;
+                                        ws.active_worker_slot = 0;
+                                        ws.ai_turn_started_at = None;
+                                        ws.ai_active_tool_hint.clear();
+                                        ws.apply_event_to_target(
+                                            in_chat,
+                                            &tid_bg,
+                                            AcpStreamEvent::Error {
+                                                code: "claude_spawn_error".into(),
+                                                message: format!("Claude Code boot failed: {err}"),
+                                            },
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                        return;
                     }
                 }
 
@@ -12447,46 +13717,44 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     Ok::<_, anyhow::Error>(worker)
                                 })
                                 .await;
-                            let _ = cx.update(|cx| {
-                                let _ = this.update(cx, |ws, cx| {
-                                    if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                                        if let Ok(mut w) = spawn_res {
-                                            w.kill();
-                                        }
-                                        return;
+                            let _ = this.update(cx, |ws, cx| {
+                                if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                    if let Ok(mut w) = spawn_res {
+                                        w.kill();
                                     }
-                                    match spawn_res {
-                                        Ok(worker) => {
-                                            ws.ai_cancel_pid.store(
-                                                worker.pid(),
-                                                std::sync::atomic::Ordering::SeqCst,
-                                            );
-                                            ws.persistent_agy_worker = Some(worker);
-                                            ws.persistent_agy_meta = Some(meta_key);
-                                            ws.persistent_agy_in_chat = in_chat;
-                                            ws.persistent_agy_target_thread = tid_bg;
-                                            ws.active_worker_slot = 2;
-                                            ws.ai_active_tool_hint = "Thinking...".into();
-                                        }
-                                        Err(err) => {
-                                            ws.mascot_agent_running = false;
-                                            ws.active_worker_slot = 0;
-                                            ws.ai_turn_started_at = None;
-                                            ws.ai_active_tool_hint.clear();
-                                            ws.apply_event_to_target(
-                                                in_chat,
-                                                &tid_bg,
-                                                AcpStreamEvent::Error {
-                                                    code: "agy_spawn_error".into(),
-                                                    message: format!("Antigravity boot failed: {err}"),
-                                                },
-                                            );
-                                            ws.sync_target_thread_to_pool(in_chat, &tid_bg);
-                                            ws.mascot_animator.set_state(AgentActivityState::ErrorWarning);
-                                        }
+                                    return;
+                                }
+                                match spawn_res {
+                                    Ok(worker) => {
+                                        ws.ai_cancel_pid.store(
+                                            worker.pid(),
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                        ws.persistent_agy_worker = Some(worker);
+                                        ws.persistent_agy_meta = Some(meta_key);
+                                        ws.persistent_agy_in_chat = in_chat;
+                                        ws.persistent_agy_target_thread = tid_bg;
+                                        ws.active_worker_slot = 2;
+                                        ws.ai_active_tool_hint = "Thinking...".into();
                                     }
-                                    cx.notify();
-                                });
+                                    Err(err) => {
+                                        ws.mascot_agent_running = false;
+                                        ws.active_worker_slot = 0;
+                                        ws.ai_turn_started_at = None;
+                                        ws.ai_active_tool_hint.clear();
+                                        ws.apply_event_to_target(
+                                            in_chat,
+                                            &tid_bg,
+                                            AcpStreamEvent::Error {
+                                                code: "agy_spawn_error".into(),
+                                                message: format!("Antigravity boot failed: {err}"),
+                                            },
+                                        );
+                                        ws.sync_target_thread_to_pool(in_chat, &tid_bg);
+                                        ws.mascot_animator.set_state(AgentActivityState::ErrorWarning);
+                                    }
+                                }
+                                cx.notify();
                             });
                         })
                         .detach();
@@ -12544,9 +13812,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                         }
                     }
-                    // Cold OpenCode ACP handshake can take 5-7s; run off the GPUI UI thread so window never freezes!
-                    if !reuse_ok && protocol == persistent_agent::PersistentCliProtocol::OpenCodeSession {
-                        self.ai_active_tool_hint = "Booting opencode ACP...".into();
+                    // Run ALL cold protocol worker spawns/handshakes off the GPUI UI thread
+                    // (Codex, OpenCode ACP, OMP/Pi RPC, Gemini, Cursor) so UI never hangs/crashes!
+                    if !reuse_ok {
+                        self.ai_active_tool_hint = format!("Booting {bin_name}...");
                         self.persistent_protocol_worker = None;
                         self.persistent_protocol_meta = None;
                         self.persistent_protocol_in_chat = in_chat;
@@ -12554,6 +13823,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         self.active_worker_slot = 3;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
+                        let bin_lbl = bin_name.clone();
                         let cwd_bg = cwd.clone();
                         let model_bg = raw_model.clone();
                         let resume_bg = resume_sid.clone();
@@ -12573,66 +13843,48 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     Ok::<_, anyhow::Error>(worker)
                                 })
                                 .await;
-                            let _ = cx.update(|cx| {
-                                let _ = this.update(cx, |ws, cx| {
-                                    if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                                        return;
+                            let _ = this.update(cx, |ws, cx| {
+                                if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return;
+                                }
+                                match spawn_res {
+                                    Ok(worker) => {
+                                        ws.ai_cancel_pid.store(
+                                            worker.pid(),
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                        ws.persistent_protocol_worker = Some(worker);
+                                        ws.persistent_protocol_meta = Some(meta_key);
+                                        ws.persistent_protocol_in_chat = in_chat;
+                                        ws.persistent_protocol_target_thread = tid_bg;
+                                        ws.active_worker_slot = 3;
+                                        ws.ai_active_tool_hint = "Thinking...".into();
+                                        ws.sync_mobile_relay_snapshot();
                                     }
-                                    match spawn_res {
-                                        Ok(worker) => {
-                                            ws.ai_cancel_pid.store(
-                                                worker.pid(),
-                                                std::sync::atomic::Ordering::SeqCst,
-                                            );
-                                            ws.persistent_protocol_worker = Some(worker);
-                                            ws.persistent_protocol_meta = Some(meta_key);
-                                            ws.persistent_protocol_in_chat = in_chat;
-                                            ws.persistent_protocol_target_thread = tid_bg;
-                                            ws.active_worker_slot = 3;
-                                            ws.ai_active_tool_hint = "Thinking...".into();
-                                            ws.sync_mobile_relay_snapshot();
-                                        }
-                                        Err(err) => {
-                                            ws.mascot_agent_running = false;
-                                            ws.active_worker_slot = 0;
-                                            ws.ai_turn_started_at = None;
-                                            ws.ai_active_tool_hint.clear();
-                                            ws.apply_event_to_target(
-                                                in_chat,
-                                                &tid_bg,
-                                                AcpStreamEvent::Error {
-                                                    code: "opencode_spawn_error".into(),
-                                                    message: format!("OpenCode boot failed: {err}"),
-                                                },
-                                            );
-                                            ws.sync_target_thread_to_pool(in_chat, &tid_bg);
-                                            ws.mascot_animator.set_state(AgentActivityState::ErrorWarning);
-                                        }
+                                    Err(err) => {
+                                        ws.mascot_agent_running = false;
+                                        ws.active_worker_slot = 0;
+                                        ws.ai_turn_started_at = None;
+                                        ws.ai_active_tool_hint.clear();
+                                        ws.apply_event_to_target(
+                                            in_chat,
+                                            &tid_bg,
+                                            AcpStreamEvent::Error {
+                                                code: "protocol_spawn_error".into(),
+                                                message: format!("{bin_lbl} boot failed: {err}"),
+                                            },
+                                        );
+                                        ws.sync_target_thread_to_pool(in_chat, &tid_bg);
+                                        ws.mascot_animator.set_state(AgentActivityState::ErrorWarning);
                                     }
-                                    cx.notify();
-                                });
+                                }
+                                cx.notify();
                             });
                         })
                         .detach();
                         return;
                     }
-                    if !reuse_ok {
-                        self.ai_active_tool_hint = format!("Booting {bin_name}...");
-                        self.persistent_protocol_worker = Some(
-                            persistent_agent::PersistentProtocolWorker::new(
-                                protocol,
-                                bin_path.clone(),
-                                cwd.clone(),
-                                raw_model.clone(),
-                                resume_sid.clone(),
-                            )
-                            .with_options(Some(effort_now.clone()), autopilot)
-                            .with_connection_env(active_conn_env.clone()),
-                        );
-                        self.persistent_protocol_meta = Some(meta_key);
-                    } else {
-                        self.ai_active_tool_hint = "Thinking...".into();
-                    }
+                    self.ai_active_tool_hint = "Thinking...".into();
                     if let Some(worker) = &mut self.persistent_protocol_worker {
                         self.persistent_protocol_in_chat = in_chat;
                         self.persistent_protocol_target_thread = cur_thread_id.clone();
@@ -13891,7 +15143,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                     input_tokens: inp,
                                                     output_tokens: outp,
                                                     cache_read_tokens: cached,
-                                                    context_window_max: 200_000,
+                                                    context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                                    is_cumulative_turn_total: false,
                                                 }));
                                             }
                                         }
@@ -14010,7 +15263,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             input_tokens: inp,
                                             output_tokens: outp,
                                             cache_read_tokens: cached,
-                                            context_window_max: 200_000,
+                                            context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                            is_cumulative_turn_total: false,
                                         }));
                                     }
                                 }
@@ -14309,7 +15563,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 "message_start" => {
                                                     if let Some(u) = ev.pointer("/message/usage") {
                                                         inp_tok = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                                                        cache_tok = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                                        let c_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                                        let c_create = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                                        cache_tok = c_read + c_create;
                                                     }
                                                 }
                                                 "content_block_delta" => {
@@ -14386,7 +15642,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         input_tokens: inp_tok + cache_tok,
                                         output_tokens: out_tok,
                                         cache_read_tokens: cache_tok,
-                                        context_window_max: 200_000,
+                                        context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                        is_cumulative_turn_total: false,
                                     }));
                                 }
                                 if !saw_sse && !byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -14561,7 +15818,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 input_tokens: inp,
                                                 output_tokens: outp,
                                                 cache_read_tokens: 0,
-                                                context_window_max: 200_000,
+                                                context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                                is_cumulative_turn_total: false,
                                             }));
                                         }
                                     }
@@ -15018,10 +16276,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
     }
 
     pub fn maybe_auto_compact_current_thread(&mut self) {
-        if !self.settings.auto_compact_enabled {
+        if !self.settings.auto_compact_enabled || self.mascot_agent_running {
             return;
         }
         let th = self.current_thread();
+        if th.meter.used_tokens == 0 {
+            return;
+        }
         let max_tok = th.meter.max_tokens.max(1);
         let pct = (th.meter.used_tokens.saturating_mul(100)) / max_tok;
         let threshold = self.settings.auto_compact_threshold_pct.clamp(50, 98) as u64;
@@ -15513,17 +16774,47 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 if key == "escape" {
                     self.terminal_search_open = false;
                     self.terminal_search_query.clear();
+                    self.terminal_search_match_idx = 0;
+                    cx.notify();
+                    return;
+                }
+                if key == "enter" {
+                    let active_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                        self.split_interactive_pty.as_ref()
+                    } else {
+                        self.interactive_pty.as_ref()
+                    };
+                    if let Some(pty) = active_pty {
+                        let hits = crate::v113_features::search_terminal_rows(
+                            &pty.plain_rows(),
+                            &self.terminal_search_query,
+                        );
+                        if !hits.is_empty() {
+                            if shift {
+                                self.terminal_search_match_idx = if self.terminal_search_match_idx == 0 {
+                                    hits.len() - 1
+                                } else {
+                                    self.terminal_search_match_idx - 1
+                                };
+                            } else {
+                                self.terminal_search_match_idx =
+                                    (self.terminal_search_match_idx + 1) % hits.len();
+                            }
+                        }
+                    }
                     cx.notify();
                     return;
                 }
                 if key == "backspace" {
                     self.terminal_search_query.pop();
+                    self.terminal_search_match_idx = 0;
                     cx.notify();
                     return;
                 }
                 if let Some(kc) = ev.keystroke.key_char.as_deref() {
                     if !ctrl && !alt && !kc.is_empty() {
                         self.terminal_search_query.push_str(kc);
+                        self.terminal_search_match_idx = 0;
                         cx.notify();
                         return;
                     }
@@ -15676,7 +16967,18 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             }
         }
 
-        // Inline Editor LSP Popup, F12 Go-to-Definition, F5 Start Debugging
+        // Dev Mode Live Runtime Reload (Ctrl+Shift+F5 — 0ms, zero restart!)
+        if key == "f5" && ctrl && shift && !alt {
+            self.dev_reload_runtime_now();
+            cx.notify();
+            return;
+        }
+        // Inline Editor IntelliSense Popup, Ghost Text (Tab), F12 Go-to-Definition, F5 Debug, Ctrl+F5 Run
+        if key == "f5" && ctrl && !shift && !alt && self.input_target != InputTarget::TerminalInput {
+            self.run_active_file(false, cx);
+            cx.notify();
+            return;
+        }
         if key == "f5" && !ctrl && !alt && self.input_target != InputTarget::TerminalInput {
             self.start_real_debug_session(cx);
             cx.notify();
@@ -15688,23 +16990,61 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
                 return;
             }
+            if key == "." && ctrl && !shift && !alt {
+                self.trigger_editor_code_actions();
+                cx.notify();
+                return;
+            }
             if key == "k" && ctrl && !shift && !alt {
                 self.trigger_lsp_hover_at_cursor();
             }
-            if !self.lsp_popup_completions.is_empty() || self.lsp_hover_tooltip.is_some() {
+            if !self.lsp_popup_completions.is_empty()
+                || self.lsp_hover_tooltip.is_some()
+                || self.editor_ghost_text.is_some()
+                || self.editor_signature_help.is_some()
+                || !self.editor_code_actions.is_empty()
+            {
                 if key == "escape" {
-                    self.lsp_popup_completions.clear();
-                    self.lsp_hover_tooltip = None;
+                    self.clear_editor_completions();
                     cx.notify();
                     return;
                 }
-                if !self.lsp_popup_completions.is_empty() && (key == "enter" || key == "tab") {
-                    if let Some(chosen) = self
-                        .lsp_popup_completions
-                        .get(self.lsp_popup_selected)
-                        .cloned()
-                    {
-                        self.insert_lsp_completion(&chosen);
+                if !self.lsp_popup_completions.is_empty() && !ctrl && !alt {
+                    if key == "down" {
+                        let visible_len = self.lsp_popup_completions.len().min(12);
+                        if visible_len > 0 {
+                            self.lsp_popup_selected = (self.lsp_popup_selected + 1) % visible_len;
+                            self.recompute_editor_ghost_text();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if key == "up" {
+                        let visible_len = self.lsp_popup_completions.len().min(12);
+                        if visible_len > 0 {
+                            self.lsp_popup_selected = if self.lsp_popup_selected == 0 {
+                                visible_len - 1
+                            } else {
+                                self.lsp_popup_selected - 1
+                            };
+                            self.recompute_editor_ghost_text();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if key == "enter" || key == "tab" {
+                        if let Some(chosen) = self
+                            .lsp_popup_completions
+                            .get(self.lsp_popup_selected)
+                            .cloned()
+                        {
+                            self.insert_lsp_completion(&chosen);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else if key == "tab" && !ctrl && !alt && !shift && self.editor_ghost_text.is_some() {
+                    if self.accept_editor_ghost_text() {
                         cx.notify();
                         return;
                     }
@@ -16059,7 +17399,32 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
                 "c" => {
                     if self.input_target == InputTarget::TerminalInput {
-                        if let Some(pty) = &mut self.interactive_pty {
+                        if let (Some(a), Some(b)) = (self.terminal_sel_anchor, self.terminal_sel_end) {
+                            let active_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                                self.split_interactive_pty.as_ref()
+                            } else {
+                                self.interactive_pty.as_ref()
+                            };
+                            if let Some(pty) = active_pty {
+                                let rows = pty.plain_rows();
+                                let sel_txt = pty_terminal::extract_char_selection(&rows, a, b);
+                                if !sel_txt.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(sel_txt));
+                                    self.terminal_sel_anchor = None;
+                                    self.terminal_sel_end = None;
+                                    self.terminal_sel_dragging = false;
+                                    self.settings_status_toast = "Copied terminal selection".into();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                        let target_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                            &mut self.split_interactive_pty
+                        } else {
+                            &mut self.interactive_pty
+                        };
+                        if let Some(pty) = target_pty {
                             pty.send_ctrl_c();
                             self.terminal_lines.push("^C".into());
                             cx.notify();
@@ -16071,6 +17436,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             != 0
                         {
                             self.kill_running_terminal_process();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    // v1.1.8 necoder parity: if user drag-selected chat transcript blocks, Ctrl+C copies them!
+                    if self.input_target != InputTarget::Editor {
+                        if let Some(chat_sel) = self.chat_selection.selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(chat_sel));
+                            self.ai_done_toast = Some((
+                                "Copied chat selection".to_string(),
+                                std::time::Instant::now(),
+                            ));
+                            self.settings_status_toast = "Copied chat selection".into();
                             cx.notify();
                             return;
                         }
@@ -16164,6 +17542,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     );
                                     self.v114.composer_cursor = next;
                                     self.v114.touch_caret();
+                                    self.composer_input_scroll_handle.scroll_to_bottom();
                                     self.notify_mascot_typing();
                                 }
                                 InputTarget::TerminalInput => {
@@ -16462,6 +17841,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         }
 
         if key == "escape" {
+            if self.chat_selection.has_selection() {
+                self.chat_selection.clear();
+                cx.notify();
+                return;
+            }
             if self.media_lightbox.is_some() {
                 self.media_lightbox = None;
                 cx.notify();
@@ -16485,6 +17869,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             let had_overlay = self.settings_open
                 || self.standalone_page != StandalonePage::None
                 || self.notification_popover_open
+                || self.dev_runtime.popover_open
                 || self.ext_filter_dropdown_open
                 || self.terminal_profile_menu_open
                 || self.palette.open
@@ -16529,6 +17914,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             self.settings_open = false;
             self.standalone_page = StandalonePage::None;
             self.notification_popover_open = false;
+            self.dev_runtime.popover_open = false;
             self.ext_filter_dropdown_open = false;
             self.terminal_profile_menu_open = false;
             self.input_all_selected = false;
@@ -17152,6 +18538,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     };
                     self.v114.composer_cursor = next;
                     self.v114.touch_caret();
+                    self.composer_input_scroll_handle.scroll_to_bottom();
                     self.notify_mascot_typing();
                 } else if !ctrl {
                     if let Some(ch) = typed_str {
@@ -17169,6 +18556,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         self.v114.touch_caret();
                         self.composer_suggest_selected = 0;
                         self.composer_suggest_scroll_handle.scroll_to_item(0);
+                        self.composer_input_scroll_handle.scroll_to_bottom();
                         self.notify_mascot_typing();
                     }
                 }
@@ -17997,6 +19385,37 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                         }
                     }
+                    // VS Code-style live IntelliSense + inline Ghost Text (Tab) + AI FIM debounce + Signature Help
+                    self.ai_ghost_gen = self.ai_ghost_gen.wrapping_add(1);
+                    self.ai_ghost_last_edit = Some(std::time::Instant::now());
+                    if key == "backspace" {
+                        let keep = self
+                            .active_editor_word_prefix()
+                            .is_some_and(|(_, _, p, _, _)| p.len() >= 2 || p.contains('-'));
+                        if keep {
+                            self.refresh_editor_completions_and_ghost(None);
+                        } else {
+                            self.clear_editor_completions();
+                        }
+                    } else if matches!(key, "enter" | "delete" | "tab") {
+                        self.clear_editor_completions();
+                    } else if let Some(ch) = typed_str {
+                        if matches!(ch, "(" | ",") {
+                            self.trigger_editor_signature_help();
+                        } else if ch == ")" {
+                            self.editor_signature_help = None;
+                        }
+                        if matches!(ch, " " | ";" | ")" | "]" | "}" | "," | "\t") {
+                            self.clear_editor_completions();
+                        } else {
+                            self.refresh_editor_completions_and_ghost(Some(ch));
+                        }
+                    }
+                } else if matches!(
+                    key,
+                    "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown"
+                ) {
+                    self.clear_editor_completions();
                 }
                 self.ensure_editor_cursor_visible();
                 self.sync_status_from_active_tab();
@@ -18349,6 +19768,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
 impl Render for NakrothRootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(osc_clip) = self.pending_osc52_clipboard.take() {
+            cx.write_to_clipboard(ClipboardItem::new_string(osc_clip));
+        }
         let vp = window.viewport_size();
         let vw: f32 = vp.width.into();
         let vh: f32 = vp.height.into();
@@ -18760,6 +20182,9 @@ impl Render for NakrothRootWindow {
         }
         if self.notification_popover_open {
             root = root.child(modes_views::render_notification_history_popover(self, cx));
+        }
+        if self.dev_runtime.popover_open && self.settings.dev_mode {
+            root = root.child(dev_mode::render_dev_mode_popover(self, cx));
         }
         if self.project_details_modal.is_some() {
             root = root.child(modes_views::render_project_details_modal(self, cx));
@@ -19175,7 +20600,7 @@ impl Render for NakrothRootWindow {
             );
         }
 
-        // Global floating bottom-right toast when Settings is closed (makes Copy, Skills, Live Server, Drop & CU feedback visible everywhere)
+        // Global floating bottom-right toast when Settings is closed (auto-dismisses after 4.5s or on click)
         if !self.settings_open && !self.settings_status_toast.is_empty() {
             let toast_text = self.settings_status_toast.clone();
             root = root.child(
@@ -19190,9 +20615,19 @@ impl Render for NakrothRootWindow {
                     .rounded(px(8.0))
                     .bg(t.bg_popover)
                     .border_1()
-                    .border_color(palette.primary)
+                    .border_color(t.border_subtle)
                     .items_center()
+                    .cursor_pointer()
                     .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.settings_status_toast.clear();
+                            this.settings_toast_shown = None;
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .size(px(6.5))

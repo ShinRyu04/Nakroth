@@ -1424,6 +1424,183 @@ fn render_settings_general(
                         }),
                 )
         })
+        .child({
+            let dev_on = ws.settings.dev_mode;
+            let live_watch = ws.settings.dev_live_runtime_reload;
+            let auto_swap = ws.settings.dev_auto_hot_swap;
+            let src_detected = crate::dev_mode::detect_dev_source_dir(
+                &ws.settings.dev_source_dir,
+                &ws.project_path,
+            )
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Auto-detect on open (D:\\Nakroth\\App)".to_string());
+            v_flex()
+                .w_full()
+                .p(px(12.0))
+                .gap(px(8.0))
+                .rounded(px(7.0))
+                .bg(t.bg_panel)
+                .border_1()
+                .border_color(if dev_on { t.accent_emerald } else { t.border_hairline })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child("Developer Mode (Live Reload & Hot-Swap)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_muted)
+                                        .child("Hot-reload settings/themes/rules/extensions with zero restart, and auto hot-swap new Rust builds while keeping tabs & AI chats."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(if dev_on {
+                                    Rgba { a: 0.20, ..t.accent_emerald }
+                                } else {
+                                    t.bg_elevated
+                                })
+                                .border_1()
+                                .border_color(if dev_on { t.accent_emerald } else { t.border_subtle })
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if dev_on { t.accent_emerald } else { t.text_primary })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        this.settings.dev_mode = !this.settings.dev_mode;
+                                        if !this.settings.dev_mode {
+                                            this.dev_runtime.popover_open = false;
+                                        }
+                                        let _ = this.settings.save_to(&paths::settings_file());
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if dev_on { "DEV MODE: ON" } else { "Enable Dev Mode" }),
+                        ),
+                )
+                .when(dev_on, |card| {
+                    card.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(if live_watch { Rgba { a: 0.16, ..t.accent_emerald } } else { t.bg_elevated })
+                                    .border_1()
+                                    .border_color(if live_watch { t.accent_emerald } else { t.border_hairline })
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            this.settings.dev_live_runtime_reload = !this.settings.dev_live_runtime_reload;
+                                            let _ = this.settings.save_to(&paths::settings_file());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if live_watch {
+                                        "✓ Live Runtime Watch: ON"
+                                    } else {
+                                        "Live Runtime Watch: OFF"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(if auto_swap { Rgba { a: 0.16, ..t.accent_emerald } } else { t.bg_elevated })
+                                    .border_1()
+                                    .border_color(if auto_swap { t.accent_emerald } else { t.border_hairline })
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            this.settings.dev_auto_hot_swap = !this.settings.dev_auto_hot_swap;
+                                            let _ = this.settings.save_to(&paths::settings_file());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if auto_swap {
+                                        "✓ Auto Hot-Swap Builds: ON"
+                                    } else {
+                                        "Auto Hot-Swap Builds: OFF"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border_hairline)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(palette.primary))
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            this.dev_reload_runtime_now();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("↻ Reload Runtime Now (Ctrl+Shift+F5)"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(Rgba { a: 0.16, ..palette.primary })
+                                    .border_1()
+                                    .border_color(palette.primary)
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            this.start_dev_rebuild(false);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("⚡ Fast Build & Hot-Swap"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(format!("Source repo: {src_detected}  ·  CLI auto-watch: .\\scripts\\dev-watch.ps1")),
+                    )
+                })
+        })
 }
 
 fn render_settings_icons(

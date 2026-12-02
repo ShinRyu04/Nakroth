@@ -170,57 +170,88 @@ pub fn render_companion_bar_interactive(
                 .gap(px(7.0))
                 .items_center()
                 .child(
-                    v_flex()
-                        .gap(px(3.0))
-                        .items_end()
+                    div()
+                        .w(px(64.0))
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(t.bg_elevated)
+                        .overflow_hidden()
+                        .flex_shrink_0()
                         .child(
                             div()
-                                .w(px(64.0))
+                                .w(px(fill_w))
                                 .h(px(4.0))
                                 .rounded(px(2.0))
-                                .bg(t.bg_elevated)
-                                .child(
-                                    div()
-                                        .w(px(fill_w))
-                                        .h(px(4.0))
-                                        .rounded(px(2.0))
-                                        .bg(fill_color),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(meter.format_ratio_label()),
+                                .bg(fill_color),
                         ),
                 )
                 .child(
                     div()
-                        .h(px(22.0))
-                        .px(px(8.0))
+                        .font_family(crate::resolved_mono_font(&ws.settings.editor_font_family))
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .flex_shrink_0()
+                        .child(meter.format_ratio_label()),
+                )
+                .child({
+                    let ct = ws.current_thread();
+                    let can_compact = !ct.blocks.is_empty()
+                        || ct.external_session_id.is_some();
+                    let compact_queued = ws.prompt_queue.iter().any(|p| p.trim() == "/compact");
+                    div()
+                        .h(px(20.0))
+                        .px(px(7.0))
                         .rounded(px(5.0))
                         .border_1()
-                        .border_color(if ratio > 0.80 {
+                        .border_color(if compact_queued {
+                            t.accent_secondary
+                        } else if ratio > 0.80 && can_compact {
                             t.accent_primary
                         } else {
-                            t.border_subtle
+                            t.border_hairline
                         })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.bg_elevated).text_color(t.text_primary))
+                        .when(can_compact, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(t.bg_elevated).text_color(t.text_primary))
+                        })
                         .flex()
                         .items_center()
+                        .flex_shrink_0()
+                        .font_family(crate::resolved_mono_font(&ws.settings.editor_font_family))
                         .text_size(px(10.5))
-                        .text_color(t.text_secondary)
+                        .text_color(if compact_queued {
+                            t.accent_secondary
+                        } else if can_compact {
+                            t.text_secondary
+                        } else {
+                            t.text_muted
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                if !can_compact {
+                                    return;
+                                }
+                                if this.mascot_agent_running {
+                                    if !this.prompt_queue.iter().any(|p| p.trim() == "/compact") {
+                                        this.prompt_queue.push("/compact".to_string());
+                                        this.settings_status_toast =
+                                            "Queued /compact (runs after current turn)".into();
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                // Preserve user's draft input while dispatching `/compact` directly (necoder parity)
+                                let saved_draft = this.current_thread().draft_input.clone();
                                 this.current_thread_mut().draft_input = "/compact".to_string();
                                 this.send_ai_prompt(cx);
+                                this.current_thread_mut().draft_input = saved_draft;
                                 cx.notify();
                             }),
                         )
-                        .child("/compact"),
-                ),
+                        .child(if compact_queued { "/compact…" } else { "/compact" })
+                }),
         )
 }
 
@@ -462,14 +493,448 @@ pub fn render_agent_thinking_vector(
 
 /// Renders assistant replies with real Markdown formatting: headings, lists, blockquotes,
 /// dividers, and syntax-highlighted fenced code blocks with 1-click Copy button.
-fn render_rich_assistant_markdown(
+fn render_ai_inline_text(
+    id_seed: usize,
+    raw: &str,
+    font_size: f32,
+    base_color: Rgba,
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> gpui::AnyElement {
+    use crate::v114_features::InlineStyleKind;
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let parsed = crate::v114_features::parse_markdown_inline(raw);
+    let text = if parsed.plain.is_empty() {
+        " ".to_string()
+    } else {
+        parsed.plain
+    };
+    let len = text.len();
+
+    let mut raw_spans: Vec<(std::ops::Range<usize>, InlineStyleKind)> = parsed
+        .spans
+        .into_iter()
+        .filter(|(r, _)| {
+            r.start < r.end
+                && r.end <= len
+                && text.is_char_boundary(r.start)
+                && text.is_char_boundary(r.end)
+        })
+        .collect();
+    raw_spans.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(a.0.end.cmp(&b.0.end)));
+
+    let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> =
+        Vec::with_capacity(raw_spans.len());
+    let mut last_end = 0usize;
+    for (range, kind) in raw_spans {
+        let start = range.start.max(last_end);
+        if start >= range.end || !text.is_char_boundary(start) {
+            continue;
+        }
+        let style = match kind {
+            InlineStyleKind::Bold => gpui::HighlightStyle {
+                color: Some(t.text_primary.into()),
+                font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+            InlineStyleKind::Italic => gpui::HighlightStyle {
+                color: Some(t.text_secondary.into()),
+                font_style: Some(gpui::FontStyle::Italic),
+                ..Default::default()
+            },
+            InlineStyleKind::Code => gpui::HighlightStyle {
+                color: Some(t.text_primary.into()),
+                background_color: Some(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.09 }.into()),
+                ..Default::default()
+            },
+            InlineStyleKind::Strikethrough => gpui::HighlightStyle {
+                color: Some(t.text_muted.into()),
+                strikethrough: Some(gpui::StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(t.text_muted.into()),
+                }),
+                ..Default::default()
+            },
+            InlineStyleKind::Link => gpui::HighlightStyle {
+                color: Some(palette.primary.into()),
+                underline: Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(palette.primary.into()),
+                    wavy: false,
+                }),
+                ..Default::default()
+            },
+        };
+        last_end = range.end;
+        highlights.push((start..range.end, style));
+    }
+
+    let valid_links: Vec<(std::ops::Range<usize>, String)> = parsed
+        .links
+        .into_iter()
+        .filter(|(r, u)| {
+            !u.trim().is_empty()
+                && r.start < r.end
+                && r.end <= len
+                && text.is_char_boundary(r.start)
+                && text.is_char_boundary(r.end)
+        })
+        .collect();
+
+    let styled = if highlights.is_empty() {
+        gpui::StyledText::new(text)
+    } else {
+        gpui::StyledText::new(text).with_highlights(highlights)
+    };
+
+    let container = div()
+        .w_full()
+        .min_w_0()
+        .text_size(px(font_size))
+        .line_height(px(font_size * 1.55))
+        .text_color(base_color);
+
+    if valid_links.is_empty() {
+        container.child(styled).into_any_element()
+    } else {
+        let ranges: Vec<std::ops::Range<usize>> =
+            valid_links.iter().map(|(r, _)| r.clone()).collect();
+        let urls: Vec<String> = valid_links.into_iter().map(|(_, u)| u).collect();
+        let entity = cx.entity();
+        let interactive = gpui::InteractiveText::new(
+            gpui::ElementId::Name(format!("ai-md-inline-{id_seed}").into()),
+            styled,
+        )
+        .on_click(ranges, move |range_ix, _window, app| {
+            if let Some(url) = urls.get(range_ix) {
+                if let Some((path, line)) = crate::v114_features::parse_file_link_target(url) {
+                    entity.update(app, |this, cx| {
+                        this.mode = WorkspaceMode::Editor;
+                        this.open_path_in_editor(path.clone(), line);
+                        cx.notify();
+                    });
+                } else if url.starts_with("http://") || url.starts_with("https://") {
+                    crate::v113_features::open_url_external(url);
+                }
+            }
+        });
+        container.child(interactive).into_any_element()
+    }
+}
+
+fn parse_numbered_list_item(trimmed: &str) -> Option<(&str, &str)> {
+    let dot_pos = trimmed.find(". ")?;
+    if dot_pos == 0 || dot_pos > 4 {
+        return None;
+    }
+    let num = &trimmed[..dot_pos];
+    if num.bytes().all(|b| b.is_ascii_digit()) {
+        Some((num, &trimmed[dot_pos + 2..]))
+    } else {
+        None
+    }
+}
+
+fn flush_md_para(
+    root: Div,
+    buf: &mut Vec<String>,
+    seed: &mut usize,
+    ai_sz: f32,
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    if buf.is_empty() {
+        return root;
+    }
+    let body = buf.join("\n");
+    buf.clear();
+    *seed = seed.wrapping_add(1);
+    root.child(render_ai_inline_text(
+        *seed,
+        &body,
+        ai_sz,
+        ws.theme.text_secondary,
+        ws,
+        cx,
+    ))
+}
+
+fn flush_md_table(
+    root: Div,
+    t_rows: &mut Vec<Vec<String>>,
+    seed: &mut usize,
+    ai_sz: f32,
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    if t_rows.is_empty() {
+        return root;
+    }
+    let t = &ws.theme;
+    let rows = std::mem::take(t_rows);
+    let mut tbl = v_flex()
+        .w_full()
+        .min_w_0()
+        .my(px(4.0))
+        .rounded(px(6.0))
+        .bg(t.bg_void)
+        .border_1()
+        .border_color(t.border_hairline)
+        .overflow_hidden();
+    for (r_idx, cols) in rows.into_iter().enumerate() {
+        let is_hdr = r_idx == 0;
+        let mut row_el = h_flex()
+            .w_full()
+            .min_w_0()
+            .px(px(8.0))
+            .py(px(5.0))
+            .gap(px(8.0))
+            .bg(if is_hdr {
+                t.bg_elevated
+            } else if r_idx % 2 == 0 {
+                Rgba { a: 0.35, ..t.bg_panel }
+            } else {
+                t.bg_void
+            })
+            .border_b_1()
+            .border_color(t.border_hairline);
+        let cell_sz = if is_hdr {
+            (ai_sz - 1.0).max(9.0)
+        } else {
+            (ai_sz - 0.5).max(9.0)
+        };
+        let cell_col = if is_hdr {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        for cell in cols {
+            *seed = seed.wrapping_add(1);
+            let inline = render_ai_inline_text(*seed, cell.trim(), cell_sz, cell_col, ws, cx);
+            row_el = row_el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(is_hdr, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                    .child(inline),
+            );
+        }
+        tbl = tbl.child(row_el);
+    }
+    root.child(tbl)
+}
+
+fn render_md_code_block(
+    code_lang: &str,
+    code_lines: &[String],
+    seed: &mut usize,
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let mono_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
+    let code_text = code_lines.join("\n");
+    let copy_txt = code_text.clone();
+    let apply_txt = code_text.clone();
+    let run_txt = code_text;
+    let lang_lc = code_lang.to_ascii_lowercase();
+    let is_shell_block = matches!(
+        lang_lc.as_str(),
+        "sh" | "bash" | "zsh" | "shell" | "ps1" | "powershell" | "pwsh" | "cmd" | "bat"
+    );
+    let lang_lbl = if code_lang.is_empty() {
+        "code".to_string()
+    } else {
+        code_lang.to_string()
+    };
+    let lang_for_apply = lang_lbl.clone();
+    let lang_id = lang::LanguageId::from_ext(code_lang);
+    let is_long = code_lines.len() > 24;
+    *seed = seed.wrapping_add(1);
+    let scroll_id = gpui::ElementId::Name(format!("ai-code-scroll-{}", *seed).into());
+
+    let mut code_body = v_flex()
+        .id(scroll_id)
+        .w_full()
+        .min_w_0()
+        .p(px(10.0))
+        .gap(px(1.5))
+        .when(is_long, |el| el.max_h(px(340.0)).overflow_y_scroll())
+        .when(!is_long, |el| el.overflow_hidden());
+
+    for ln in code_lines.iter().take(240) {
+        let spans = lang::highlight_line(ln, lang_id);
+        if spans.is_empty() {
+            code_body = code_body.child(
+                div()
+                    .font_family(mono_font.clone())
+                    .text_size(px(11.5))
+                    .text_color(t.text_primary)
+                    .child(if ln.is_empty() { " ".to_string() } else { ln.clone() }),
+            );
+        } else {
+            let mut row = h_flex().w_full().min_w_0().flex_wrap();
+            let mut cursor = 0usize;
+            for sp in spans {
+                if sp.byte_range.start > cursor {
+                    if let Some(plain) = ln.get(cursor..sp.byte_range.start) {
+                        row = row.child(
+                            div()
+                                .font_family(mono_font.clone())
+                                .text_size(px(11.5))
+                                .text_color(t.text_primary)
+                                .child(plain.to_string()),
+                        );
+                    }
+                }
+                if let Some(seg) = ln.get(sp.byte_range.clone()) {
+                    row = row.child(
+                        div()
+                            .font_family(mono_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(sp.capture.color(&t.syntax))
+                            .child(seg.to_string()),
+                    );
+                }
+                cursor = sp.byte_range.end;
+            }
+            if cursor < ln.len() {
+                if let Some(tail) = ln.get(cursor..) {
+                    row = row.child(
+                        div()
+                            .font_family(mono_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.text_primary)
+                            .child(tail.to_string()),
+                    );
+                }
+            }
+            code_body = code_body.child(row);
+        }
+    }
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded(px(7.0))
+        .bg(t.bg_void)
+        .border_1()
+        .border_color(t.border_hairline)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(26.0))
+                .px(px(10.0))
+                .bg(t.bg_panel)
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .font_family(mono_font)
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .child(lang_lbl),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(5.0))
+                        .items_center()
+                        .when(is_shell_block, |el| {
+                            el.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(t.accent_emerald)
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(t.bg_void)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            this.run_terminal_command_async(
+                                                run_txt.clone(),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(i18n::tr("▶ Run")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.subtle_bg)
+                                .border_1()
+                                .border_color(palette.primary)
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(palette.primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.apply_ai_code_block_to_editor(
+                                            &apply_txt,
+                                            &lang_for_apply,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(i18n::tr("Apply")),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(t.bg_elevated)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(palette.primary))
+                                .text_size(px(10.0))
+                                .text_color(t.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_this, _ev, _win, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_txt.clone(),
+                                        ));
+                                    }),
+                                )
+                                .child(i18n::tr("Copy")),
+                        ),
+                ),
+        )
+        .child(code_body)
+}
+
+pub(crate) fn render_rich_assistant_markdown(
     text: &str,
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
-    let mut root = v_flex().w_full().min_w_0().px(px(6.0)).py(px(4.0)).gap(px(5.0));
+    let ai_sz = ws.settings.chat_ai_font_size.clamp(9.0, 28.0);
+    let mut seed: usize = {
+        let mut h: usize = 0x811c_9dc5;
+        for b in text.as_bytes().iter().take(256) {
+            h = h.wrapping_mul(0x0100_0193) ^ (*b as usize);
+        }
+        (h & 0x00ff_ffff).wrapping_mul(1024)
+    };
+
+    let mut root = v_flex().w_full().min_w_0().px(px(4.0)).py(px(2.0)).gap(px(6.0));
 
     let mut in_code = false;
     let mut code_lang = String::new();
@@ -477,262 +942,18 @@ fn render_rich_assistant_markdown(
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut para_buf: Vec<String> = Vec::new();
 
-    let flush_table = |root: Div, t_rows: &mut Vec<Vec<String>>| -> Div {
-        if t_rows.is_empty() {
-            return root;
-        }
-        let rows = std::mem::take(t_rows);
-        let mut tbl = v_flex()
-            .w_full()
-            .min_w_0()
-            .my(px(4.0))
-            .rounded(px(6.0))
-            .bg(t.bg_void)
-            .border_1()
-            .border_color(t.border_hairline)
-            .overflow_hidden();
-        for (r_idx, cols) in rows.into_iter().enumerate() {
-            let is_hdr = r_idx == 0;
-            let mut row_el = h_flex()
-                .w_full()
-                .min_w_0()
-                .px(px(8.0))
-                .py(px(5.0))
-                .gap(px(8.0))
-                .bg(if is_hdr {
-                    t.bg_elevated
-                } else if r_idx % 2 == 0 {
-                    Rgba { a: 0.35, ..t.bg_panel }
-                } else {
-                    t.bg_void
-                })
-                .border_b_1()
-                .border_color(t.border_hairline);
-            for cell in cols {
-                let clean = cell.trim().trim_matches('`').to_string();
-                let is_code_pill = cell.trim().starts_with('`') && cell.trim().ends_with('`');
-                row_el = row_el.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_size(px(if is_hdr { 11.0 } else { 11.5 }))
-                        .text_color(if is_hdr {
-                            t.text_primary
-                        } else if is_code_pill {
-                            palette.primary
-                        } else {
-                            t.text_secondary
-                        })
-                        .child(clean),
-                );
-            }
-            tbl = tbl.child(row_el);
-        }
-        root.child(tbl)
-    };
-
-    let flush_para = |root: Div, buf: &mut Vec<String>| -> Div {
-        if buf.is_empty() {
-            return root;
-        }
-        let body = buf.join("\n");
-        buf.clear();
-        root.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(12.5))
-                .text_color(t.text_primary)
-                .child(body),
-        )
-    };
-
     for raw_line in text.lines() {
+        let indent_spaces = raw_line.len().saturating_sub(raw_line.trim_start().len());
         let trimmed = raw_line.trim_start();
         if let Some(fence) = trimmed.strip_prefix("```") {
             if !in_code {
-                root = flush_para(root, &mut para_buf);
+                root = flush_md_table(root, &mut table_rows, &mut seed, ai_sz, ws, cx);
+                root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
                 in_code = true;
                 code_lang = fence.trim().to_string();
                 code_lines.clear();
             } else {
-                let code_text = code_lines.join("\n");
-                let copy_txt = code_text.clone();
-                let apply_txt = code_text.clone();
-                let run_txt = code_text.clone();
-                let lang_lc = code_lang.to_ascii_lowercase();
-                let is_shell_block = matches!(
-                    lang_lc.as_str(),
-                    "sh" | "bash" | "zsh" | "shell" | "ps1" | "powershell" | "pwsh" | "cmd" | "bat"
-                );
-                let lang_lbl = if code_lang.is_empty() {
-                    "code".to_string()
-                } else {
-                    code_lang.clone()
-                };
-                let lang_for_apply = lang_lbl.clone();
-                let lang_id = lang::LanguageId::from_ext(&code_lang);
-                let mut code_body = v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(10.0))
-                    .gap(px(1.5))
-                    .overflow_hidden();
-                for ln in code_lines.iter().take(60) {
-                    let spans = lang::highlight_line(ln, lang_id);
-                    if spans.is_empty() {
-                        code_body = code_body.child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(11.5))
-                                .text_color(t.text_primary)
-                                .child(if ln.is_empty() { " ".to_string() } else { ln.clone() }),
-                        );
-                    } else {
-                        let mut row = h_flex().w_full().min_w_0().flex_wrap();
-                        let mut cursor = 0usize;
-                        for sp in spans {
-                            if sp.byte_range.start > cursor {
-                                if let Some(plain) = ln.get(cursor..sp.byte_range.start) {
-                                    row = row.child(
-                                        div()
-                                            .font_family("JetBrains Mono")
-                                            .text_size(px(11.5))
-                                            .text_color(t.text_primary)
-                                            .child(plain.to_string()),
-                                    );
-                                }
-                            }
-                            if let Some(seg) = ln.get(sp.byte_range.clone()) {
-                                row = row.child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.5))
-                                        .text_color(sp.capture.color(&t.syntax))
-                                        .child(seg.to_string()),
-                                );
-                            }
-                            cursor = sp.byte_range.end;
-                        }
-                        if cursor < ln.len() {
-                            if let Some(tail) = ln.get(cursor..) {
-                                row = row.child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_primary)
-                                        .child(tail.to_string()),
-                                );
-                            }
-                        }
-                        code_body = code_body.child(row);
-                    }
-                }
-                root = root.child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .rounded(px(7.0))
-                        .bg(t.bg_void)
-                        .border_1()
-                        .border_color(t.border_hairline)
-                        .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h(px(26.0))
-                                .px(px(10.0))
-                                .bg(t.bg_panel)
-                                .border_b_1()
-                                .border_color(t.border_hairline)
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(10.5))
-                                        .text_color(t.text_muted)
-                                        .child(lang_lbl),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(5.0))
-                                        .items_center()
-                                        .when(is_shell_block, |el| {
-                                            el.child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(1.5))
-                                                    .rounded(px(4.0))
-                                                    .bg(t.accent_emerald)
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.0))
-                                                    .text_color(t.bg_void)
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _ev, _win, cx| {
-                                                            cx.stop_propagation();
-                                                            this.run_terminal_command_async(
-                                                                run_txt.clone(),
-                                                                cx,
-                                                            );
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(i18n::tr("▶ Run")),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .px(px(7.0))
-                                                .py(px(1.5))
-                                                .rounded(px(4.0))
-                                                .bg(palette.subtle_bg)
-                                                .border_1()
-                                                .border_color(palette.primary)
-                                                .cursor_pointer()
-                                                .text_size(px(10.0))
-                                                .text_color(palette.primary)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _ev, _win, cx| {
-                                                        cx.stop_propagation();
-                                                        this.apply_ai_code_block_to_editor(
-                                                            &apply_txt,
-                                                            &lang_for_apply,
-                                                        );
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(i18n::tr("Apply")),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(7.0))
-                                                .py(px(1.5))
-                                                .rounded(px(4.0))
-                                                .bg(t.bg_elevated)
-                                                .cursor_pointer()
-                                                .hover(|s| s.text_color(palette.primary))
-                                                .text_size(px(10.0))
-                                                .text_color(t.text_secondary)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |_this, _ev, _win, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copy_txt.clone(),
-                                                            ),
-                                                        );
-                                                    }),
-                                                )
-                                                .child(i18n::tr("Copy")),
-                                        ),
-                                ),
-                        )
-                        .child(code_body),
-                );
+                root = root.child(render_md_code_block(&code_lang, &code_lines, &mut seed, ws, cx));
                 in_code = false;
                 code_lang.clear();
                 code_lines.clear();
@@ -744,68 +965,152 @@ fn render_rich_assistant_markdown(
             continue;
         }
         if trimmed.is_empty() {
-            root = flush_para(root, &mut para_buf);
+            root = flush_md_table(root, &mut table_rows, &mut seed, ai_sz, ws, cx);
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
             continue;
         }
-        if trimmed == "---" || trimmed == "***" {
-            root = flush_para(root, &mut para_buf);
-            root = root.child(div().my(px(4.0)).h(px(1.0)).w_full().bg(t.border_hairline));
-            continue;
-        }
-        let ai_sz = ws.settings.chat_ai_font_size.clamp(8.0, 32.0);
-        if let Some(h3) = trimmed.strip_prefix("### ") {
-            root = flush_para(root, &mut para_buf);
-            root = root.child(div().pt(px(4.0)).text_size(px(ai_sz + 1.0)).text_color(t.text_primary).child(h3.to_string()));
-            continue;
-        }
-        if let Some(h2) = trimmed.strip_prefix("## ") {
-            root = flush_para(root, &mut para_buf);
-            root = root.child(div().pt(px(6.0)).text_size(px(ai_sz + 2.0)).text_color(t.text_primary).child(h2.to_string()));
-            continue;
-        }
-        if let Some(h1) = trimmed.strip_prefix("# ") {
-            root = flush_para(root, &mut para_buf);
-            root = root.child(div().pt(px(6.0)).text_size(px(ai_sz + 3.5)).text_color(palette.primary).child(h1.to_string()));
-            continue;
-        }
-        if let Some(quote) = trimmed.strip_prefix("> ") {
-            root = flush_para(root, &mut para_buf);
-            root = root.child(
-                div()
-                    .w_full()
-                    .pl(px(10.0))
-                    .py(px(3.0))
-                    .border_1()
-                    .border_color(t.accent_secondary)
-                    .text_size(px((ai_sz - 0.5).max(8.0)))
-                    .text_color(t.text_secondary)
-                    .child(quote.to_string()),
-            );
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            root = flush_para(root, &mut para_buf);
-            root = root.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .pl(px(6.0))
-                    .gap(px(6.0))
-                    .items_start()
-                    .child(div().text_size(px(ai_sz)).text_color(palette.primary).child("•"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(ai_sz))
-                            .text_color(t.text_primary)
-                            .child(item.to_string()),
-                    ),
-            );
+        if let Some((alt, src)) = crate::necoder_parity::parse_chat_image_line(trimmed) {
+            root = flush_md_table(root, &mut table_rows, &mut seed, ai_sz, ws, cx);
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            if let Some(local_path) =
+                crate::necoder_parity::resolve_chat_image_path(&src, &ws.project_path)
+            {
+                let click_path = local_path.clone();
+                let click_cap = if alt.is_empty() {
+                    local_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Image")
+                        .to_string()
+                } else {
+                    alt.clone()
+                };
+                root = root.child(
+                    v_flex()
+                        .my(px(4.0))
+                        .p(px(6.0))
+                        .gap(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(t.bg_void)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.border_subtle))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.open_media_lightbox(click_path.clone(), click_cap.clone(), 0);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            gpui::img(local_path)
+                                .max_w(px(420.0))
+                                .max_h(px(280.0))
+                                .rounded(px(4.0))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .child(if alt.is_empty() { src.clone() } else { alt }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(t.text_muted)
+                                        .child("Click to zoom"),
+                                ),
+                        ),
+                );
+            } else if src.starts_with("http://") || src.starts_with("https://") {
+                let url_open = src.clone();
+                root = root.child(
+                    h_flex()
+                        .my(px(3.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .gap(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette.primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                crate::v113_features::open_url_external(&url_open);
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .path("fluxicon/image.svg")
+                                .size(px(12.0))
+                                .text_color(palette.primary),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(t.text_secondary)
+                                .child(format!(
+                                    "{} ({})",
+                                    if alt.is_empty() { "Open image" } else { &alt },
+                                    src
+                                )),
+                        ),
+                );
+            } else {
+                root = root.child(
+                    h_flex()
+                        .my(px(3.0))
+                        .px(px(8.0))
+                        .py(px(4.5))
+                        .gap(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(t.bg_void)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .items_center()
+                        .child(
+                            svg()
+                                .path("fluxicon/image.svg")
+                                .size(px(11.0))
+                                .text_color(t.text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .child(format!(
+                                    "Image unavailable: {} ({})",
+                                    if alt.is_empty() { "image" } else { &alt },
+                                    src
+                                )),
+                        ),
+                );
+            }
             continue;
         }
         if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3 {
-            root = flush_para(root, &mut para_buf);
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
             let cells: Vec<String> = trimmed
                 .trim_matches('|')
                 .split('|')
@@ -820,27 +1125,681 @@ fn render_rich_assistant_markdown(
             continue;
         }
         if !table_rows.is_empty() {
-            root = flush_table(root, &mut table_rows);
+            root = flush_md_table(root, &mut table_rows, &mut seed, ai_sz, ws, cx);
+        }
+        if trimmed == "---" || trimmed == "***" {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            root = root.child(div().my(px(4.0)).h(px(1.0)).w_full().bg(t.border_hairline));
+            continue;
+        }
+        if let Some(h4) = trimmed.strip_prefix("#### ") {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            root = root.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(4.0))
+                    .pb(px(1.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(render_ai_inline_text(seed, h4, ai_sz, t.text_primary, ws, cx)),
+            );
+            continue;
+        }
+        if let Some(h3) = trimmed.strip_prefix("### ") {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            root = root.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(5.0))
+                    .pb(px(1.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(render_ai_inline_text(
+                        seed,
+                        h3,
+                        ai_sz + 1.0,
+                        t.text_primary,
+                        ws,
+                        cx,
+                    )),
+            );
+            continue;
+        }
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            root = root.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(7.0))
+                    .pb(px(1.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(render_ai_inline_text(
+                        seed,
+                        h2,
+                        ai_sz + 2.0,
+                        t.text_primary,
+                        ws,
+                        cx,
+                    )),
+            );
+            continue;
+        }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            root = root.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(8.0))
+                    .pb(px(2.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(render_ai_inline_text(
+                        seed,
+                        h1,
+                        ai_sz + 3.5,
+                        palette.primary,
+                        ws,
+                        cx,
+                    )),
+            );
+            continue;
+        }
+        if let Some(quote) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| if trimmed == ">" { Some("") } else { None })
+        {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            root = root.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(10.0))
+                    .py(px(3.0))
+                    .border_l_2()
+                    .border_color(palette.primary)
+                    .child(render_ai_inline_text(
+                        seed,
+                        quote,
+                        (ai_sz - 0.5).max(9.0),
+                        t.text_secondary,
+                        ws,
+                        cx,
+                    )),
+            );
+            continue;
+        }
+        let nest_lvl = (indent_spaces / 2).min(3);
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            let bullet_char = if nest_lvl == 0 { "•" } else { "◦" };
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(6.0 + (nest_lvl as f32) * 14.0))
+                    .gap(px(6.0))
+                    .items_start()
+                    .child(
+                        div()
+                            .text_size(px(ai_sz))
+                            .line_height(px(ai_sz * 1.55))
+                            .text_color(palette.primary)
+                            .flex_shrink_0()
+                            .child(bullet_char),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(render_ai_inline_text(
+                            seed,
+                            item,
+                            ai_sz,
+                            t.text_secondary,
+                            ws,
+                            cx,
+                        )),
+                    ),
+            );
+            continue;
+        }
+        if let Some((num_str, item)) = parse_numbered_list_item(trimmed) {
+            root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
+            seed = seed.wrapping_add(1);
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(6.0 + (nest_lvl as f32) * 14.0))
+                    .gap(px(6.0))
+                    .items_start()
+                    .child(
+                        div()
+                            .text_size(px(ai_sz))
+                            .line_height(px(ai_sz * 1.55))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.primary)
+                            .flex_shrink_0()
+                            .child(format!("{num_str}.")),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(render_ai_inline_text(
+                            seed,
+                            item,
+                            ai_sz,
+                            t.text_secondary,
+                            ws,
+                            cx,
+                        )),
+                    ),
+            );
+            continue;
         }
         para_buf.push(raw_line.to_string());
     }
     if !table_rows.is_empty() {
-        root = flush_table(root, &mut table_rows);
+        root = flush_md_table(root, &mut table_rows, &mut seed, ai_sz, ws, cx);
     }
     if in_code && !code_lines.is_empty() {
-        root = root.child(
+        root = root.child(render_md_code_block(&code_lang, &code_lines, &mut seed, ws, cx));
+    }
+    flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolCategory {
+    Read,
+    Edit,
+    Run,
+    Search,
+    List,
+    Todo,
+    Other,
+}
+
+struct ToolVisualMeta {
+    category: ToolCategory,
+    svg_path: &'static str,
+    verb: &'static str,
+    accent: Rgba,
+    dot_color: Rgba,
+    is_mono_target: bool,
+}
+
+fn tool_card_visuals(
+    tool_name: &str,
+    has_target_path: bool,
+    completed: bool,
+    is_error: bool,
+    t: &theme_core::NakrothTheme,
+    palette: &theme_core::ProjectColorPalette,
+) -> ToolVisualMeta {
+    let dot_color = if is_error {
+        t.accent_danger
+    } else if completed {
+        t.accent_emerald
+    } else {
+        t.accent_secondary
+    };
+    let lower = tool_name.to_ascii_lowercase();
+    let (category, svg_path, verb, accent, is_bash) = match lower.as_str() {
+        "bash" | "shell" | "terminal" | "run_command" | "terminal_run" => (
+            ToolCategory::Run,
+            "fluxicon/square-terminal.svg",
+            "Run",
+            t.accent_secondary,
+            true,
+        ),
+        "read" | "view_file" | "read_file" => (
+            ToolCategory::Read,
+            "fluxicon/file-text.svg",
+            "Read",
+            t.text_secondary,
+            false,
+        ),
+        "list_dir" | "list_directory" => (
+            ToolCategory::List,
+            "fluxicon/folder-tree.svg",
+            "List",
+            t.text_secondary,
+            false,
+        ),
+        "write" | "edit" | "multiedit" | "write_file" | "edit_file" => (
+            ToolCategory::Edit,
+            "fluxicon/code-xml.svg",
+            "Edit",
+            t.accent_emerald,
+            false,
+        ),
+        "grep" | "glob" | "search" | "grep_search" | "websearch" | "webfetch" => (
+            ToolCategory::Search,
+            "fluxicon/search.svg",
+            "Search",
+            palette.primary,
+            false,
+        ),
+        "todowrite" | "todo" => (
+            ToolCategory::Todo,
+            "fluxicon/square-check.svg",
+            "Todo",
+            palette.primary,
+            false,
+        ),
+        _ => (
+            ToolCategory::Other,
+            "fluxicon/code-xml.svg",
+            "Tool",
+            dot_color,
+            false,
+        ),
+    };
+    ToolVisualMeta {
+        category,
+        svg_path,
+        verb,
+        accent,
+        dot_color,
+        is_mono_target: is_bash || has_target_path,
+    }
+}
+
+fn format_tool_group_summary(blocks: &[TranscriptBlock]) -> String {
+    let total = blocks.len();
+    let (mut reads, mut searches, mut cmds, mut edits, mut lists) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for blk in blocks {
+        if let TranscriptBlock::ToolCard { tool_name, .. } = blk {
+            match tool_name.to_ascii_lowercase().as_str() {
+                "read" | "view_file" | "read_file" => reads += 1,
+                "grep" | "glob" | "search" | "grep_search" | "websearch" | "webfetch" => {
+                    searches += 1
+                }
+                "bash" | "shell" | "terminal" | "run_command" | "terminal_run" => cmds += 1,
+                "write" | "edit" | "multiedit" | "write_file" | "edit_file" => edits += 1,
+                "list_dir" | "list_directory" => lists += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if reads > 0 {
+        parts.push(if reads == 1 {
+            "1 read".to_string()
+        } else {
+            format!("{reads} reads")
+        });
+    }
+    if searches > 0 {
+        parts.push(if searches == 1 {
+            "1 search".to_string()
+        } else {
+            format!("{searches} searches")
+        });
+    }
+    if cmds > 0 {
+        parts.push(if cmds == 1 {
+            "1 command".to_string()
+        } else {
+            format!("{cmds} commands")
+        });
+    }
+    if edits > 0 {
+        parts.push(if edits == 1 {
+            "1 edit".to_string()
+        } else {
+            format!("{edits} edits")
+        });
+    }
+    if lists > 0 {
+        parts.push(if lists == 1 {
+            "1 list".to_string()
+        } else {
+            format!("{lists} lists")
+        });
+    }
+    if parts.is_empty() {
+        format!("Worked · {total} steps")
+    } else {
+        format!("Worked · {} · {total} steps", parts.join(", "))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_tool_row(
+    idx: usize,
+    tool_name: &str,
+    title: &str,
+    target_path: Option<&std::path::PathBuf>,
+    completed: bool,
+    is_error: bool,
+    summary: &str,
+    full_output: &str,
+    expanded: bool,
+    indented: bool,
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let meta = tool_card_visuals(tool_name, target_path.is_some(), completed, is_error, t, &palette);
+    let mono_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
+    let added_lines = full_output
+        .lines()
+        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+        .count();
+    let removed_lines = full_output
+        .lines()
+        .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+        .count();
+    let display_title = if meta.category == ToolCategory::Run && !title.starts_with('$') {
+        format!("$ {title}")
+    } else {
+        title.to_string()
+    };
+    let expandable = !full_output.trim().is_empty() || (is_error && !summary.trim().is_empty());
+
+    let screenshot_path = crate::necoder_parity::extract_computer_use_image_path(
+        tool_name,
+        summary,
+        full_output,
+        &ws.project_path,
+    );
+
+    let mut header_row = h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(5.5))
+        .items_center()
+        .child(div().size(px(5.5)).rounded(px(3.0)).flex_shrink_0().bg(meta.dot_color))
+        .child(
+            svg()
+                .path(meta.svg_path)
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(meta.accent),
+        )
+        .child(
             div()
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(6.0))
-                .bg(t.bg_void)
-                .font_family("JetBrains Mono")
-                .text_size(px(11.5))
-                .text_color(t.text_primary)
-                .child(code_lines.join("\n")),
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(meta.accent)
+                .flex_shrink_0()
+                .child(meta.verb),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(meta.is_mono_target, |el| el.font_family(mono_font.clone()))
+                .text_size(px(10.5))
+                .text_color(t.text_secondary)
+                .child(display_title),
+        );
+
+    if added_lines > 0 || removed_lines > 0 {
+        header_row = header_row.child(
+            h_flex()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(t.accent_emerald)
+                        .child(format!("+{added_lines}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(t.accent_danger)
+                        .child(format!("-{removed_lines}")),
+                ),
         );
     }
-    flush_para(root, &mut para_buf)
+
+    if let Some(tp) = target_path.cloned() {
+        header_row = header_row.child(
+            div()
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .hover(|s| s.text_color(palette.primary))
+                .text_size(px(10.0))
+                .text_color(t.text_muted)
+                .flex_shrink_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.open_path_in_editor(tp.clone(), None);
+                        cx.notify();
+                    }),
+                )
+                .child(i18n::tr("Open")),
+        );
+    }
+
+    if is_error || !completed {
+        header_row = header_row.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(meta.dot_color)
+                .flex_shrink_0()
+                .child(if is_error { "Error" } else { "Running…" }),
+        );
+    }
+
+    if expandable {
+        header_row = header_row.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(t.text_muted)
+                .flex_shrink_0()
+                .child(if expanded { "▾" } else { "▸" }),
+        );
+    }
+
+    // Flat, compact necoder-style tool row (no heavy stacked card boxes while running or done)
+    let mut row_wrap = v_flex()
+        .w_full()
+        .min_w_0()
+        .px(px(6.0))
+        .py(px(2.5))
+        .gap(px(3.0))
+        .rounded(px(4.0))
+        .when(indented, |el| {
+            el.pl(px(16.0))
+                .border_l_1()
+                .border_color(t.border_hairline)
+        })
+        .when(!indented && is_error, |el| {
+            el.bg(Rgba { a: 0.08, ..t.accent_danger })
+                .border_l_2()
+                .border_color(t.accent_danger)
+        })
+        .when(expandable, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        if let Some(TranscriptBlock::ToolCard { expanded, .. }) =
+                            this.current_thread_mut().blocks.get_mut(idx)
+                        {
+                            *expanded = !*expanded;
+                            cx.notify();
+                        }
+                    }),
+                )
+        })
+        .child(header_row);
+
+    if let Some(shot_path) = screenshot_path {
+        let click_path = shot_path.clone();
+        let shot_label = shot_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Screenshot")
+            .to_string();
+        let click_label = shot_label.clone();
+        row_wrap = row_wrap.child(
+            h_flex()
+                .pl(px(14.0))
+                .py(px(2.0))
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    div()
+                        .rounded(px(5.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .bg(t.bg_void)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette.primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.open_media_lightbox(
+                                    click_path.clone(),
+                                    click_label.clone(),
+                                    0,
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            gpui::img(shot_path)
+                                .w(px(180.0))
+                                .h(px(112.0))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_secondary)
+                                .child(shot_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(t.text_muted)
+                                .child("Click thumbnail to zoom"),
+                        ),
+                ),
+        );
+    }
+
+    if is_error && !expanded && !summary.trim().is_empty() {
+        row_wrap = row_wrap.child(
+            div()
+                .pl(px(14.0))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(10.5))
+                .text_color(t.accent_danger)
+                .child(format!("⎿ {}", summary.trim())),
+        );
+    }
+
+    if expanded && !full_output.trim().is_empty() {
+        let copy_out = full_output.to_string();
+        let mut out_box = v_flex()
+            .id(gpui::ElementId::Name(format!("tool-out-{idx}").into()))
+            .mt(px(2.0))
+            .ml(px(12.0))
+            .p(px(7.0))
+            .w_full()
+            .min_w_0()
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .rounded(px(5.0))
+            .bg(t.bg_void)
+            .border_1()
+            .border_color(t.border_hairline)
+            .gap(px(1.5))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .pb(px(2.0))
+                    .child(
+                        h_flex()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .gap(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_elevated)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(palette.primary))
+                            .text_size(px(9.5))
+                            .text_color(t.text_muted)
+                            .items_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_out.clone(),
+                                    ));
+                                    this.ai_done_toast = Some((
+                                        "Copied tool output".to_string(),
+                                        std::time::Instant::now(),
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path("fluxicon/copy.svg")
+                                    .size(px(10.0))
+                                    .text_color(t.text_muted),
+                            )
+                            .child(i18n::tr("Copy")),
+                    ),
+            );
+        for ln in full_output.lines().take(160) {
+            let line_col = if ln.starts_with('+') && !ln.starts_with("+++") {
+                t.accent_emerald
+            } else if ln.starts_with('-') && !ln.starts_with("---") {
+                t.accent_danger
+            } else if ln.starts_with("@@") {
+                t.accent_secondary
+            } else {
+                t.text_secondary
+            };
+            out_box = out_box.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .font_family(mono_font.clone())
+                    .text_size(px(10.5))
+                    .line_height(px(14.5))
+                    .text_color(line_col)
+                    .child(if ln.is_empty() { " ".to_string() } else { ln.to_string() }),
+            );
+        }
+        row_wrap = row_wrap.child(out_box);
+    }
+
+    row_wrap
 }
 
 pub fn render_transcript_body(
@@ -849,11 +1808,113 @@ pub fn render_transcript_body(
 ) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
+    ws.chat_selection.begin_frame();
+    let mut region_seq = 0usize;
+
     let mut feed = v_flex()
         .w_full()
         .p(px(12.0))
-        .pb(px(32.0))
-        .gap(px(10.0));
+        .pb(px(40.0))
+        .gap(px(9.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &gpui::MouseDownEvent, _win, cx| {
+                if this.chat_selection.on_mouse_down(ev.position, ev.modifiers.shift) {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _win, cx| {
+            if this.chat_selection.dragging {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.chat_selection.on_mouse_up();
+                    cx.notify();
+                    return;
+                }
+                if this.chat_selection.on_mouse_move(ev.position) {
+                    cx.notify();
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _win, cx| {
+                if this.chat_selection.on_mouse_up() {
+                    cx.notify();
+                }
+            }),
+        );
+
+    if ws.chat_selection.has_selection() {
+        feed = feed.child(
+            h_flex()
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(Rgba { a: 0.14, ..palette.primary })
+                .border_1()
+                .border_color(Rgba { a: 0.45, ..palette.primary })
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.text_primary)
+                        .child("Chat text selected · Ctrl+C to copy · Esc to clear"),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.primary)
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(t.bg_void)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(txt) = this.chat_selection.selected_text() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                            this.ai_done_toast = Some((
+                                                "Copied chat selection".to_string(),
+                                                std::time::Instant::now(),
+                                            ));
+                                        }
+                                        this.chat_selection.clear();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Copy"),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .hover(|s| s.text_color(t.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.chat_selection.clear();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Clear"),
+                        ),
+                ),
+        );
+    }
 
     let cur_thread = ws.current_thread();
     if cur_thread.blocks.is_empty() {
@@ -924,65 +1985,179 @@ pub fn render_transcript_body(
             );
         }
     } else {
-        for (idx, block) in cur_thread.blocks.iter().enumerate() {
-            match block {
+        let mut idx = 0usize;
+        while idx < cur_thread.blocks.len() {
+            match &cur_thread.blocks[idx] {
                 TranscriptBlock::UserBubble { text, checkpoint_id, .. } => {
                     let cp_opt = checkpoint_id.clone();
                     let find_q = ws.chat_find_query.trim().to_ascii_lowercase();
                     let find_hit = ws.chat_find_open && !find_q.is_empty() && text.to_ascii_lowercase().contains(&find_q);
-                    feed = feed.child(
-                        v_flex()
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(9.0))
-                            .gap(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(if find_hit { t.accent_secondary } else { palette.primary })
-                            .when(find_hit, |el| {
-                                el.child(
+                    let user_sz = ws.settings.chat_user_font_size.clamp(9.0, 28.0);
+                    let foldable = crate::necoder_parity::user_prompt_is_foldable(text);
+                    let is_expanded = !foldable || ws.expanded_user_bubbles.contains(&idx);
+                    let (shown_text, total_lines) = if is_expanded {
+                        (text.clone(), text.lines().count().max(1))
+                    } else {
+                        crate::necoder_parity::user_prompt_preview(text)
+                    };
+                    let copy_user_txt = text.clone();
+                    let reg_id = region_seq;
+                    region_seq += 1;
+                    let reg_bounds = ws.chat_selection.register_region(reg_id, text.clone());
+                    let is_sel = ws.chat_selection.is_region_selected(reg_id);
+
+                    let bubble_inner = h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .bg(if is_sel {
+                            Rgba { a: 0.20, ..palette.primary }
+                        } else {
+                            t.bg_elevated
+                        })
+                        .border_1()
+                        .border_color(if find_hit {
+                            t.accent_secondary
+                        } else if is_sel {
+                            Rgba { a: 0.55, ..palette.primary }
+                        } else {
+                            t.border_hairline
+                        })
+                        .child(
+                            div()
+                                .w(px(2.5))
+                                .flex_shrink_0()
+                                .bg(Rgba { a: 0.65, ..palette.primary }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(11.0))
+                                .py(px(8.0))
+                                .gap(px(5.0))
+                                .when(find_hit, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(t.accent_secondary)
+                                            .child(format!("★ Match: \"{}\"", ws.chat_find_query.trim())),
+                                    )
+                                })
+                                .child(
                                     div()
-                                        .text_size(px(9.5))
-                                        .text_color(t.accent_secondary)
-                                        .child(format!("★ Match: \"{}\"", ws.chat_find_query.trim())),
+                                        .w_full()
+                                        .min_w_0()
+                                        .cursor_text()
+                                        .text_size(px(user_sz))
+                                        .line_height(px(user_sz * 1.50))
+                                        .text_color(t.text_primary)
+                                        .child(shown_text),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(ws.settings.chat_user_font_size.clamp(8.0, 32.0)))
-                                    .text_color(t.text_primary)
-                                    .child(text.clone()),
-                            )
-                            .when_some(cp_opt, |el, cp_id| {
-                                el.child(
+                                .child(
                                     h_flex()
-                                        .justify_end()
-                                        .child(
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(if foldable {
                                             div()
-                                                .px(px(7.0))
+                                                .px(px(6.0))
                                                 .py(px(1.5))
                                                 .rounded(px(4.0))
-                                                .bg(t.bg_panel)
-                                                .border_1()
-                                                .border_color(t.border_subtle)
                                                 .cursor_pointer()
-                                                .hover(|s| s.border_color(palette.primary))
-                                                .text_size(px(9.5))
-                                                .text_color(t.text_secondary)
+                                                .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.05 }).text_color(t.text_primary))
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _ev, _win, cx| {
                                                         cx.stop_propagation();
-                                                        this.rewind_to_checkpoint(&cp_id);
+                                                        if !this.expanded_user_bubbles.remove(&idx) {
+                                                            this.expanded_user_bubbles.insert(idx);
+                                                        }
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child("↺ Rewind Checkpoint"),
+                                                .child(if is_expanded {
+                                                    "Show less ▴".to_string()
+                                                } else {
+                                                    format!("Show all {total_lines} lines ▾")
+                                                })
+                                                .into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap(px(5.0))
+                                                .items_center()
+                                                .when_some(cp_opt, |el, cp_id| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(t.bg_panel)
+                                                            .border_1()
+                                                            .border_color(t.border_hairline)
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.border_color(palette.primary))
+                                                            .text_size(px(9.5))
+                                                            .text_color(t.text_secondary)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _ev, _win, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.rewind_to_checkpoint(&cp_id);
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child("↺ Rewind"),
+                                                    )
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .gap(px(3.5))
+                                                        .rounded(px(4.0))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }).text_color(t.text_primary))
+                                                        .text_size(px(9.5))
+                                                        .text_color(t.text_muted)
+                                                        .items_center()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _ev, _win, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                    copy_user_txt.clone(),
+                                                                ));
+                                                                this.ai_done_toast = Some((
+                                                                    "Copied user message".to_string(),
+                                                                    std::time::Instant::now(),
+                                                                ));
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("fluxicon/copy.svg")
+                                                                .size(px(10.0))
+                                                                .text_color(t.text_muted),
+                                                        )
+                                                        .child(i18n::tr("Copy")),
+                                                ),
                                         ),
-                                )
-                            }),
-                    );
+                                ),
+                        );
+
+                    feed = feed.child(crate::necoder_parity::RecordedBounds::new(
+                        bubble_inner,
+                        reg_bounds,
+                    ));
                 }
                 TranscriptBlock::Thinking {
                     text,
@@ -1001,124 +2176,161 @@ pub fn render_transcript_body(
                     } else {
                         format!("{anim_verb}…")
                     };
-                    let copy_think = text.clone();
-                    let preview_tail: String = text
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(120)
-                        .collect();
 
-                    let mut inner = v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .gap(px(4.0))
-                        .child(
+                    if *is_complete && *collapsed {
+                        feed = feed.child(
                             h_flex()
                                 .w_full()
-                                .justify_between()
+                                .min_w_0()
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .gap(px(6.0))
                                 .items_center()
-                                .child(
-                                    h_flex()
-                                        .gap(px(7.0))
-                                        .items_center()
-                                        .child(render_agent_thinking_vector(
-                                            &cur_thread.provider,
-                                            ws.ai_thinking_tick,
-                                            *is_complete,
-                                            anim_col,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(if *is_complete { t.text_secondary } else { anim_col })
-                                                .child(header),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(t.text_muted)
-                                                .child(if *collapsed { "▸" } else { "▾" }),
-                                        ),
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.03 }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(TranscriptBlock::Thinking { collapsed, .. }) =
+                                            this.current_thread_mut().blocks.get_mut(idx)
+                                        {
+                                            *collapsed = !*collapsed;
+                                            cx.notify();
+                                        }
+                                    }),
                                 )
                                 .child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.bg_popover))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |_this, _ev, _win, cx| {
-                                                cx.stop_propagation();
-                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                    copy_think.clone(),
-                                                ));
-                                            }),
-                                        )
-                                        .child(
-                                            svg()
-                                                .path("fluxicon/copy.svg")
-                                                .size(px(12.0))
-                                                .text_color(t.text_muted),
-                                        ),
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .flex_shrink_0()
+                                        .child("▸"),
+                                )
+                                .child(render_agent_thinking_vector(
+                                    &cur_thread.provider,
+                                    ws.ai_thinking_tick,
+                                    true,
+                                    t.text_muted,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(header),
                                 ),
                         );
-                    if !*collapsed && !text.trim().is_empty() {
-                        inner = inner.child(
+                    } else {
+                        let copy_think = text.clone();
+                        let mut inner = v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .gap(px(4.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.0))
+                                            .items_center()
+                                            .child(render_agent_thinking_vector(
+                                                &cur_thread.provider,
+                                                ws.ai_thinking_tick,
+                                                *is_complete,
+                                                anim_col,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(if *is_complete {
+                                                        t.text_secondary
+                                                    } else {
+                                                        anim_col
+                                                    })
+                                                    .child(header),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_muted)
+                                                    .child(if *collapsed { "▸" } else { "▾" }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.bg_popover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_this, _ev, _win, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            copy_think.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("fluxicon/copy.svg")
+                                                    .size(px(11.5))
+                                                    .text_color(t.text_muted),
+                                            ),
+                                    ),
+                            );
+                        if !*collapsed && !text.trim().is_empty() {
+                            inner = inner.child(
+                                div()
+                                    .id(gpui::ElementId::Name(format!("think-body-{idx}").into()))
+                                    .mt(px(2.0))
+                                    .pt(px(4.0))
+                                    .max_h(px(220.0))
+                                    .overflow_y_scroll()
+                                    .border_t_1()
+                                    .border_color(t.border_hairline)
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.5))
+                                    .italic()
+                                    .text_color(t.text_muted)
+                                    .child(text.clone()),
+                            );
+                        }
+                        feed = feed.child(
                             div()
-                                .mt(px(3.0))
-                                .pt(px(5.0))
-                                .border_t_1()
+                                .flex()
+                                .flex_row()
+                                .w_full()
+                                .rounded(px(6.0))
+                                .bg(t.bg_elevated)
+                                .border_1()
                                 .border_color(t.border_hairline)
-                                .text_size(px(11.5))
-                                .italic()
-                                .text_color(t.text_muted)
-                                .child(text.clone()),
-                        );
-                    } else if *collapsed && !preview_tail.is_empty() {
-                        inner = inner.child(
-                            div()
-                                .text_size(px(11.0))
-                                .italic()
                                 .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(t.text_muted)
-                                .child(format!("… {preview_tail}")),
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(TranscriptBlock::Thinking { collapsed, .. }) =
+                                            this.current_thread_mut().blocks.get_mut(idx)
+                                        {
+                                            *collapsed = !*collapsed;
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(div().w(px(2.0)).flex_shrink_0().bg(anim_col))
+                                .child(inner),
                         );
                     }
-                    feed = feed.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .w_full()
-                            .rounded(px(7.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_hairline)
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(TranscriptBlock::Thinking { collapsed, .. }) =
-                                        this.current_thread_mut().blocks.get_mut(idx)
-                                    {
-                                        *collapsed = !*collapsed;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(div().w(px(2.5)).flex_shrink_0().bg(anim_col))
-                            .child(inner),
-                    );
                 }
                 TranscriptBlock::TodoProgress { items } => {
                     let done = items
@@ -1191,248 +2403,239 @@ pub fn render_transcript_body(
                 TranscriptBlock::AssistantMarkdown { text, .. } => {
                     let find_q = ws.chat_find_query.trim().to_ascii_lowercase();
                     let find_hit = ws.chat_find_open && !find_q.is_empty() && text.to_ascii_lowercase().contains(&find_q);
+                    let copy_ai_txt = text.clone();
+                    let reg_id = region_seq;
+                    region_seq += 1;
+                    let reg_bounds = ws.chat_selection.register_region(reg_id, text.clone());
+                    let is_sel = ws.chat_selection.is_region_selected(reg_id);
                     let md = render_rich_assistant_markdown(text, ws, cx);
-                    if find_hit {
-                        feed = feed.child(
-                            v_flex()
-                                .w_full()
-                                .rounded(px(6.0))
+
+                    let ai_wrap = v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(6.0))
+                        .cursor_text()
+                        .when(is_sel, |el| {
+                            el.bg(Rgba { a: 0.16, ..palette.primary })
                                 .border_1()
+                                .border_color(Rgba { a: 0.45, ..palette.primary })
+                                .p(px(4.0))
+                        })
+                        .when(!is_sel && find_hit, |el| {
+                            el.border_1()
                                 .border_color(t.accent_secondary)
                                 .p(px(4.0))
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .text_size(px(9.5))
-                                        .text_color(t.accent_secondary)
-                                        .child(format!("★ Match: \"{}\"", ws.chat_find_query.trim())),
-                                )
-                                .child(md),
-                        );
-                    } else {
-                        feed = feed.child(md);
-                    }
-                }
-                TranscriptBlock::ToolCard {
-                    tool_name,
-                    title,
-                    target_path,
-                    completed,
-                    is_error,
-                    summary,
-                    full_output,
-                    expanded,
-                    ..
-                } => {
-                    let dot_col = if *is_error {
-                        t.accent_danger
-                    } else if *completed {
-                        t.accent_emerald
-                    } else {
-                        t.accent_secondary
-                    };
-                    let lower_tool = tool_name.to_ascii_lowercase();
-                    let (tool_svg, tool_tag, tool_accent) = match lower_tool.as_str() {
-                        "bash" | "shell" | "terminal" | "run_command" | "terminal_run" => {
-                            ("fluxicon/square-terminal.svg", "BASH", t.accent_secondary)
-                        }
-                        "read" | "view_file" | "read_file" => {
-                            ("fluxicon/file-text.svg", "READ", t.text_secondary)
-                        }
-                        "list_dir" | "list_directory" => {
-                            ("fluxicon/folder-tree.svg", "LIST", t.text_secondary)
-                        }
-                        "write" | "edit" | "multiedit" | "write_file" | "edit_file" => {
-                            ("fluxicon/code-xml.svg", "EDIT", t.accent_emerald)
-                        }
-                        "grep" | "glob" | "search" | "grep_search" | "websearch" | "webfetch" => {
-                            ("fluxicon/search.svg", "SEARCH", palette.primary)
-                        }
-                        "todowrite" | "todo" => ("fluxicon/square-check.svg", "TODO", palette.primary),
-                        _ => ("fluxicon/code-xml.svg", "TOOL", dot_col),
-                    };
-                    let added_lines = full_output
-                        .lines()
-                        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-                        .count();
-                    let removed_lines = full_output
-                        .lines()
-                        .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-                        .count();
-                    let status_label = if *is_error {
-                        "Error"
-                    } else if *completed {
-                        "Done"
-                    } else {
-                        "Running…"
-                    };
-                    let display_title = if tool_tag == "BASH" && !title.starts_with('$') {
-                        format!("$ {title}")
-                    } else {
-                        title.clone()
-                    };
-                    let open_target = target_path.clone();
-                    let mut header_row = h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(6.0))
-                        .items_center()
-                        .child(svg().path(tool_svg).size(px(12.5)).text_color(tool_accent))
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(t.bg_editor)
-                                .text_size(px(9.5))
-                                .text_color(tool_accent)
-                                .flex_shrink_0()
-                                .child(tool_tag),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_family(if tool_tag == "BASH" { "JetBrains Mono" } else { "Segoe UI" })
-                                .text_size(px(11.5))
-                                .text_color(t.text_primary)
-                                .child(display_title),
-                        );
-                    if added_lines > 0 || removed_lines > 0 {
-                        header_row = header_row.child(
-                            h_flex()
-                                .gap(px(4.0))
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(t.accent_emerald)
-                                        .child(format!("+{added_lines}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(t.accent_danger)
-                                        .child(format!("-{removed_lines}")),
-                                ),
-                        );
-                    }
-                    if let Some(tp) = open_target {
-                        header_row = header_row.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(t.bg_editor)
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(t.text_primary))
-                                .text_size(px(10.0))
-                                .text_color(t.text_secondary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        this.open_path_in_editor(tp.clone(), None);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(i18n::tr("Open")),
-                        );
-                    }
-                    header_row = header_row
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(Rgba { a: 0.12, ..dot_col })
-                                .text_size(px(10.0))
-                                .text_color(dot_col)
-                                .child(status_label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(if *expanded { "▾" } else { "▸" }),
-                        );
-
-                    let mut card_div = v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(7.0))
-                        .bg(t.bg_elevated)
-                        .border_1()
-                        .border_color(if *is_error {
-                            t.accent_danger
-                        } else {
-                            t.border_hairline
                         })
-                        .gap(px(4.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _win, cx| {
-                                if let Some(TranscriptBlock::ToolCard { expanded, .. }) =
-                                    this.current_thread_mut().blocks.get_mut(idx)
-                                {
-                                    *expanded = !*expanded;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(header_row);
-                    if !summary.trim().is_empty() {
-                        card_div = card_div.child(
-                            div()
-                                .pl(px(18.0))
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(11.0))
-                                .text_color(t.text_muted)
-                                .child(format!("⎿ {summary}")),
-                        );
+                        .gap(px(3.0))
+                        .when(find_hit, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .text_size(px(9.5))
+                                    .text_color(t.accent_secondary)
+                                    .child(format!("★ Match: \"{}\"", ws.chat_find_query.trim())),
+                            )
+                        })
+                        .child(md)
+                        .when(!text.trim().is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .px(px(4.0))
+                                    .pt(px(1.0))
+                                    .justify_end()
+                                    .child(
+                                        h_flex()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .gap(px(3.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.06 })
+                                                    .text_color(t.text_primary)
+                                            })
+                                            .text_size(px(9.5))
+                                            .text_color(t.text_muted)
+                                            .items_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, _win, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        copy_ai_txt.clone(),
+                                                    ));
+                                                    this.ai_done_toast = Some((
+                                                        "Copied AI response".to_string(),
+                                                        std::time::Instant::now(),
+                                                    ));
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("fluxicon/copy.svg")
+                                                    .size(px(10.0))
+                                                    .text_color(t.text_muted),
+                                            )
+                                            .child(i18n::tr("Copy")),
+                                    ),
+                            )
+                        });
+                    feed = feed.child(crate::necoder_parity::RecordedBounds::new(
+                        ai_wrap,
+                        reg_bounds,
+                    ));
+                }
+                TranscriptBlock::ToolCard { .. } => {
+                    let run_start = idx;
+                    let mut run_end = idx + 1;
+                    while run_end < cur_thread.blocks.len()
+                        && matches!(cur_thread.blocks[run_end], TranscriptBlock::ToolCard { .. })
+                    {
+                        run_end += 1;
                     }
-                    if *expanded && !full_output.trim().is_empty() {
-                        let mut out_box = v_flex()
-                            .mt(px(4.0))
-                            .p(px(8.0))
+                    let run_len = run_end - run_start;
+                    let all_ok = cur_thread.blocks[run_start..run_end].iter().all(|b| {
+                        matches!(
+                            b,
+                            TranscriptBlock::ToolCard {
+                                completed: true,
+                                is_error: false,
+                                ..
+                            }
+                        )
+                    });
+
+                    if run_len >= 2 && all_ok {
+                        let group_key = match &cur_thread.blocks[run_start] {
+                            TranscriptBlock::ToolCard { call_id, .. }
+                                if !call_id.trim().is_empty() =>
+                            {
+                                call_id.clone()
+                            }
+                            _ => format!("tg-{run_start}"),
+                        };
+                        let is_group_expanded = ws.expanded_tool_groups.contains(&group_key);
+                        let summary_label =
+                            format_tool_group_summary(&cur_thread.blocks[run_start..run_end]);
+                        let toggle_key = group_key;
+                        let mut group_card = v_flex()
                             .w_full()
                             .min_w_0()
-                            .rounded(px(5.0))
-                            .bg(t.bg_editor)
-                            .border_1()
-                            .border_color(t.border_hairline)
                             .gap(px(1.5))
-                            .overflow_hidden();
-                        for ln in full_output.lines().take(48) {
-                            let line_col = if ln.starts_with('+') && !ln.starts_with("+++") {
-                                t.accent_emerald
-                            } else if ln.starts_with('-') && !ln.starts_with("---") {
-                                t.accent_danger
-                            } else if ln.starts_with("@@") {
-                                t.accent_secondary
-                            } else {
-                                t.text_secondary
-                            };
-                            out_box = out_box.child(
-                                div()
+                            .child(
+                                h_flex()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(11.0))
-                                    .text_color(line_col)
-                                    .child(ln.to_string()),
+                                    .px(px(6.0))
+                                    .py(px(2.5))
+                                    .gap(px(5.5))
+                                    .rounded(px(4.0))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.04 }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            if !this.expanded_tool_groups.remove(&toggle_key) {
+                                                this.expanded_tool_groups
+                                                    .insert(toggle_key.clone());
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(5.5))
+                                            .rounded(px(3.0))
+                                            .flex_shrink_0()
+                                            .bg(t.accent_emerald),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_muted)
+                                            .child(summary_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_muted)
+                                            .flex_shrink_0()
+                                            .child(if is_group_expanded { "▾" } else { "▸" }),
+                                    ),
                             );
+                        if is_group_expanded {
+                            for sub_idx in run_start..run_end {
+                                if let TranscriptBlock::ToolCard {
+                                    tool_name,
+                                    title,
+                                    target_path,
+                                    completed,
+                                    is_error,
+                                    summary,
+                                    full_output,
+                                    expanded,
+                                    ..
+                                } = &cur_thread.blocks[sub_idx]
+                                {
+                                    group_card = group_card.child(render_compact_tool_row(
+                                        sub_idx,
+                                        tool_name,
+                                        title,
+                                        target_path.as_ref(),
+                                        *completed,
+                                        *is_error,
+                                        summary,
+                                        full_output,
+                                        *expanded,
+                                        true,
+                                        ws,
+                                        cx,
+                                    ));
+                                }
+                            }
                         }
-                        card_div = card_div.child(out_box);
+                        feed = feed.child(group_card);
+                    } else {
+                        for sub_idx in run_start..run_end {
+                            if let TranscriptBlock::ToolCard {
+                                tool_name,
+                                title,
+                                target_path,
+                                completed,
+                                is_error,
+                                summary,
+                                full_output,
+                                expanded,
+                                ..
+                            } = &cur_thread.blocks[sub_idx]
+                            {
+                                feed = feed.child(render_compact_tool_row(
+                                    sub_idx,
+                                    tool_name,
+                                    title,
+                                    target_path.as_ref(),
+                                    *completed,
+                                    *is_error,
+                                    summary,
+                                    full_output,
+                                    *expanded,
+                                    false,
+                                    ws,
+                                    cx,
+                                ));
+                            }
+                        }
                     }
-                    feed = feed.child(card_div);
+                    idx = run_end;
+                    continue;
                 }
                 TranscriptBlock::PermissionRequest {
                     tool_name,
@@ -1557,6 +2760,7 @@ pub fn render_transcript_body(
                     );
                 }
             }
+            idx += 1;
         }
     }
 
@@ -2759,7 +3963,7 @@ pub fn render_composer_box(
             })
             .child(chips)
             .child(
-                // Row 3: Scrollable, wrapping multiline input area with real blinking caret & Ctrl+A highlight
+                // Row 3: Scrollable, wrapping multiline input area with real blinking caret, Ctrl+A highlight & auto-scroll
                 div()
                     .id("ai-composer-input-scroll")
                     .w_full()
@@ -2769,6 +3973,7 @@ pub fn render_composer_box(
                     .px(px(4.0))
                     .rounded(px(5.0))
                     .overflow_y_scroll()
+                    .track_scroll(&ws.composer_input_scroll_handle)
                     .whitespace_normal()
                     .bg(if focused && ws.input_all_selected {
                         Rgba { a: 0.22, ..palette.primary }
@@ -2776,7 +3981,8 @@ pub fn render_composer_box(
                         Rgba { a: 0.0, ..t.bg_editor }
                     })
                     .cursor_text()
-                    .text_size(px(13.0))
+                    .text_size(px(12.5))
+                    .line_height(px(18.5))
                     .text_color(if cur_thread.draft_input.is_empty() && !focused {
                         t.text_muted
                     } else {
@@ -3715,12 +4921,12 @@ pub fn render_chat_mode(
                         .rounded(px(4.0))
                         .bg(if !ws.chat_show_archived { palette.subtle_bg } else { t.bg_editor })
                         .border_1()
-                        .border_color(if !ws.chat_show_archived { palette.primary } else { t.border_hairline })
+                        .border_color(if !ws.chat_show_archived { t.border_subtle } else { t.border_hairline })
                         .cursor_pointer()
                         .flex()
                         .justify_center()
                         .text_size(px(10.5))
-                        .text_color(if !ws.chat_show_archived { palette.primary } else { t.text_muted })
+                        .text_color(if !ws.chat_show_archived { t.text_primary } else { t.text_muted })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
@@ -3737,12 +4943,12 @@ pub fn render_chat_mode(
                         .rounded(px(4.0))
                         .bg(if ws.chat_show_archived { palette.subtle_bg } else { t.bg_editor })
                         .border_1()
-                        .border_color(if ws.chat_show_archived { palette.primary } else { t.border_hairline })
+                        .border_color(if ws.chat_show_archived { t.border_subtle } else { t.border_hairline })
                         .cursor_pointer()
                         .flex()
                         .justify_center()
                         .text_size(px(10.5))
-                        .text_color(if ws.chat_show_archived { palette.primary } else { t.text_muted })
+                        .text_color(if ws.chat_show_archived { t.text_primary } else { t.text_muted })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
@@ -3907,7 +5113,7 @@ pub fn render_chat_mode(
                 .rounded(px(6.0))
                 .bg(if active { palette.subtle_bg } else { t.bg_panel })
                 .border_1()
-                .border_color(if active { palette.primary } else { t.bg_panel })
+                .border_color(if active { t.border_subtle } else { t.bg_panel })
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
@@ -4754,32 +5960,90 @@ pub fn render_chat_mode(
                             );
                         }
                         TranscriptBlock::AssistantMarkdown { text, .. } => {
-                            feed = feed.child(
-                                div()
-                                    .w_full()
-                                    .p(px(6.0))
-                                    .text_size(px(ws.settings.chat_ai_font_size.clamp(10.0, 24.0)))
-                                    .text_color(t.text_secondary)
-                                    .child(text.chars().take(600).collect::<String>()),
-                            );
+                            feed = feed.child(render_rich_assistant_markdown(text, ws, cx));
                         }
-                        TranscriptBlock::ToolCard { title, summary, .. } => {
-                            feed = feed.child(
-                                div()
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(t.bg_editor)
-                                    .border_1()
-                                    .border_color(t.border_hairline)
-                                    .text_size(px(10.5))
-                                    .text_color(t.text_muted)
-                                    .child(format!(
-                                        "⚙ {title}: {}",
-                                        summary.chars().take(120).collect::<String>()
-                                    )),
+                        TranscriptBlock::ToolCard {
+                            tool_name,
+                            title,
+                            target_path,
+                            completed,
+                            is_error,
+                            ..
+                        } => {
+                            let meta = tool_card_visuals(
+                                tool_name,
+                                target_path.is_some(),
+                                *completed,
+                                *is_error,
+                                t,
+                                &palette,
                             );
+                            let mono_font =
+                                crate::resolved_mono_font(&ws.settings.editor_font_family);
+                            let display_title =
+                                if meta.category == ToolCategory::Run && !title.starts_with('$') {
+                                    format!("$ {title}")
+                                } else {
+                                    title.clone()
+                                };
+                            let mut row = h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .gap(px(6.0))
+                                .items_center()
+                                .rounded(px(5.0))
+                                .bg(t.bg_editor)
+                                .border_1()
+                                .border_color(if *is_error {
+                                    t.accent_danger
+                                } else {
+                                    t.border_hairline
+                                })
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded(px(3.0))
+                                        .flex_shrink_0()
+                                        .bg(meta.dot_color),
+                                )
+                                .child(
+                                    svg()
+                                        .path(meta.svg_path)
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(meta.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(meta.accent)
+                                        .flex_shrink_0()
+                                        .child(meta.verb),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .when(meta.is_mono_target, |el| el.font_family(mono_font))
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_primary)
+                                        .child(display_title),
+                                );
+                            if *is_error || !*completed {
+                                row = row.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(meta.dot_color)
+                                        .flex_shrink_0()
+                                        .child(if *is_error { "Error" } else { "Running…" }),
+                                );
+                            }
+                            feed = feed.child(row);
                         }
                         _ => {}
                     }

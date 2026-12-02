@@ -326,6 +326,101 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
         );
     }
 
+    if let Some(active_code_tab) = ws
+        .active_tab_idx
+        .and_then(|i| ws.open_tabs.get(i))
+        .filter(|tab| matches!(tab.kind, OpenDocumentKind::Code(_)))
+    {
+        let root_for_run = std::path::PathBuf::from(&ws.project_path);
+        let run_spec = vsix_ext::tasks_runner::resolve_run_or_compile_command(
+            &active_code_tab.path,
+            &root_for_run,
+            false,
+        );
+        let ext_low = active_code_tab
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_html = matches!(ext_low.as_str(), "html" | "htm");
+        if run_spec.is_some() || is_html {
+            let lang_tag = if is_html {
+                "HTML".to_string()
+            } else {
+                run_spec
+                    .as_ref()
+                    .map(|s| s.language_label.to_string())
+                    .unwrap_or_default()
+            };
+            let run_label = if is_html { "Preview" } else { "Run" };
+            tab_actions = tab_actions
+                .child(
+                    h_flex()
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .gap(px(4.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .bg(Rgba { a: 0.14, ..t.accent_emerald })
+                        .border_1()
+                        .border_color(Rgba { a: 0.28, ..t.accent_emerald })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Rgba { a: 0.24, ..t.accent_emerald }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.run_active_file(false, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.accent_emerald)
+                                .child("▶"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child(format!("{run_label} {lang_tag}")),
+                        ),
+                );
+            if !is_html {
+                tab_actions = tab_actions.child(
+                    h_flex()
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .gap(px(4.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_popover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.run_active_file(true, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(t.text_secondary)
+                                .child("Build"),
+                        ),
+                );
+            }
+        }
+    }
+
     tab_actions = tab_actions.child(
         h_flex()
             .size(px(24.0))
@@ -820,9 +915,11 @@ fn get_cached_markdown_doc(
     let ver = ed.buffer.version;
     let len = ed.buffer.len_bytes();
     MD_PREVIEW_CACHE.with(|cell| {
-        if let Some((ref cp, cv, cl, ref doc)) = *cell.borrow() {
-            if cp == path && cv == ver && cl == len {
-                return std::sync::Arc::clone(doc);
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some((ref cp, cv, cl, ref doc)) = *guard {
+                if cp == path && cv == ver && cl == len {
+                    return std::sync::Arc::clone(doc);
+                }
             }
         }
         let total_lines = ed.buffer.len_lines();
@@ -832,7 +929,9 @@ fn get_cached_markdown_doc(
             full_text.push('\n');
         }
         let doc = std::sync::Arc::new(crate::v114_features::parse_markdown_document(&full_text));
-        *cell.borrow_mut() = Some((path.to_path_buf(), ver, len, std::sync::Arc::clone(&doc)));
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some((path.to_path_buf(), ver, len, std::sync::Arc::clone(&doc)));
+        }
         doc
     })
 }
@@ -844,9 +943,11 @@ fn get_cached_json_lines(
     let ver = ed.buffer.version;
     let len = ed.buffer.len_bytes();
     JSON_PREVIEW_CACHE.with(|cell| {
-        if let Some((ref cp, cv, cl, ref lines)) = *cell.borrow() {
-            if cp == path && cv == ver && cl == len {
-                return std::sync::Arc::clone(lines);
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some((ref cp, cv, cl, ref lines)) = *guard {
+                if cp == path && cv == ver && cl == len {
+                    return std::sync::Arc::clone(lines);
+                }
             }
         }
         let total_lines = ed.buffer.len_lines();
@@ -861,7 +962,9 @@ fn get_cached_json_lines(
             .unwrap_or(full_text);
         let vec_lines: Vec<String> = pretty.lines().map(|l| l.to_string()).collect();
         let arc = std::sync::Arc::new(vec_lines);
-        *cell.borrow_mut() = Some((path.to_path_buf(), ver, len, std::sync::Arc::clone(&arc)));
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = Some((path.to_path_buf(), ver, len, std::sync::Arc::clone(&arc)));
+        }
         arc
     })
 }
@@ -1728,6 +1831,7 @@ fn render_code_editor(
     let focused_editor = ws.input_target == InputTarget::Editor;
 
     let mut lines_col = v_flex()
+        .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
@@ -1925,13 +2029,34 @@ fn render_code_editor(
             );
         }
 
+        let row_line_len = text.len();
         let mut code_row = h_flex()
             .flex_1()
             .min_w_0()
             .pl(px(10.0))
             .pr(px(12.0))
             .items_center()
-            .overflow_hidden();
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, _cx| {
+                if !this.lsp_popup_completions.is_empty() || row_line_len == 0 {
+                    return;
+                }
+                let mx: f32 = ev.position.x.into();
+                let left_off = if this.docks.left_visible {
+                    44.0 + this.docks.left_width
+                } else {
+                    44.0
+                } + 62.0;
+                let char_w = font_sz.max(10.0) * 0.60;
+                let col_est = (((mx - left_off) / char_w).round().max(0.0) as usize)
+                    .min(row_line_len.saturating_sub(1));
+                let same_cell = this
+                    .editor_hover_pending
+                    .is_some_and(|(pr, pc, _)| pr == row && pc.abs_diff(col_est) <= 2);
+                if !same_cell {
+                    this.editor_hover_pending = Some((row, col_est, std::time::Instant::now()));
+                }
+            }));
         if !ws.settings.word_wrap {
             code_row = code_row.whitespace_nowrap();
         }
@@ -2014,13 +2139,47 @@ fn render_code_editor(
                         .w(px(2.0))
                         .h(px(line_h - 4.0))
                         .bg(palette.primary),
-                })
-                .child(
-                    div()
-                        .text_size(px(font_sz))
-                        .text_color(t.text_primary)
-                        .child(right_part.to_string()),
-                );
+                });
+            if is_active && !has_selection {
+                if let Some(ghost) = ws.editor_ghost_text.as_deref() {
+                    if !ghost.is_empty() {
+                        let first_ghost = ghost.lines().next().unwrap_or(ghost);
+                        let extra_lines = ghost.lines().count().saturating_sub(1);
+                        let chip_txt = if extra_lines > 0 {
+                            format!("+{extra_lines}L · Tab")
+                        } else {
+                            "Tab".to_string()
+                        };
+                        code_row = code_row
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .italic()
+                                    .text_color(Rgba { a: 0.46, ..t.text_muted })
+                                    .child(first_ghost.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .ml(px(6.0))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(Rgba { a: 0.55, ..t.bg_elevated })
+                                    .border_1()
+                                    .border_color(t.border_hairline)
+                                    .text_size(px(9.5))
+                                    .text_color(t.text_muted)
+                                    .child(chip_txt),
+                            );
+                    }
+                }
+            }
+            code_row = code_row.child(
+                div()
+                    .text_size(px(font_sz))
+                    .text_color(t.text_primary)
+                    .child(right_part.to_string()),
+            );
         } else if spans.is_empty() {
             let file_ext = path
                 .extension()
@@ -2194,30 +2353,168 @@ fn render_code_editor(
         lines_col = lines_col.child(row_el.child(code_row));
     }
 
-    // Inline Floating LSP Autocomplete Dropdown & Hover Tooltip on the Editor Canvas
-    if !ws.lsp_popup_completions.is_empty() || ws.lsp_hover_tooltip.is_some() {
+    // VS Code-style Floating Caret-Anchored IntelliSense, SVG Icon Preview, Hover, Signature Help & Quick Fix
+    let has_editor_overlay = !ws.lsp_popup_completions.is_empty()
+        || ws.lsp_hover_tooltip.is_some()
+        || ws.editor_signature_help.is_some()
+        || !ws.editor_code_actions.is_empty();
+    if has_editor_overlay {
+        let caret_vis_row = active_pt.row.saturating_sub(first_row);
+        let sticky_off = if ws.settings.sticky_scroll_enabled && first_row > 0 { 22.0 } else { 0.0 };
+        let caret_y = sticky_off + (caret_vis_row as f32 + 1.0) * line_h + 4.0;
+        let caret_x = (60.0 + (active_pt.column as f32) * (font_sz * 0.60)).clamp(58.0, 440.0);
+        let flip_up = caret_vis_row + 10 > visible_rows && caret_y > 240.0;
+
         let mut lsp_overlay = v_flex()
-            .w_full()
-            .px(px(58.0))
-            .py(px(6.0))
+            .absolute()
+            .left(px(caret_x))
             .gap(px(6.0))
-            .bg(t.bg_panel)
-            .border_t_1()
-            .border_color(palette.primary);
+            .max_w(px(720.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+        if flip_up {
+            lsp_overlay = lsp_overlay.bottom(px(14.0));
+        } else {
+            lsp_overlay = lsp_overlay.top(px(caret_y));
+        }
+
+        // 1. Signature Help Bar (Parameter Hints on `(` / `,`)
+        if let Some((sig_label, sig_doc, _active_param)) = &ws.editor_signature_help {
+            lsp_overlay = lsp_overlay.child(
+                v_flex()
+                    .w(px(420.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .gap(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(sig_label.clone()),
+                    )
+                    .when(!sig_doc.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.text_secondary)
+                                .child(sig_doc.chars().take(200).collect::<String>()),
+                        )
+                    }),
+            );
+        }
+
+        // 2. Quick Fix / Code Actions Menu (`Ctrl+.`)
+        if !ws.editor_code_actions.is_empty() {
+            let mut qa_box = v_flex()
+                .w(px(340.0))
+                .rounded(px(6.0))
+                .bg(t.bg_panel)
+                .border_1()
+                .border_color(t.border_subtle)
+                .shadow_lg()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .bg(t.bg_elevated)
+                        .border_b_1()
+                        .border_color(t.border_hairline)
+                        .text_size(px(10.0))
+                        .text_color(t.text_muted)
+                        .child("Quick Fix / Code Actions (Ctrl+.)"),
+                );
+            for act in ws.editor_code_actions.iter().take(8) {
+                let act_clone = act.clone();
+                qa_box = qa_box.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .gap(px(6.0))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_popover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.apply_editor_code_action(&act_clone);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(t.accent_secondary)
+                                .child("💡"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_primary)
+                                .truncate()
+                                .child(act.title.clone()),
+                        ),
+                );
+            }
+            lsp_overlay = lsp_overlay.child(qa_box);
+        }
+
+        // 3. Hover Tooltip Card (with Real SVG Icon Preview for Font Awesome & Extensions)
         if let Some(hover) = &ws.lsp_hover_tooltip {
+            let hover_svg_path = ws
+                .lsp_hover_icon_svg
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_file() && std::fs::metadata(p).map(|m| m.len() >= 20).unwrap_or(false));
             lsp_overlay = lsp_overlay.child(
                 h_flex()
-                    .w_full()
+                    .w(px(420.0))
                     .justify_between()
                     .items_start()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow_lg()
+                    .when_some(hover_svg_path, |row, svg_p| {
+                        row.child(
+                            div()
+                                .size(px(56.0))
+                                .p(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(gpui::rgba(0xffffffff))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(svg_p)
+                                        .size(px(44.0))
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
                             .font_family(crate::resolved_mono_font("JetBrains Mono"))
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(t.text_primary)
-                            .child(hover.chars().take(240).collect::<String>()),
+                            .child(hover.chars().take(320).collect::<String>()),
                     )
                     .child(
                         div()
@@ -2231,7 +2528,9 @@ fn render_code_editor(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
                                     this.lsp_hover_tooltip = None;
+                                    this.lsp_hover_icon_svg = None;
                                     cx.notify();
                                 }),
                             )
@@ -2239,29 +2538,71 @@ fn render_code_editor(
                     ),
             );
         }
+
+        // 4. VS Code-style Vertical IntelliSense Popup + Side Documentation & Real SVG Icon Preview
         if !ws.lsp_popup_completions.is_empty() {
-            let mut comp_row = h_flex().w_full().gap(px(6.0)).flex_wrap().items_center();
-            comp_row = comp_row.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(palette.primary)
-                    .child(i18n::tr("LSP Completions (Enter / Click):")),
-            );
-            for (ci, item) in ws.lsp_popup_completions.iter().take(10).enumerate() {
-                let is_sel = ci == ws.lsp_popup_selected;
+            let total = ws.lsp_popup_completions.len().min(12);
+            let sel_idx = ws.lsp_popup_selected.min(total.saturating_sub(1));
+            let window_size = 7usize;
+            let start_idx = if sel_idx >= window_size {
+                sel_idx + 1 - window_size
+            } else {
+                0
+            };
+            let end_idx = (start_idx + window_size).min(total);
+            let selected_item = ws.lsp_popup_completions.get(sel_idx);
+
+            let mut list_col = v_flex()
+                .w(px(340.0))
+                .rounded(px(6.0))
+                .bg(t.bg_elevated)
+                .border_1()
+                .border_color(t.border_subtle)
+                .shadow_lg()
+                .overflow_hidden();
+
+            for (ci, item) in ws
+                .lsp_popup_completions
+                .iter()
+                .enumerate()
+                .skip(start_idx)
+                .take(end_idx.saturating_sub(start_idx))
+            {
+                let is_sel = ci == sel_idx;
                 let ins = item.clone();
-                comp_row = comp_row.child(
-                    div()
+                let kind_color = match item.kind.as_str() {
+                    "Icon" | "Ext" => t.accent_emerald,
+                    "Fn" | "Method" | "Ctor" => palette.primary,
+                    "Snip" => t.accent_secondary,
+                    "Kw" | "Type" | "Struct" | "Class" | "Enum" | "Iface" => t.syntax.keyword,
+                    _ => t.text_muted,
+                };
+                let badge_label = if item.source == "ext" && item.kind == "Text" {
+                    "Ext"
+                } else {
+                    item.kind.as_str()
+                };
+                list_col = list_col.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(24.0))
                         .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .bg(if is_sel { palette.primary } else { t.bg_elevated })
-                        .border_1()
-                        .border_color(if is_sel { palette.primary } else { t.border_subtle })
+                        .gap(px(8.0))
+                        .items_center()
+                        .justify_between()
+                        .bg(if is_sel {
+                            palette.subtle_bg
+                        } else {
+                            Rgba { a: 0.0, ..t.bg_elevated }
+                        })
+                        .border_l_2()
+                        .border_color(if is_sel {
+                            t.accent_emerald
+                        } else {
+                            Rgba { a: 0.0, ..t.bg_elevated }
+                        })
                         .cursor_pointer()
-                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
-                        .text_size(px(11.5))
-                        .text_color(if is_sel { t.text_on_accent } else { t.text_primary })
+                        .hover(|s| s.bg(t.bg_popover))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _win, cx| {
@@ -2270,10 +2611,172 @@ fn render_code_editor(
                                 cx.notify();
                             }),
                         )
-                        .child(item.clone()),
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .items_center()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(Rgba { a: 0.16, ..kind_color })
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(kind_color)
+                                        .child(badge_label.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(t.text_primary)
+                                        .truncate()
+                                        .child(item.label.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(if item.detail.is_empty() {
+                                    if item.source == "ext" {
+                                        "Extension".to_string()
+                                    } else {
+                                        String::new()
+                                    }
+                                } else {
+                                    item.detail.clone()
+                                }),
+                        ),
                 );
             }
-            lsp_overlay = lsp_overlay.child(comp_row);
+
+            let source_hint = selected_item
+                .map(|s| match s.source.as_str() {
+                    "ext" => "VS Code Extension",
+                    "lsp" => "LSP",
+                    "vsix" => "VSIX Snippet",
+                    "lang" => "Language",
+                    _ => "Buffer",
+                })
+                .unwrap_or("IntelliSense");
+            list_col = list_col.child(
+                h_flex()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .justify_between()
+                    .items_center()
+                    .bg(t.bg_panel)
+                    .border_t_1()
+                    .border_color(t.border_hairline)
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(t.text_muted)
+                            .child("Tab/Enter · ↑↓ · Esc"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(t.text_secondary)
+                            .child(format!("{source_hint} ({}/{})", sel_idx + 1, ws.lsp_popup_completions.len())),
+                    ),
+            );
+
+            let mut popup_row = h_flex().items_start().gap(px(8.0)).child(list_col);
+
+            // Side documentation + REAL 64x64 Font Awesome SVG icon preview!
+            if let Some(sel) = selected_item {
+                let doc_svg = sel
+                    .icon_svg_path
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_file() && std::fs::metadata(p).map(|m| m.len() >= 20).unwrap_or(false));
+                if !sel.documentation.trim().is_empty() || doc_svg.is_some() {
+                    popup_row = popup_row.child(
+                        v_flex()
+                            .w(px(300.0))
+                            .p(px(10.0))
+                            .gap(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_elevated)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .shadow_lg()
+                            .when_some(doc_svg, |col, svg_p| {
+                                col.child(
+                                    h_flex()
+                                        .gap(px(10.0))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .size(px(64.0))
+                                                .p(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(gpui::rgba(0xffffffff))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    img(svg_p)
+                                                        .size(px(52.0))
+                                                        .object_fit(gpui::ObjectFit::Contain),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
+                                                        .text_size(px(12.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(t.text_primary)
+                                                        .child(sel.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.accent_emerald)
+                                                        .child("Live Icon Preview"),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(sel.icon_svg_path.is_none(), |col| {
+                                col.child(
+                                    div()
+                                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(sel.label.clone()),
+                                )
+                            })
+                            .when(!sel.documentation.trim().is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_secondary)
+                                        .child(sel.documentation.chars().take(280).collect::<String>()),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            lsp_overlay = lsp_overlay.child(popup_row);
         }
         lines_col = lines_col.child(lsp_overlay);
     }
@@ -4454,6 +4957,14 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     custom_term_bg
                 };
                 let canvas_bg = custom_term_bg;
+                let term_bounds = if is_split {
+                    ws.split_term_bounds.clone()
+                } else {
+                    ws.primary_term_bounds.clone()
+                };
+                let term_bounds_move = term_bounds.clone();
+                let term_cols = pty_opt.map(|p| p.grid_cols()).unwrap_or(120);
+                let term_rows_count = pty_opt.map(|p| p.plain_rows().len()).unwrap_or(24);
                 let mut pane = v_flex()
                     .relative()
                     .flex_1()
@@ -4508,11 +5019,104 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             cx.notify();
                         }),
                     )
+                    .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, cx| {
+                        if this.terminal_sel_dragging && this.terminal_sel_is_split == is_split {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.terminal_sel_dragging = false;
+                                cx.notify();
+                                return;
+                            }
+                            let (r, c) = crate::necoder_parity::terminal_point_to_cell(
+                                ev.position,
+                                term_bounds_move.get(),
+                                0.0,
+                                0.0,
+                                10.0,
+                                6.0,
+                                char_w,
+                                row_h,
+                                term_rows_count.max(1),
+                                term_cols.max(1),
+                            );
+                            if this.terminal_sel_end != Some((r, c)) {
+                                this.terminal_sel_end = Some((r, c));
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            if this.terminal_sel_dragging && this.terminal_sel_is_split == is_split {
+                                this.terminal_sel_dragging = false;
+                                if this.settings.terminal_copy_on_select {
+                                    if let (Some(a), Some(b)) =
+                                        (this.terminal_sel_anchor, this.terminal_sel_end)
+                                    {
+                                        if a != b {
+                                            let pty_ref = if is_split {
+                                                this.split_interactive_pty.as_ref()
+                                            } else {
+                                                this.interactive_pty.as_ref()
+                                            };
+                                            if let Some(pty) = pty_ref {
+                                                let rows = pty.plain_rows();
+                                                let txt =
+                                                    crate::pty_terminal::extract_char_selection(
+                                                        &rows, a, b,
+                                                    );
+                                                if !txt.trim().is_empty() {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(txt),
+                                                    );
+                                                    this.settings_status_toast =
+                                                        "Copied terminal selection".into();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _ev, _win, cx| {
                             this.input_target = InputTarget::TerminalInput;
                             this.terminal_split_focused = is_split;
+                            // Smart right-click: copy active selection if present, else paste clipboard!
+                            if this.terminal_sel_is_split == is_split {
+                                if let (Some(a), Some(b)) =
+                                    (this.terminal_sel_anchor, this.terminal_sel_end)
+                                {
+                                    if a != b {
+                                        let pty_ref = if is_split {
+                                            this.split_interactive_pty.as_ref()
+                                        } else {
+                                            this.interactive_pty.as_ref()
+                                        };
+                                        if let Some(pty) = pty_ref {
+                                            let rows = pty.plain_rows();
+                                            let txt = crate::pty_terminal::extract_char_selection(
+                                                &rows, a, b,
+                                            );
+                                            if !txt.is_empty() {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(txt),
+                                                );
+                                                this.terminal_sel_anchor = None;
+                                                this.terminal_sel_end = None;
+                                                this.terminal_sel_dragging = false;
+                                                this.settings_status_toast =
+                                                    "Copied terminal selection".into();
+                                                cx.notify();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text()) {
                                 let target_pty = if is_split {
                                     &mut this.split_interactive_pty
@@ -4530,18 +5134,23 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 if let Some(pty) = pty_opt {
                     let grid_rows = pty.render_grid_rows(pane_focused);
                     let plain_rows = pty.plain_rows();
-                    let search_hits: std::collections::HashSet<usize> = if ws.terminal_search_open
+                    let search_hit_list: Vec<usize> = if ws.terminal_search_open
                         && !ws.terminal_search_query.trim().is_empty()
                     {
                         crate::v113_features::search_terminal_rows(
                             &plain_rows,
                             &ws.terminal_search_query,
                         )
-                        .into_iter()
-                        .collect()
                     } else {
-                        std::collections::HashSet::new()
+                        Vec::new()
                     };
+                    let active_search_row: Option<usize> = if search_hit_list.is_empty() {
+                        None
+                    } else {
+                        Some(search_hit_list[ws.terminal_search_match_idx % search_hit_list.len()])
+                    };
+                    let search_hits: std::collections::HashSet<usize> =
+                        search_hit_list.iter().copied().collect();
                     let sel_bounds = if ws.terminal_sel_is_split == is_split {
                         match (ws.terminal_sel_anchor, ws.terminal_sel_end) {
                             (Some(a), Some(b)) => Some(if a <= b { (a, b) } else { (b, a) }),
@@ -4562,6 +5171,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     } else {
                         0.0
                     };
+                    let grid_rows_len = grid_rows.len().max(1);
                     let to_rgba = |rgb: (u8, u8, u8)| -> Rgba {
                         Rgba {
                             r: rgb.0 as f32 / 255.0,
@@ -4587,6 +5197,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 || plain_line.contains("panicked at")
                                 || plain_line.contains("Traceback"));
                         let is_search_hit = search_hits.contains(&row_idx);
+                        let is_active_search_hit = active_search_row == Some(row_idx);
                         let row_col_sel: Option<(usize, usize)> = sel_bounds.and_then(|((r0, c0), (r1, c1))| {
                             if row_idx < r0 || row_idx > r1 {
                                 return None;
@@ -4596,6 +5207,8 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             let hi = if row_idx == r1 { c1.min(line_len) } else { line_len };
                             Some((lo, hi.max(lo)))
                         });
+                        let tb_down = term_bounds.clone();
+                        let tb_move = term_bounds.clone();
 
                         let mut line_div = h_flex()
                             .relative()
@@ -4603,8 +5216,11 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             .w_full()
                             .h(px(row_h))
                             .items_center()
-                            .when(row_col_sel.is_none() && is_search_hit, |d| {
-                                d.bg(Rgba { a: 0.20, ..t.accent_secondary })
+                            .when(row_col_sel.is_none() && is_active_search_hit, |d| {
+                                d.bg(Rgba { a: 0.36, ..palette.primary })
+                            })
+                            .when(row_col_sel.is_none() && !is_active_search_hit && is_search_hit, |d| {
+                                d.bg(Rgba { a: 0.18, ..t.accent_secondary })
                             })
                             .when_some(row_col_sel, |d, (clo, chi)| {
                                 d.child(
@@ -4624,10 +5240,21 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
                                         this.input_target = InputTarget::TerminalInput;
                                         this.terminal_split_focused = is_split;
-                                        let mx: f32 = ev.position.x.into();
-                                        let col = ((mx - pane_left_est - 8.0) / char_w).floor().max(0.0) as usize;
-                                        if alt_bg {
+                                        let (_, col) = crate::necoder_parity::terminal_point_to_cell(
+                                            ev.position,
+                                            tb_down.get(),
+                                            pane_left_est,
+                                            0.0,
+                                            10.0,
+                                            6.0,
+                                            char_w,
+                                            row_h,
+                                            grid_rows_len,
+                                            term_cols.max(1),
+                                        );
+                                        if alt_bg && !ev.modifiers.shift {
                                             // SGR 1006 Mouse Forwarding to TUI apps (vim, btop, lazygit, omp)
+                                            // Hold Shift + drag to force local text selection inside TUI apps!
                                             let target_pty = if is_split {
                                                 &mut this.split_interactive_pty
                                             } else {
@@ -4641,7 +5268,8 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             cx.notify();
                                             return;
                                         }
-                                        if ev.modifiers.shift {
+                                        if ev.modifiers.shift && !alt_bg {
+                                            this.terminal_sel_is_split = is_split;
                                             if this.terminal_sel_anchor.is_none() {
                                                 this.terminal_sel_anchor = Some((row_idx, col));
                                             }
@@ -4718,16 +5346,28 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 },
                             )
                             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, cx| {
-                                if this.terminal_sel_dragging && !alt_bg {
+                                if this.terminal_sel_dragging && this.terminal_sel_is_split == is_split {
                                     if ev.pressed_button != Some(MouseButton::Left) {
                                         this.terminal_sel_dragging = false;
                                         cx.notify();
                                         return;
                                     }
-                                    let mx: f32 = ev.position.x.into();
-                                    let col = ((mx - pane_left_est - 8.0) / char_w).floor().max(0.0) as usize;
-                                    this.terminal_sel_end = Some((row_idx, col));
-                                    cx.notify();
+                                    let (_, col) = crate::necoder_parity::terminal_point_to_cell(
+                                        ev.position,
+                                        tb_move.get(),
+                                        pane_left_est,
+                                        0.0,
+                                        10.0,
+                                        6.0,
+                                        char_w,
+                                        row_h,
+                                        grid_rows_len,
+                                        term_cols.max(1),
+                                    );
+                                    if this.terminal_sel_end != Some((row_idx, col)) {
+                                        this.terminal_sel_end = Some((row_idx, col));
+                                        cx.notify();
+                                    }
                                 }
                             }))
                             .on_mouse_up(
@@ -5137,6 +5777,12 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         pane = pane.child(line_div);
                     }
                     if ws.terminal_search_open && !is_split {
+                        let hit_total = search_hit_list.len();
+                        let hit_lbl = if hit_total == 0 {
+                            "0/0".to_string()
+                        } else {
+                            format!("{}/{hit_total}", (ws.terminal_search_match_idx % hit_total) + 1)
+                        };
                         pane = pane.child(
                             h_flex()
                                 .absolute()
@@ -5144,11 +5790,11 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 .top(px(6.0))
                                 .px(px(8.0))
                                 .py(px(4.0))
-                                .gap(px(6.0))
+                                .gap(px(5.0))
                                 .rounded(px(6.0))
                                 .bg(t.bg_popover)
                                 .border_1()
-                                .border_color(palette.primary)
+                                .border_color(t.border_subtle)
                                 .items_center()
                                 .child(div().text_size(px(10.5)).text_color(t.text_muted).child(i18n::tr("Find:")))
                                 .child(
@@ -5166,7 +5812,52 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     div()
                                         .text_size(px(10.0))
                                         .text_color(t.accent_secondary)
-                                        .child(format!("{} hit(s)", search_hits.len())),
+                                        .child(hit_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }))
+                                        .text_size(px(9.5))
+                                        .text_color(t.text_muted)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if hit_total > 0 {
+                                                    this.terminal_search_match_idx = if this.terminal_search_match_idx == 0 {
+                                                        hit_total - 1
+                                                    } else {
+                                                        this.terminal_search_match_idx - 1
+                                                    };
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("▲"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }))
+                                        .text_size(px(9.5))
+                                        .text_color(t.text_muted)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if hit_total > 0 {
+                                                    this.terminal_search_match_idx =
+                                                        (this.terminal_search_match_idx + 1) % hit_total;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("▼"),
                                 )
                                 .child(
                                     div()
@@ -5180,6 +5871,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                                 cx.stop_propagation();
                                                 this.terminal_search_open = false;
                                                 this.terminal_search_query.clear();
+                                                this.terminal_search_match_idx = 0;
                                                 cx.notify();
                                             }),
                                         )
@@ -5301,7 +5993,12 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             .child(i18n::tr("Click anywhere here to start interactive CLI shell (supports claude, omp, opencode, agy, codex, vim, git)...")),
                     );
                 }
-                pane
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(crate::necoder_parity::RecordedBounds::new(pane, term_bounds))
             };
 
             // Nakroth-style CLI quick-launcher bar inside terminal (1-click launch claude/omp/opencode/agy/codex or restart shell)

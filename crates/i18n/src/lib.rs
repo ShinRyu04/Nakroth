@@ -81,7 +81,10 @@ static CATALOG: Lazy<RwLock<I18nCatalog>> = Lazy::new(|| {
     tables.insert(Locale::Th, parse_yaml_flat(TH_YAML));
     tables.insert(Locale::Ja, parse_yaml_flat(JA_YAML));
     let mut phrases = HashMap::new();
-    phrases.insert(Locale::Id, parse_yaml_flat(ID_PHRASES));
+    let mut id_phrases = parse_yaml_flat(ID_PHRASES);
+    // Worktree adoption means taking ownership ("Adopsi"), not applying ("Terapkan").
+    id_phrases.insert("Adopt".to_string(), "Adopsi".to_string());
+    phrases.insert(Locale::Id, id_phrases);
     phrases.insert(Locale::Zh, parse_yaml_flat(ZH_PHRASES));
     phrases.insert(Locale::Vi, parse_yaml_flat(VI_PHRASES));
     phrases.insert(Locale::Th, parse_yaml_flat(TH_PHRASES));
@@ -176,9 +179,16 @@ mod tests {
         set_locale(Locale::Id);
         assert_eq!(t("action.send"), "Kirim");
         assert_eq!(tr("Connection per agent"), "Koneksi per agen");
+        assert_eq!(tr("Adopt"), "Adopsi");
+        assert_eq!(tr("+ Task"), "+ Tugas");
+        assert_eq!(tr("Captain"), "Kapten");
+        assert_eq!(tr("Formation"), "Formasi");
         set_locale(Locale::En);
         assert_eq!(t("action.send"), "Send");
         assert_eq!(tr("Connection per agent"), "Connection per agent");
+        assert_eq!(tr("Adopt"), "Adopt");
+        assert_eq!(tr("+ Task"), "+ Task");
+        assert_eq!(tr("Captain"), "Captain");
         set_locale(Locale::Zh);
         assert_eq!(t("action.send"), "发送");
         assert_eq!(tr("Connection per agent"), "每个智能体的连接");

@@ -18,6 +18,7 @@ const NODE_HOST_SCRIPT: &str = r#"
 const Module = require('module');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const readline = require('readline');
 
 function send(msg) {
@@ -157,10 +158,55 @@ class Diagnostic {
     this.range = range; this.message = message; this.severity = severity;
   }
 }
-const CompletionItemKind = { Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Class: 6, Interface: 7, Module: 8, Property: 9, Unit: 10, Value: 11, Enum: 12, Keyword: 13, Snippet: 14 };
-class CompletionItem { constructor(label, kind = 0) { this.label = label; this.kind = kind; } }
+const CompletionItemKind = {
+  Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Class: 6,
+  Interface: 7, Module: 8, Property: 9, Unit: 10, Value: 11, Enum: 12, Keyword: 13,
+  Snippet: 14, Color: 15, File: 16, Reference: 17, Folder: 18, EnumMember: 19,
+  Constant: 20, Struct: 21, Event: 22, Operator: 23, TypeParameter: 24,
+};
+const CompletionTriggerKind = { Invoke: 0, TriggerCharacter: 1, TriggerForIncompleteCompletions: 2 };
+const InlineCompletionTriggerKind = { Invoke: 0, Automatic: 1 };
+class CompletionItem {
+  constructor(label, kind = 0) {
+    this.label = label;
+    this.kind = kind;
+    this.detail = undefined;
+    this.documentation = undefined;
+    this.sortText = undefined;
+    this.filterText = undefined;
+    this.insertText = undefined;
+    this.range = undefined;
+    this.additionalTextEdits = undefined;
+    this.commitCharacters = undefined;
+    this.preselect = false;
+  }
+}
+class CompletionList {
+  constructor(items = [], isIncomplete = false) {
+    this.items = Array.isArray(items) ? items : [];
+    this.isIncomplete = Boolean(isIncomplete);
+  }
+}
+class InlineCompletionItem {
+  constructor(insertText, range, command) {
+    this.insertText = insertText;
+    this.range = range;
+    this.command = command;
+  }
+}
+class InlineCompletionList {
+  constructor(items = []) {
+    this.items = Array.isArray(items) ? items : [];
+  }
+}
 class MarkdownString {
-  constructor(value = '') { this.value = value; this.isTrusted = false; }
+  constructor(value = '', supportThemeIcons = false) {
+    this.value = value;
+    this.isTrusted = false;
+    this.supportThemeIcons = supportThemeIcons;
+    this.supportHtml = false;
+    this.baseUri = undefined;
+  }
   appendMarkdown(s) { this.value += s; return this; }
   appendText(s) { this.value += s; return this; }
   appendCodeblock(code, lang = '') { this.value += `\n\`\`\`${lang}\n${code}\n\`\`\`\n`; return this; }
@@ -177,7 +223,41 @@ class TreeItem {
     this.collapsibleState = collapsibleState;
   }
 }
-class CodeAction { constructor(title, kind) { this.title = title; this.kind = kind; } }
+class CodeAction {
+  constructor(title, kind) {
+    this.title = title;
+    this.kind = kind;
+    this.edit = undefined;
+    this.command = undefined;
+    this.isPreferred = false;
+  }
+}
+class SignatureHelp {
+  constructor() { this.signatures = []; this.activeSignature = 0; this.activeParameter = 0; }
+}
+class SignatureInformation {
+  constructor(label, documentation) { this.label = label; this.documentation = documentation; this.parameters = []; }
+}
+class ParameterInformation {
+  constructor(label, documentation) { this.label = label; this.documentation = documentation; }
+}
+class DocumentSymbol {
+  constructor(name, detail, kind, range, selectionRange) {
+    this.name = name; this.detail = detail; this.kind = kind;
+    this.range = range; this.selectionRange = selectionRange; this.children = [];
+  }
+}
+class SymbolInformation {
+  constructor(name, kind, containerName, location) {
+    this.name = name; this.kind = kind; this.containerName = containerName; this.location = location;
+  }
+}
+const SymbolKind = {
+  File: 0, Module: 1, Namespace: 2, Package: 3, Class: 4, Method: 5, Property: 6,
+  Field: 7, Constructor: 8, Enum: 9, Interface: 10, Function: 11, Variable: 12,
+  Constant: 13, String: 14, Number: 15, Boolean: 16, Array: 17, Object: 18,
+  Key: 19, Null: 20, EnumMember: 21, Struct: 22, Event: 23, Operator: 24, TypeParameter: 25,
+};
 const CodeActionKind = { Empty: '', QuickFix: 'quickfix', Refactor: 'refactor', Source: 'source', SourceOrganizeImports: 'source.organizeImports' };
 const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
 const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 };
@@ -196,6 +276,13 @@ let stateRoot = path.join(__dirname, 'state');
 const docs = new Map();
 const registeredCommands = new Map();
 const formatProviders = [];
+const completionProviders = [];
+const hoverProviders = [];
+const inlineCompletionProviders = [];
+const definitionProviders = [];
+const signatureHelpProviders = [];
+const codeActionProviders = [];
+const documentSymbolProviders = [];
 const webviewPanels = new Map();
 const webviewViewProviders = new Map();
 const customEditorProviders = new Map();
@@ -298,9 +385,177 @@ function makeTextDocument(filePath, languageId, text) {
       for (let r = 0; r < pos.line && r < lines.length; r++) off += lines[r].length + 1;
       return off + pos.character;
     },
+    getWordRangeAtPosition(pos, regex) {
+      if (!pos) return undefined;
+      const lines = getLines();
+      const lineText = lines[pos.line];
+      if (typeof lineText !== 'string') return undefined;
+      const ch = Math.max(0, Math.min(pos.character, lineText.length));
+      let re;
+      if (regex instanceof RegExp) {
+        const flags = regex.flags.includes('g') ? regex.flags : (regex.flags + 'g');
+        re = new RegExp(regex.source, flags);
+      } else {
+        re = /(-?\d*\.\d\w*)|([^\`\~\!\@\#\%\^\&\*\(\)\-\=\+\[\{\]\}\\\|\;\:\'\"\,\.\<\>\/\?\s]+)/g;
+      }
+      let m;
+      let best = undefined;
+      while ((m = re.exec(lineText)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          continue;
+        }
+        if (start <= ch && ch <= end) {
+          best = new Range(pos.line, start, pos.line, end);
+          break;
+        }
+        if (start > ch) break;
+      }
+      return best;
+    },
     save: async () => true,
     _setText(t) { content = t; this.version += 1; },
   };
+}
+
+function globToRegExp(glob) {
+  let g = String(glob || '').replace(/\\/g, '/');
+  let re = '^';
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*') {
+      if (g[i + 1] === '*') {
+        if (g[i + 2] === '/') { re += '(?:.*/)?'; i += 2; }
+        else { re += '.*'; i += 1; }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (c === '?') {
+      re += '[^/]';
+    } else if (c === '{') {
+      const close = g.indexOf('}', i + 1);
+      if (close !== -1) {
+        const alts = g.slice(i + 1, close).split(',').map(s => s.replace(/[.+^$|()[\]\\]/g, '\\$&'));
+        re += '(?:' + alts.join('|') + ')';
+        i = close;
+      } else {
+        re += '\\{';
+      }
+    } else if (/[.+^$|()[\]\\]/.test(c)) {
+      re += '\\' + c;
+    } else {
+      re += c;
+    }
+  }
+  re += '$';
+  try { return new RegExp(re, 'i'); } catch (_) { return /.*/; }
+}
+
+function matchDocumentSelector(selector, doc) {
+  if (!selector) return true;
+  if (selector === '*') return true;
+  if (Array.isArray(selector)) return selector.some(s => matchDocumentSelector(s, doc));
+  if (typeof selector === 'string') {
+    if (selector === '*') return true;
+    if (selector.includes('*') || selector.includes('/')) {
+      const norm = String(doc.fileName || '').replace(/\\/g, '/');
+      return globToRegExp(selector).test(norm);
+    }
+    return String(doc.languageId || '').toLowerCase() === selector.toLowerCase();
+  }
+  if (typeof selector === 'object') {
+    if (selector.scheme && selector.scheme !== '*' && doc.uri && doc.uri.scheme !== selector.scheme) {
+      return false;
+    }
+    if (selector.language && selector.language !== '*' && String(doc.languageId || '').toLowerCase() !== String(selector.language).toLowerCase()) {
+      return false;
+    }
+    if (selector.pattern) {
+      const pat = typeof selector.pattern === 'string' ? selector.pattern : selector.pattern.pattern;
+      if (pat) {
+        const norm = String(doc.fileName || '').replace(/\\/g, '/');
+        if (!globToRegExp(pat).test(norm)) return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+function completionKindName(kind) {
+  const map = {
+    0: 'Text', 1: 'Method', 2: 'Fn', 3: 'Ctor', 4: 'Field', 5: 'Var', 6: 'Class',
+    7: 'Iface', 8: 'Mod', 9: 'Prop', 10: 'Unit', 11: 'Val', 12: 'Enum', 13: 'Kw',
+    14: 'Snip', 15: 'Color', 16: 'File', 17: 'Icon', 18: 'Dir', 19: 'Enum',
+    20: 'Const', 21: 'Struct', 22: 'Event', 23: 'Op', 24: 'Type',
+  };
+  return map[kind] || 'Ext';
+}
+
+function cleanSnippetText(raw) {
+  let s = typeof raw === 'string' ? raw : (raw && typeof raw.value === 'string' ? raw.value : '');
+  // Convert ${1:default} -> default and strip bare $0/$1 tabstops
+  s = s.replace(/\$\{\d+:([^}]*)\}/g, '$1').replace(/\$\d+/g, '');
+  return s;
+}
+
+function extractIconSvgPath(docField) {
+  if (!docField) return null;
+  let raw = '';
+  if (typeof docField === 'string') raw = docField;
+  else if (typeof docField.value === 'string') raw = docField.value;
+  else if (Array.isArray(docField)) {
+    for (const part of docField) {
+      const hit = extractIconSvgPath(part);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const m = raw.match(/data:image\/svg\+xml(?:;[^;,\s)]*)?;base64,([A-Za-z0-9+/=]+)/i);
+  if (!m) return null;
+  try {
+    let svgTxt = Buffer.from(m[1], 'base64').toString('utf8').trim();
+    if (!svgTxt.includes('<svg')) return null;
+    // Ensure explicit width/height attributes so resvg/GPUI renders crisp 64x64 previews
+    if (!/\bwidth\s*=/.test(svgTxt)) {
+      svgTxt = svgTxt.replace(/<svg\b/i, '<svg width="64" height="64"');
+    }
+    const cacheDir = path.join(stateRoot, 'icon-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const hash = crypto.createHash('md5').update(svgTxt).digest('hex').slice(0, 16);
+    const outPath = path.join(cacheDir, `${hash}.svg`);
+    if (!fs.existsSync(outPath)) {
+      fs.writeFileSync(outPath, svgTxt, 'utf8');
+    }
+    return outPath;
+  } catch (_) {
+    return null;
+  }
+}
+
+function extractMarkdownText(docField) {
+  if (!docField) return '';
+  if (typeof docField === 'string') return docField;
+  if (typeof docField.value === 'string') {
+    // Strip huge inline base64 data URIs and markdown table chrome while keeping crisp readable text
+    return docField.value
+      .replace(/!\[([^\]]*)\]\(data:image\/[^)]+\)/g, (_, alt) => alt ? `[${alt}] ` : '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/\|?\s*[-:]{2,}\s*(\|\s*[-:]{2,}\s*)+\|?/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\|/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  if (Array.isArray(docField)) {
+    return docField.map(extractMarkdownText).filter(Boolean).join('\n');
+  }
+  return '';
 }
 
 function makeWebviewPanel(panelId, viewType, title) {
@@ -397,10 +652,12 @@ function walkWorkspaceFiles(dir, maxResults, out) {
 const vscodeShim = {
   version: '1.96.0',
   Uri, Position, Range, Selection, TextEdit, WorkspaceEdit,
-  Diagnostic, DiagnosticSeverity, CompletionItem, CompletionItemKind,
+  Diagnostic, DiagnosticSeverity, CompletionItem, CompletionItemKind, CompletionList,
+  CompletionTriggerKind, InlineCompletionItem, InlineCompletionList, InlineCompletionTriggerKind,
   MarkdownString, Hover, ThemeColor, ThemeIcon, EventEmitter, Disposable,
   SnippetString, Location, RelativePattern, TreeItem, TreeItemCollapsibleState,
-  CodeAction, CodeActionKind, ColorThemeKind, FileType, ProgressLocation, UIKind, ExtensionMode,
+  CodeAction, CodeActionKind, SignatureHelp, SignatureInformation, ParameterInformation,
+  DocumentSymbol, SymbolInformation, SymbolKind, ColorThemeKind, FileType, ProgressLocation, UIKind, ExtensionMode,
   CancellationTokenSource,
   StatusBarAlignment: { Left: 1, Right: 2 },
   ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3 },
@@ -746,13 +1003,73 @@ const vscodeShim = {
       };
     },
     registerDocumentFormattingEditProvider(selector, provider) {
-      formatProviders.push({ selector, provider });
-      return new Disposable();
+      const entry = { selector, provider };
+      formatProviders.push(entry);
+      return new Disposable(() => {
+        const idx = formatProviders.indexOf(entry);
+        if (idx >= 0) formatProviders.splice(idx, 1);
+      });
     },
-    registerCompletionItemProvider() { return new Disposable(); },
-    registerHoverProvider() { return new Disposable(); },
-    registerCodeActionsProvider() { return new Disposable(); },
-    registerDefinitionProvider() { return new Disposable(); },
+    registerCompletionItemProvider(selector, provider, ...triggerCharacters) {
+      const entry = { selector, provider, triggerCharacters: triggerCharacters.filter(Boolean) };
+      completionProviders.push(entry);
+      send({ type: 'completion_provider_registered', triggers: entry.triggerCharacters });
+      return new Disposable(() => {
+        const idx = completionProviders.indexOf(entry);
+        if (idx >= 0) completionProviders.splice(idx, 1);
+      });
+    },
+    registerHoverProvider(selector, provider) {
+      const entry = { selector, provider };
+      hoverProviders.push(entry);
+      return new Disposable(() => {
+        const idx = hoverProviders.indexOf(entry);
+        if (idx >= 0) hoverProviders.splice(idx, 1);
+      });
+    },
+    registerInlineCompletionItemProvider(selector, provider) {
+      const entry = { selector, provider };
+      inlineCompletionProviders.push(entry);
+      return new Disposable(() => {
+        const idx = inlineCompletionProviders.indexOf(entry);
+        if (idx >= 0) inlineCompletionProviders.splice(idx, 1);
+      });
+    },
+    match(selector, doc) {
+      return matchDocumentSelector(selector, doc) ? 10 : 0;
+    },
+    registerCodeActionsProvider(selector, provider) {
+      const entry = { selector, provider };
+      codeActionProviders.push(entry);
+      return new Disposable(() => {
+        const idx = codeActionProviders.indexOf(entry);
+        if (idx >= 0) codeActionProviders.splice(idx, 1);
+      });
+    },
+    registerDefinitionProvider(selector, provider) {
+      const entry = { selector, provider };
+      definitionProviders.push(entry);
+      return new Disposable(() => {
+        const idx = definitionProviders.indexOf(entry);
+        if (idx >= 0) definitionProviders.splice(idx, 1);
+      });
+    },
+    registerSignatureHelpProvider(selector, provider, ...triggerCharacters) {
+      const entry = { selector, provider, triggerCharacters: triggerCharacters.filter(Boolean) };
+      signatureHelpProviders.push(entry);
+      return new Disposable(() => {
+        const idx = signatureHelpProviders.indexOf(entry);
+        if (idx >= 0) signatureHelpProviders.splice(idx, 1);
+      });
+    },
+    registerDocumentSymbolProvider(selector, provider) {
+      const entry = { selector, provider };
+      documentSymbolProviders.push(entry);
+      return new Disposable(() => {
+        const idx = documentSymbolProviders.indexOf(entry);
+        if (idx >= 0) documentSymbolProviders.splice(idx, 1);
+      });
+    },
     registerCodeLensProvider() { return new Disposable(); },
     getDiagnostics() { return []; },
   },
@@ -936,6 +1253,268 @@ rl.on('line', async (line) => {
         } catch (_) {}
       }
     }
+  } else if (req.type === 'request_completions') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    if (req.language_id) d.languageId = req.language_id;
+    docs.set(filePath, d);
+    const pos = new Position(req.line || 0, req.character || 0);
+    const lineTxt = (d.lineAt(pos.line) && d.lineAt(pos.line).text) || '';
+    const beforeCursor = lineTxt.slice(0, pos.character);
+    const wordTail = (beforeCursor.match(/[\w-]+$/) || [''])[0].toLowerCase();
+    const trigChar = req.trigger_character || undefined;
+    const context = {
+      triggerKind: trigChar ? CompletionTriggerKind.TriggerCharacter : CompletionTriggerKind.Invoke,
+      triggerCharacter: trigChar,
+    };
+    const collected = [];
+    for (const entry of completionProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const res = await entry.provider.provideCompletionItems(d, pos, new CancellationTokenSource().token, context);
+        const rawItems = Array.isArray(res) ? res : (res && Array.isArray(res.items) ? res.items : []);
+        for (const it of rawItems) {
+          if (!it) continue;
+          const lbl = typeof it.label === 'string' ? it.label : (it.label && it.label.label ? String(it.label.label) : '');
+          if (!lbl) continue;
+          const filterTxt = String(it.filterText || lbl).toLowerCase();
+          if (wordTail && wordTail.length >= 1) {
+            const matches = filterTxt.includes(wordTail) || lbl.toLowerCase().includes(wordTail);
+            if (!matches) continue;
+          }
+          const ins = it.insertText !== undefined ? cleanSnippetText(it.insertText) : lbl;
+          const detail = String(it.detail || (typeof it.label === 'object' && it.label.detail) || '');
+          const documentation = extractMarkdownText(it.documentation);
+          const iconSvgPath = extractIconSvgPath(it.documentation);
+          const sortText = String(it.sortText || lbl);
+          const addEdits = Array.isArray(it.additionalTextEdits)
+            ? it.additionalTextEdits
+                .filter(e => e && e.range && e.range.start && e.range.end)
+                .map(e => ({
+                  path: filePath,
+                  start_line: e.range.start.line,
+                  start_char: e.range.start.character,
+                  end_line: e.range.end.line,
+                  end_char: e.range.end.character,
+                  new_text: String(e.newText || ''),
+                }))
+            : [];
+          collected.push({
+            label: lbl,
+            insert_text: ins || lbl,
+            detail,
+            documentation: documentation.slice(0, 320),
+            icon_svg_path: iconSvgPath,
+            kind: completionKindName(it.kind),
+            sort_text: sortText,
+            additional_edits: addEdits,
+          });
+          if (collected.length >= 160) break;
+        }
+      } catch (e) {
+        send({ type: 'log', level: 'error', message: `provideCompletionItems: ${e && e.message || e}` });
+      }
+    }
+    collected.sort((a, b) => {
+      const aStarts = wordTail && (a.label.toLowerCase().startsWith(wordTail) || a.insert_text.toLowerCase().startsWith(wordTail)) ? 0 : 1;
+      const bStarts = wordTail && (b.label.toLowerCase().startsWith(wordTail) || b.insert_text.toLowerCase().startsWith(wordTail)) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return a.sort_text.localeCompare(b.sort_text);
+    });
+    send({
+      type: 'completions_result',
+      request_id: req.request_id || '',
+      path: filePath,
+      line: pos.line,
+      character: pos.character,
+      items: collected.slice(0, 32),
+    });
+  } else if (req.type === 'request_hover') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    if (req.language_id) d.languageId = req.language_id;
+    docs.set(filePath, d);
+    const pos = new Position(req.line || 0, req.character || 0);
+    const parts = [];
+    let hoverIconSvgPath = null;
+    for (const entry of hoverProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const hv = await entry.provider.provideHover(d, pos, new CancellationTokenSource().token);
+        if (hv && hv.contents) {
+          const txt = extractMarkdownText(hv.contents);
+          if (txt) parts.push(txt);
+          if (!hoverIconSvgPath) {
+            hoverIconSvgPath = extractIconSvgPath(hv.contents);
+          }
+        }
+      } catch (_) {}
+    }
+    send({
+      type: 'hover_result',
+      request_id: req.request_id || '',
+      path: filePath,
+      line: pos.line,
+      character: pos.character,
+      contents: parts.join('\n').slice(0, 480),
+      icon_svg_path: hoverIconSvgPath,
+    });
+  } else if (req.type === 'request_definition') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    docs.set(filePath, d);
+    const pos = new Position(req.line || 0, req.character || 0);
+    let target = null;
+    for (const entry of definitionProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const res = await entry.provider.provideDefinition(d, pos, new CancellationTokenSource().token);
+        const first = Array.isArray(res) ? res[0] : res;
+        if (first) {
+          const uri = first.targetUri || first.uri;
+          const range = first.targetSelectionRange || first.targetRange || first.range;
+          const p = uri && (uri.fsPath || uri.path);
+          if (p) {
+            target = {
+              path: p,
+              line: range && range.start ? range.start.line : 0,
+              character: range && range.start ? range.start.character : 0,
+            };
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+    if (target) {
+      send({ type: 'definition_result', request_id: req.request_id || '', ...target });
+    }
+  } else if (req.type === 'request_signature_help') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    docs.set(filePath, d);
+    const pos = new Position(req.line || 0, req.character || 0);
+    for (const entry of signatureHelpProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const sh = await entry.provider.provideSignatureHelp(
+          d, pos, new CancellationTokenSource().token, { triggerKind: 1, isRetrigger: false }
+        );
+        if (sh && Array.isArray(sh.signatures) && sh.signatures.length > 0) {
+          const sig = sh.signatures[sh.activeSignature || 0] || sh.signatures[0];
+          send({
+            type: 'signature_help_result',
+            request_id: req.request_id || '',
+            label: String(sig.label || ''),
+            documentation: extractMarkdownText(sig.documentation).slice(0, 260),
+            active_parameter: sh.activeParameter || 0,
+          });
+          break;
+        }
+      } catch (_) {}
+    }
+  } else if (req.type === 'request_code_actions') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    docs.set(filePath, d);
+    const range = new Range(req.line || 0, req.character || 0, req.end_line ?? (req.line || 0), req.end_character ?? (req.character || 0));
+    const actions = [];
+    for (const entry of codeActionProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const res = await entry.provider.provideCodeActions(
+          d, range, { diagnostics: [], triggerKind: 1 }, new CancellationTokenSource().token
+        );
+        for (const a of (Array.isArray(res) ? res : [])) {
+          if (!a || !a.title) continue;
+          const edits = [];
+          if (a.edit && typeof a.edit.entries === 'function') {
+            for (const [uri, list] of a.edit.entries()) {
+              for (const e of list) {
+                edits.push({
+                  path: uri.fsPath || uri.path || filePath,
+                  start_line: e.range.start.line,
+                  start_char: e.range.start.character,
+                  end_line: e.range.end.line,
+                  end_char: e.range.end.character,
+                  new_text: String(e.newText || ''),
+                });
+              }
+            }
+          }
+          actions.push({
+            title: String(a.title),
+            kind: String((a.kind && a.kind.value) || a.kind || 'quickfix'),
+            command: a.command && typeof a.command === 'object' ? String(a.command.command || '') : String(a.command || ''),
+            edits,
+          });
+        }
+      } catch (_) {}
+    }
+    send({ type: 'code_actions_result', request_id: req.request_id || '', actions: actions.slice(0, 12) });
+  } else if (req.type === 'request_document_symbols') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    docs.set(filePath, d);
+    const symbols = [];
+    const pushSym = (s) => {
+      if (!s || !s.name) return;
+      const r = s.selectionRange || s.range || (s.location && s.location.range);
+      symbols.push({
+        name: String(s.name),
+        detail: String(s.detail || s.containerName || ''),
+        kind: String(s.kind ?? ''),
+        line: r && r.start ? r.start.line : 0,
+      });
+      if (Array.isArray(s.children)) {
+        for (const c of s.children) pushSym(c);
+      }
+    };
+    for (const entry of documentSymbolProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const res = await entry.provider.provideDocumentSymbols(d, new CancellationTokenSource().token);
+        if (Array.isArray(res)) {
+          for (const s of res) pushSym(s);
+        }
+      } catch (_) {}
+    }
+    send({ type: 'document_symbols_result', request_id: req.request_id || '', path: filePath, symbols: symbols.slice(0, 120) });
+  } else if (req.type === 'request_inline_completions') {
+    const filePath = req.path || '';
+    const d = docs.get(filePath) || makeTextDocument(filePath, req.language_id || 'plaintext', req.text || '');
+    if (typeof req.text === 'string') d._setText(req.text);
+    if (req.language_id) d.languageId = req.language_id;
+    docs.set(filePath, d);
+    const pos = new Position(req.line || 0, req.character || 0);
+    let bestText = '';
+    for (const entry of inlineCompletionProviders) {
+      if (!matchDocumentSelector(entry.selector, d)) continue;
+      try {
+        const res = await entry.provider.provideInlineCompletionItems(
+          d, pos, { triggerKind: InlineCompletionTriggerKind.Automatic }, new CancellationTokenSource().token
+        );
+        const list = Array.isArray(res) ? res : (res && Array.isArray(res.items) ? res.items : []);
+        for (const it of list) {
+          const txt = cleanSnippetText(it && it.insertText);
+          if (txt) { bestText = txt; break; }
+        }
+        if (bestText) break;
+      } catch (_) {}
+    }
+    send({
+      type: 'inline_completions_result',
+      request_id: req.request_id || '',
+      path: filePath,
+      line: pos.line,
+      character: pos.character,
+      text: bestText,
+    });
   } else if (req.type === 'open_webview_view') {
     await openRegisteredWebviewView(req.view_id, req.title);
   } else if (req.type === 'webview_message') {
@@ -976,11 +1555,93 @@ pub struct QuickPickItemData {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostCompletionItem {
+    pub label: String,
+    pub insert_text: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub documentation: String,
+    #[serde(default)]
+    pub icon_svg_path: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub additional_edits: Vec<HostTextEdit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostCodeAction {
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub edits: Vec<HostTextEdit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostDocumentSymbol {
+    pub name: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub line: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum NodeHostEvent {
     Ready,
     Activated { id: String, ok: bool, error: Option<String> },
     CommandRegistered { command: String },
+    CompletionProviderRegistered { triggers: Vec<String> },
+    CompletionsResult {
+        request_id: String,
+        path: String,
+        line: usize,
+        character: usize,
+        items: Vec<HostCompletionItem>,
+    },
+    HoverResult {
+        request_id: String,
+        path: String,
+        line: usize,
+        character: usize,
+        contents: String,
+        icon_svg_path: Option<String>,
+    },
+    InlineCompletionsResult {
+        request_id: String,
+        path: String,
+        line: usize,
+        character: usize,
+        text: String,
+    },
+    DefinitionResult {
+        request_id: String,
+        path: String,
+        line: usize,
+        character: usize,
+    },
+    SignatureHelpResult {
+        request_id: String,
+        label: String,
+        documentation: String,
+        active_parameter: usize,
+    },
+    CodeActionsResult {
+        request_id: String,
+        actions: Vec<HostCodeAction>,
+    },
+    DocumentSymbolsResult {
+        request_id: String,
+        path: String,
+        symbols: Vec<HostDocumentSymbol>,
+    },
     Notification { level: String, message: String },
     StatusBar { id: String, text: String, tooltip: String, command: String },
     Diagnostics { source: String, items: Vec<HostDiagnostic> },
@@ -1067,6 +1728,74 @@ impl NodeExtensionHost {
                     "command_registered" => NodeHostEvent::CommandRegistered {
                         command: v.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
+                    "completion_provider_registered" => {
+                        let triggers: Vec<String> = v
+                            .get("triggers")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::CompletionProviderRegistered { triggers }
+                    }
+                    "completions_result" => {
+                        let items: Vec<HostCompletionItem> = v
+                            .get("items")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::CompletionsResult {
+                            request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            line: v.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                            character: v.get("character").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                            items,
+                        }
+                    }
+                    "hover_result" => NodeHostEvent::HoverResult {
+                        request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        line: v.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        character: v.get("character").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        contents: v.get("contents").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        icon_svg_path: v.get("icon_svg_path").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    },
+                    "inline_completions_result" => NodeHostEvent::InlineCompletionsResult {
+                        request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        line: v.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        character: v.get("character").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    },
+                    "definition_result" => NodeHostEvent::DefinitionResult {
+                        request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        line: v.get("line").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        character: v.get("character").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                    },
+                    "signature_help_result" => NodeHostEvent::SignatureHelpResult {
+                        request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        label: v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        documentation: v.get("documentation").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        active_parameter: v.get("active_parameter").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                    },
+                    "code_actions_result" => {
+                        let actions: Vec<HostCodeAction> = v
+                            .get("actions")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::CodeActionsResult {
+                            request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            actions,
+                        }
+                    }
+                    "document_symbols_result" => {
+                        let symbols: Vec<HostDocumentSymbol> = v
+                            .get("symbols")
+                            .and_then(|x| serde_json::from_value(x.clone()).ok())
+                            .unwrap_or_default();
+                        NodeHostEvent::DocumentSymbolsResult {
+                            request_id: v.get("request_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            symbols,
+                        }
+                    }
                     "notification" => NodeHostEvent::Notification {
                         level: v.get("level").and_then(|x| x.as_str()).unwrap_or("info").to_string(),
                         message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -1231,6 +1960,144 @@ impl NodeExtensionHost {
         }));
     }
 
+    pub fn request_completions(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        line: usize,
+        character: usize,
+        trigger_character: Option<&str>,
+    ) {
+        self.send_json(&json!({
+            "type": "request_completions",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+            "line": line,
+            "character": character,
+            "trigger_character": trigger_character,
+        }));
+    }
+
+    pub fn request_hover(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        line: usize,
+        character: usize,
+    ) {
+        self.send_json(&json!({
+            "type": "request_hover",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+            "line": line,
+            "character": character,
+        }));
+    }
+
+    pub fn request_inline_completions(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        line: usize,
+        character: usize,
+    ) {
+        self.send_json(&json!({
+            "type": "request_inline_completions",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+            "line": line,
+            "character": character,
+        }));
+    }
+
+    pub fn request_definition(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        line: usize,
+        character: usize,
+    ) {
+        self.send_json(&json!({
+            "type": "request_definition",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+            "line": line,
+            "character": character,
+        }));
+    }
+
+    pub fn request_signature_help(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        line: usize,
+        character: usize,
+    ) {
+        self.send_json(&json!({
+            "type": "request_signature_help",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+            "line": line,
+            "character": character,
+        }));
+    }
+
+    pub fn request_code_actions(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+        line: usize,
+        character: usize,
+    ) {
+        self.send_json(&json!({
+            "type": "request_code_actions",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+            "line": line,
+            "character": character,
+        }));
+    }
+
+    pub fn request_document_symbols(
+        &self,
+        request_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+    ) {
+        self.send_json(&json!({
+            "type": "request_document_symbols",
+            "request_id": request_id,
+            "path": path.to_string_lossy(),
+            "language_id": language_id,
+            "text": text,
+        }));
+    }
+
     pub fn open_webview_view(&self, view_id: &str, title: &str) {
         self.send_json(&json!({
             "type": "open_webview_view",
@@ -1298,5 +2165,115 @@ mod tests {
         assert!(NODE_HOST_SCRIPT.contains("workbench.view.extension."));
         assert!(NODE_HOST_SCRIPT.contains("ext-settings.json"));
         assert!(NODE_HOST_SCRIPT.contains("registerCustomEditorProvider"));
+        assert!(NODE_HOST_SCRIPT.contains("getWordRangeAtPosition"));
+        assert!(NODE_HOST_SCRIPT.contains("registerInlineCompletionItemProvider"));
+        assert!(NODE_HOST_SCRIPT.contains("completions_result"));
+    }
+
+    #[test]
+    fn node_host_executes_real_completion_and_hover_providers() {
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "nk-ext-host-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ext_dir = tmp.join("mock-fa-ext");
+        let _ = std::fs::create_dir_all(&ext_dir);
+        let main_js = ext_dir.join("extension.js");
+        let _ = std::fs::write(
+            ext_dir.join("package.json"),
+            r#"{"name":"mock-fa","version":"1.0.0","main":"extension.js"}"#,
+        );
+        let _ = std::fs::write(
+            &main_js,
+            r#"
+const vscode = require('vscode');
+exports.activate = function(ctx) {
+  ctx.subscriptions.push(
+    vscode.languages.registerCompletionItemProvider(
+      [{ pattern: '**/*.html' }],
+      {
+        provideCompletionItems(doc, pos) {
+          const r = doc.getWordRangeAtPosition(pos, /fa-[\w-]*/);
+          if (!r) return [];
+          const it = new vscode.CompletionItem('fa-home', vscode.CompletionItemKind.Reference);
+          it.insertText = 'fas fa-home';
+          it.detail = 'Font Awesome Solid';
+          it.documentation = new vscode.MarkdownString('Home icon (solid)');
+          it.additionalTextEdits = [vscode.TextEdit.replace(r, '')];
+          return [it];
+        }
+      },
+      '-'
+    ),
+    vscode.languages.registerHoverProvider(
+      [{ pattern: '**/*.html' }],
+      {
+        provideHover(doc, pos) {
+          const r = doc.getWordRangeAtPosition(pos, /fa-[\w-]+/);
+          if (!r) return null;
+          return new vscode.Hover(new vscode.MarkdownString('Icon preview: ' + doc.getText(r)), r);
+        }
+      }
+    )
+  );
+};
+"#,
+        );
+        let host = NodeExtensionHost::spawn(
+            &tmp,
+            &tmp,
+            &[("mock.fa".to_string(), ext_dir.clone(), main_js)],
+        )
+        .expect("spawn host");
+        let html_path = tmp.join("index.html");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        host.request_completions(
+            "req-1",
+            &html_path,
+            "html",
+            "<i class=\"fa-\"></i>",
+            0,
+            13,
+            Some("-"),
+        );
+        host.request_hover("req-2", &html_path, "html", "<i class=\"fa-home\"></i>", 0, 12);
+
+        let mut got_comp = false;
+        let mut got_hover = false;
+        for _ in 0..40 {
+            for ev in host.drain_events() {
+                match ev {
+                    NodeHostEvent::CompletionsResult { items, .. } => {
+                        if let Some(first) = items.first() {
+                            assert_eq!(first.label, "fa-home");
+                            assert_eq!(first.insert_text, "fas fa-home");
+                            assert_eq!(first.kind, "Icon");
+                            assert_eq!(first.additional_edits.len(), 1);
+                            got_comp = true;
+                        }
+                    }
+                    NodeHostEvent::HoverResult { contents, .. } => {
+                        if contents.contains("fa-home") {
+                            got_hover = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if got_comp && got_hover {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(host);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(got_comp, "expected completion result from Node Extension Host");
+        assert!(got_hover, "expected hover result from Node Extension Host");
     }
 }

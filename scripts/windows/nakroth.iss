@@ -2,7 +2,9 @@
 ; Builds: dist\Nakroth-Setup-1.0.1-x64.exe
 
 #define MyAppName "Nakroth"
-#define MyAppVersion "1.1.6"
+#ifndef MyAppVersion
+#define MyAppVersion "1.1.8"
+#endif
 #define MyAppPublisher "ShinRyu04"
 #define MyAppURL "https://github.com/ShinRyu04/Nakroth"
 #define MyAppExeName "nakroth.exe"

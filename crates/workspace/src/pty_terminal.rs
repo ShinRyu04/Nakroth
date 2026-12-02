@@ -439,6 +439,8 @@ pub struct InteractivePtySession {
     running: Arc<AtomicBool>,
     pub osc_title: Option<String>,
     pub osc_cwd: Option<String>,
+    /// Latest OSC 52 clipboard payload emitted by TUI apps (neovim, tmux, opencode, etc.).
+    pending_osc52_clipboard: Option<String>,
     /// Holds 1..3 incomplete trailing UTF-8 bytes across PTY read boundaries so box-drawing/Unicode never corrupts.
     pending_utf8: Vec<u8>,
     /// DEC Synchronized Output Mode (`CSI ? 2026 h` .. `CSI ? 2026 l`) anti-tearing state.
@@ -560,6 +562,7 @@ impl InteractivePtySession {
             running,
             osc_title: None,
             osc_cwd: None,
+            pending_osc52_clipboard: None,
             pending_utf8: Vec::new(),
             sync_update_active: false,
             sync_started_at: None,
@@ -792,6 +795,9 @@ impl InteractivePtySession {
                 if let Some(c) = cwd {
                     self.osc_cwd = Some(c);
                 }
+                if let Some(clip) = crate::necoder_parity::parse_osc52_clipboard(ready) {
+                    self.pending_osc52_clipboard = Some(clip);
+                }
                 // vt100 0.15.2 does not implement CSI 3 J (Erase Saved Lines / clear scrollback).
                 // Modern inline TUIs like `omp` emit `\x1b[3J` + `\x1b[2J` on startup/redraw; without
                 // clearing scrollback here, old banners/logs persist above the live frame (double logo!).
@@ -1014,6 +1020,15 @@ impl InteractivePtySession {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// Drains any pending OSC 52 clipboard text emitted by a TUI app inside this PTY.
+    pub fn take_osc52_clipboard(&mut self) -> Option<String> {
+        self.pending_osc52_clipboard.take()
+    }
+
+    pub fn grid_cols(&self) -> usize {
+        self.cols as usize
     }
 
     pub fn close(&mut self) {

@@ -831,6 +831,7 @@ pub enum InlineStyleKind {
 pub struct ParsedInlineText {
     pub plain: String,
     pub spans: Vec<(std::ops::Range<usize>, InlineStyleKind)>,
+    pub links: Vec<(std::ops::Range<usize>, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1074,6 +1075,116 @@ fn parse_html_table_cards(table_html: &str) -> Vec<MdHtmlCard> {
     cards
 }
 
+fn percent_decode_basic(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a `file://` link URL (with optional `#L<line>` or `#L<start>-L<end>` fragment)
+/// into `(PathBuf, Option<usize>)`, handling Windows drive URIs and basic `%20` decoding.
+pub fn parse_file_link_target(url: &str) -> Option<(std::path::PathBuf, Option<usize>)> {
+    let trimmed = url.trim();
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let (raw_path, fragment) = match rest.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (rest, None),
+    };
+    let mut decoded = percent_decode_basic(raw_path);
+    let db = decoded.as_bytes();
+    if db.len() >= 3 && db[0] == b'/' && db[1].is_ascii_alphabetic() && db[2] == b':' {
+        decoded.remove(0);
+    }
+    if decoded.is_empty() {
+        return None;
+    }
+    let line = fragment.and_then(|frag| {
+        let f = frag.trim();
+        let num_part = f.strip_prefix('L').or_else(|| f.strip_prefix('l')).unwrap_or(f);
+        let digits: String = num_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<usize>().ok()
+        }
+    });
+    Some((std::path::PathBuf::from(decoded), line))
+}
+
+fn strip_wrapping_md_markers(mut s: &str) -> &str {
+    loop {
+        if let Some(inner) = s.strip_prefix("**").and_then(|x| x.strip_suffix("**")) {
+            s = inner;
+        } else if let Some(inner) = s.strip_prefix('*').and_then(|x| x.strip_suffix('*')) {
+            s = inner;
+        } else if let Some(inner) = s.strip_prefix('`').and_then(|x| x.strip_suffix('`')) {
+            s = inner;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn push_styled_with_nested_code(
+    inner: &str,
+    outer_style: InlineStyleKind,
+    plain: &mut String,
+    spans: &mut Vec<(std::ops::Range<usize>, InlineStyleKind)>,
+) {
+    let mut bi = 0usize;
+    let ib = inner.as_bytes();
+    while bi < ib.len() {
+        if ib[bi] == b'`' {
+            if let Some(c_end) = inner[bi + 1..].find('`') {
+                let code_seg = &inner[bi + 1..bi + 1 + c_end];
+                if !code_seg.is_empty() {
+                    let s = plain.len();
+                    plain.push_str(code_seg);
+                    let e = plain.len();
+                    spans.push((s..e, InlineStyleKind::Code));
+                    bi += 2 + c_end;
+                    continue;
+                }
+            }
+        }
+        let next_tick = inner[bi..].find('`').unwrap_or(inner.len() - bi);
+        let seg_len = if next_tick == 0 {
+            inner[bi..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+        } else {
+            next_tick
+        };
+        let seg = &inner[bi..bi + seg_len];
+        let s = plain.len();
+        plain.push_str(seg);
+        let e = plain.len();
+        if s < e {
+            spans.push((s..e, outer_style));
+        }
+        bi += seg_len;
+    }
+}
+
 /// Parses Markdown inline syntax (`**bold**`, `__bold__`, `*italic*`, `` `code` ``,
 /// `~~strike~~`, `[label](url)`) plus inline HTML (`<code>`, `<strong>`, entities)
 /// into plain UTF-8 text + byte-boundary highlight spans for zero-bloat GPUI `StyledText`.
@@ -1082,6 +1193,7 @@ pub fn parse_markdown_inline(input: &str) -> ParsedInlineText {
     let input = normalized.as_str();
     let mut plain = String::with_capacity(input.len());
     let mut spans: Vec<(std::ops::Range<usize>, InlineStyleKind)> = Vec::new();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -1107,38 +1219,7 @@ pub fn parse_markdown_inline(input: &str) -> ParsedInlineText {
             if let Some(rel_end) = input[i + 2..].find(delim) {
                 let inner = &input[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() {
-                    // Parse nested backtick inline code spans inside bold text without leaving literal `` ` ``
-                    let mut bi = 0usize;
-                    let ib = inner.as_bytes();
-                    while bi < ib.len() {
-                        if ib[bi] == b'`' {
-                            if let Some(c_end) = inner[bi + 1..].find('`') {
-                                let code_seg = &inner[bi + 1..bi + 1 + c_end];
-                                if !code_seg.is_empty() {
-                                    let s = plain.len();
-                                    plain.push_str(code_seg);
-                                    let e = plain.len();
-                                    spans.push((s..e, InlineStyleKind::Code));
-                                    bi += 2 + c_end;
-                                    continue;
-                                }
-                            }
-                        }
-                        let next_tick = inner[bi..].find('`').unwrap_or(inner.len() - bi);
-                        let seg_len = if next_tick == 0 {
-                            inner[bi..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
-                        } else {
-                            next_tick
-                        };
-                        let seg = &inner[bi..bi + seg_len];
-                        let s = plain.len();
-                        plain.push_str(seg);
-                        let e = plain.len();
-                        if s < e {
-                            spans.push((s..e, InlineStyleKind::Bold));
-                        }
-                        bi += seg_len;
-                    }
+                    push_styled_with_nested_code(inner, InlineStyleKind::Bold, &mut plain, &mut spans);
                     i += 4 + rel_end;
                     continue;
                 }
@@ -1163,27 +1244,27 @@ pub fn parse_markdown_inline(input: &str) -> ParsedInlineText {
             if let Some(cb) = input[i + 1..].find("](") {
                 let after_mid = i + 1 + cb + 2;
                 if let Some(cp) = input[after_mid..].find(')') {
-                    let label = &input[i + 1..i + 1 + cb];
+                    let raw_label = &input[i + 1..i + 1 + cb];
+                    let label = strip_wrapping_md_markers(raw_label);
+                    let url = &input[after_mid..after_mid + cp];
                     if !label.is_empty() {
                         let start = plain.len();
                         plain.push_str(label);
                         let end = plain.len();
                         spans.push((start..end, InlineStyleKind::Link));
+                        links.push((start..end, url.to_string()));
                         i = after_mid + cp + 1;
                         continue;
                     }
                 }
             }
         }
-        // 5. Italic: *...*
+        // 5. Italic: *...* (supports nested `inline code` cleanly!)
         if bytes[i] == b'*' {
             if let Some(rel_end) = input[i + 1..].find('*') {
                 let inner = &input[i + 1..i + 1 + rel_end];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    spans.push((start..end, InlineStyleKind::Italic));
+                    push_styled_with_nested_code(inner, InlineStyleKind::Italic, &mut plain, &mut spans);
                     i += 2 + rel_end;
                     continue;
                 }
@@ -1198,7 +1279,7 @@ pub fn parse_markdown_inline(input: &str) -> ParsedInlineText {
         }
     }
 
-    ParsedInlineText { plain, spans }
+    ParsedInlineText { plain, spans, links }
 }
 
 fn is_md_table_sep(line: &str) -> bool {
@@ -1793,5 +1874,111 @@ mod creator_versioning_tests {
         assert!(cards[0].body.plain.contains("120 FPS & LSP"));
         assert_eq!(cards[0].image_src.as_deref(), Some("docs/screenshots/editor.png"));
         assert_eq!(cards[1].title.plain, "2. Fleet Mode");
+    }
+}
+
+#[cfg(test)]
+mod markdown_inline_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn assert_spans_valid(parsed: &ParsedInlineText) {
+        let mut prev_end = 0usize;
+        for (range, _) in &parsed.spans {
+            assert!(range.start < range.end, "empty/inverted span: {range:?}");
+            assert!(range.start >= prev_end, "overlapping or out-of-order span: {range:?} after {prev_end}");
+            assert!(range.end <= parsed.plain.len(), "span out of bounds: {range:?} > {}", parsed.plain.len());
+            assert!(parsed.plain.is_char_boundary(range.start), "start not char boundary: {}", range.start);
+            assert!(parsed.plain.is_char_boundary(range.end), "end not char boundary: {}", range.end);
+            prev_end = range.end;
+        }
+        for (range, _) in &parsed.links {
+            assert!(range.start < range.end);
+            assert!(range.end <= parsed.plain.len());
+            assert!(parsed.plain.is_char_boundary(range.start));
+            assert!(parsed.plain.is_char_boundary(range.end));
+        }
+    }
+
+    #[test]
+    fn parses_bold_code_and_strikethrough() {
+        let parsed = parse_markdown_inline("**bold** __alt__ `code` ~~gone~~");
+        assert_eq!(parsed.plain, "bold alt code gone");
+        assert_spans_valid(&parsed);
+        assert!(parsed.links.is_empty());
+        assert_eq!(
+            parsed.spans,
+            vec![
+                (0..4, InlineStyleKind::Bold),
+                (5..8, InlineStyleKind::Bold),
+                (9..13, InlineStyleKind::Code),
+                (14..18, InlineStyleKind::Strikethrough),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_italic_with_nested_code_without_raw_markers() {
+        let parsed = parse_markdown_inline("*(Catatan positif: `src/ui.ts:624-633` selesai)*");
+        assert_eq!(parsed.plain, "(Catatan positif: src/ui.ts:624-633 selesai)");
+        assert!(!parsed.plain.contains('*'));
+        assert!(!parsed.plain.contains('`'));
+        assert_spans_valid(&parsed);
+        assert_eq!(
+            parsed.spans,
+            vec![
+                (0..18, InlineStyleKind::Italic),
+                (18..35, InlineStyleKind::Code),
+                (35..44, InlineStyleKind::Italic),
+            ]
+        );
+        assert_eq!(&parsed.plain[18..35], "src/ui.ts:624-633");
+    }
+
+    #[test]
+    fn parses_links_and_strips_wrapping_markers() {
+        let parsed = parse_markdown_inline(
+            "See [memory.ts](file:///D:/Abel/src/memory.ts#L25) and [`foo.rs`](file:///home/user/foo.rs#L10) and [*bar*](https://example.com)",
+        );
+        assert_eq!(parsed.plain, "See memory.ts and foo.rs and bar");
+        assert_spans_valid(&parsed);
+        assert_eq!(
+            parsed.links,
+            vec![
+                (4..13, "file:///D:/Abel/src/memory.ts#L25".to_string()),
+                (18..24, "file:///home/user/foo.rs#L10".to_string()),
+                (29..32, "https://example.com".to_string()),
+            ]
+        );
+        assert_eq!(
+            parsed.spans,
+            vec![
+                (4..13, InlineStyleKind::Link),
+                (18..24, InlineStyleKind::Link),
+                (29..32, InlineStyleKind::Link),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_file_link_targets_with_windows_unix_ranges_and_percent_encoding() {
+        assert_eq!(
+            parse_file_link_target("file:///D:/path/to/file.ts#L25"),
+            Some((PathBuf::from("D:/path/to/file.ts"), Some(25)))
+        );
+        assert_eq!(
+            parse_file_link_target("file:///D:/path/to/file.ts#L25-L40"),
+            Some((PathBuf::from("D:/path/to/file.ts"), Some(25)))
+        );
+        assert_eq!(
+            parse_file_link_target("file:///home/user/file.rs#L10"),
+            Some((PathBuf::from("/home/user/file.rs"), Some(10)))
+        );
+        assert_eq!(
+            parse_file_link_target("file:///D:/My%20Docs/space%20file.md"),
+            Some((PathBuf::from("D:/My Docs/space file.md"), None))
+        );
+        assert_eq!(parse_file_link_target("https://example.com#L10"), None);
+        assert_eq!(parse_file_link_target("file://"), None);
     }
 }

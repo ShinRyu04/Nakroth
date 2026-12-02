@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/ShinRyu04/Nakroth/releases/latest/download/latest.json";
 
-pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.6 (Full-Stack Fleet & Chat Overhaul, Universal Computer Use, Live LSP/DAP/MCP, Checkpoints Rewind & Real Power Studios)
+pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.8 (AI Chat Copy & Typography, Flat Tool Calls, Inline Images, Composer Auto-Scroll & Exact Terminal Selection)
 > [!IMPORTANT]
-> Welcome to **NAKROTH v1.1.6 — Judgment's Blade for AI Agents** (Native Rust GPUI).
+> Welcome to **NAKROTH v1.1.8 — Judgment's Blade for AI Agents** (Native Rust GPUI).
 
-::: Universal Computer Use | Git Worktree Fleet (`Ctrl+2`) & Chat (`Ctrl+3`) | Live LSP, DAP, MCP & Checkpoints | Real Power Studios & Pro Editor
-- `[Universal Computer Use for ALL AI Agents]` Real PNG desktop/window screenshots with coordinate auto-rescaling, 16 native BYOK OpenAI vision tools, guarded `confirm_destructive` safety mode, foreground & matched-title `blocked_apps` enforcement, cursor human-override guard, global `Shift+Esc` / double-`Esc` kill switch, and multithreaded HTTP bridge
-- `[Clean-Room Fleet (Ctrl+2) & Chat (Ctrl+3)]` Real Git worktrees, read-only Conflict Radar, Captain `<fleet_proposal>` approval cards, per-task independent PTYs, all-CLI + BYOK HTTP Fleet workers, persisted Chat sessions with rich Markdown Artifact Preview, collapsible Editor Threads, `Ctrl+F` match highlights, and Shadow Checkpoints with 1-click Rewind + Undo Rewind
-- `[Live LSP, Real DAP Debugger & Live MCP Runtime]` Auto-start LSP + hover/sync, real DAP adapter discovery with live Call Stack & Variables, live BYOK `mcp_list_tools`/`mcp_call`, ACP `.mcp.json` forwarding, real `nakroth mcp-stdio` JSON-RPC server, and `SKILL.md` injection respecting `disabled_skills`
-- `[Pro IDE & Real Power Studios]` Split Editor independent scrolling/minimap, atomic Multi-Cursor, custom Keymap chords, all 17 Command Palette commands, Git Branches/Stash/AI Diff Commit/Scrollable Graph, interactive WSL2/SSH PTY, Collab OT sync, live FPS statusbar, Output channel switcher, Vim Visual/word-back/macros, Creator Mode full-token AI Labs, and real backends across all Power Studios
+::: Chat Copy & Drag-Select (`Ctrl+C`) | Flat Tool Calls + Computer Use Thumbnails | Composer Auto-Scroll | Exact Bounds Terminal Selection, OSC 52 & `Ctrl+F`
+- `[AI Chat Copy, Typography, Auto-Fold & Inline Images]` Added cross-block drag-select (`Ctrl+C` / `Esc`) across User & AI messages + 1-click `Copy` buttons on every User and AI bubble; crisp `12px` default chat typography with `1.5x` line-height, subtle left accent bar (no bright outline), auto-fold for long User prompts, and inline `![alt](path|url)` / `<img>` image rendering with click-to-zoom lightbox
+- `[Flat Compact Tool Calls & Computer Use Thumbnails]` Redesigned tool rows to flat `10.5-11px` single-line layout (no heavy stacked boxes), clean grouped summary, 1-click Copy tool output, and inline clickable `180x112` PNG screenshot thumbnails for Computer Use tool cards
+- `[AI Composer Auto-Scroll]` Wired tracked `ScrollHandle` on `#ai-composer-input-scroll` so typing, pasting, or pressing `Shift+Enter` in long multi-line prompts automatically scrolls down to follow the cursor
+- `[Exact Terminal Selection, Copy, OSC 52 & Ctrl+F]` Replaced estimated `pane_left_est` with real painted bounds cell hit-testing, smooth pane-level multi-row drag selection, smart `Ctrl+C` / right-click copy, `Shift+drag` override inside TUI apps, OSC 52 clipboard sync, `Ctrl+F` Next/Prev match counter (`Enter` / `Shift+Enter` + `▲`/`▼`), and complete child-process cleanup on quit
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +65,28 @@ pub struct AvailableUpdate {
 pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogEntry> {
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
+        (
+            "v1.1.8",
+            "2026-12-02",
+            "AI Chat copy/drag-select, 12px typography, auto-fold long prompts, inline AI images & Computer Use thumbnails, flat compact Tool Calls, Composer auto-scroll, exact painted-bounds Terminal selection, OSC 52 & Ctrl+F navigation, Dev Mode, and AI crash/context meter fixes.",
+            vec![
+                "AI Chat Copy & Typography: cross-block drag-select (Ctrl+C / Esc) + 1-click Copy buttons on User & AI bubbles, 12px default font with 1.5x line-height, subtle left accent bar on UserBubble, auto-fold long User prompts, and clickable inline ![alt](path) images.",
+                "Flat Tool Calls & Computer Use Thumbnails: flat 10.5-11px tool rows (removing heavy stacked boxes), 1-click Copy output button, and clickable 180x112 PNG screenshot thumbnails inside Computer Use tool cards.",
+                "AI Composer Auto-Scroll: tracked ScrollHandle on #ai-composer-input-scroll automatically follows typing, Shift+Enter newlines, and multi-line pastes.",
+                "Exact Terminal Selection & Search: painted bounds cell hit-testing, smooth pane-level cross-row drag, smart Ctrl+C & right-click copy, Shift+drag inside TUI apps, OSC 52 clipboard sync, Ctrl+F Enter/Shift+Enter + ▲/▼ match cycling, and full quit cleanup.",
+            ],
+        ),
+        (
+            "v1.1.7",
+            "2026-12-01",
+            "Zero-Freeze Claude Code worker runtime (off-UI-thread spawn/stdin/reaper + bounded event coalescing), real dynamic model Context Window (modelUsage.contextWindow), live VS Code Extension Host with SVG previews, Ghost Text (Tab + AI FIM), and 20+ language interactive ConPTY Run/Build.",
+            vec![
+                "Zero-Freeze Agent Runtime: off-UI-thread Claude Code spawn, dedicated async stdin writer thread, background child kill/reaper across Claude/Agy/Protocol workers, bounded 64-event drain with delta coalescing, async taskkill, and RefCell/0-byte SVG guards.",
+                "Real Dynamic Context Window: parses authoritative `modelUsage.<model>.contextWindow` from Claude Code + model-aware capacity inference (1000k / 400k / 256k / 200k / 128k) with live updates on model switch.",
+                "VS Code Extension Parity: live Completion/Hover/Inline/Definition/SignatureHelp/CodeActions/DocumentSymbol providers, decoded Font Awesome 64x64 SVG previews, floating caret-anchored IntelliSense, and Tab Ghost Text (+ AI FIM).",
+                "20+ Language Runner & Clean Fleet: 1-click interactive ConPTY Run + Build problem matcher, restored v1.1.5 Fleet layout wired to v1.1.6 worktrees, and softened dark hairline borders across all modes.",
+            ],
+        ),
         (
             "v1.1.6",
             "2026-11-30",

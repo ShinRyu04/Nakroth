@@ -198,12 +198,24 @@ pub struct NakrothSettings {
     /// v1.1.4 (#8): Per-workspace default agent, model ID & reasoning effort memory.
     #[serde(default)]
     pub per_project_agent_prefs: std::collections::BTreeMap<String, ProjectAgentPref>,
-    /// v1.1.4 (#10): Automatically trigger `/compact` when context usage exceeds threshold.
-    #[serde(default = "default_true")]
+    /// v1.1.8 necoder parity: manual `/compact` by default (off unless user explicitly enables Auto /compact).
+    #[serde(default)]
     pub auto_compact_enabled: bool,
     /// v1.1.4 (#10): Auto-compact context window percentage threshold (default 80%).
     #[serde(default = "default_auto_compact_threshold")]
     pub auto_compact_threshold_pct: u8,
+    /// v1.1.8 Developer Mode: enables live zero-restart runtime hot-reload + seamless binary hot-swap.
+    #[serde(default)]
+    pub dev_mode: bool,
+    /// Watches settings.json, project rules & extensions for instant 0ms in-place reload.
+    #[serde(default = "default_true")]
+    pub dev_live_runtime_reload: bool,
+    /// Automatically persists session & hot-swaps when a freshly compiled Nakroth binary appears.
+    #[serde(default = "default_true")]
+    pub dev_auto_hot_swap: bool,
+    /// Optional explicit path to Nakroth source repo (auto-detected when empty).
+    #[serde(default)]
+    pub dev_source_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,11 +335,11 @@ fn default_mobile_vps_ssh_port() -> u16 {
 }
 
 fn default_chat_user_font_size() -> f32 {
-    14.0
+    12.0
 }
 
 fn default_chat_ai_font_size() -> f32 {
-    13.0
+    12.0
 }
 
 fn default_true() -> bool {
@@ -533,8 +545,12 @@ impl Default for NakrothSettings {
             workspace_look_presets: Vec::new(),
             computer_use: ComputerUseSettings::default(),
             per_project_agent_prefs: std::collections::BTreeMap::new(),
-            auto_compact_enabled: true,
+            auto_compact_enabled: false,
             auto_compact_threshold_pct: default_auto_compact_threshold(),
+            dev_mode: false,
+            dev_live_runtime_reload: true,
+            dev_auto_hot_swap: true,
+            dev_source_dir: String::new(),
         }
     }
 }

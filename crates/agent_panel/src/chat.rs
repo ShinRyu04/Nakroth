@@ -121,6 +121,15 @@ pub struct AgentThread {
     pub archived: bool,
     #[serde(skip)]
     pub thinking_started_at: Option<std::time::Instant>,
+    /// Tracks whether a per-step live context occupancy event (`!is_cumulative_turn_total`)
+    /// was already received during the active turn so turn-end cumulative billing totals
+    /// (`result.usage`) NEVER inflate `meter.used_tokens`.
+    #[serde(skip)]
+    pub saw_step_usage_this_turn: bool,
+    /// Number of tool calls started in the current turn (used to normalize cumulative
+    /// turn-total usage for CLIs like Codex that only report usage on `turn.completed`).
+    #[serde(skip)]
+    pub turn_tool_calls: usize,
 }
 
 fn now_epoch_secs() -> u64 {
@@ -158,6 +167,8 @@ impl AgentThread {
             pinned: false,
             archived: false,
             thinking_started_at: None,
+            saw_step_usage_this_turn: false,
+            turn_tool_calls: 0,
         }
     }
 
@@ -267,6 +278,8 @@ impl AgentThread {
             self.title = content.trim().chars().take(28).collect();
         }
         self.last_input_epoch_secs = now_epoch_secs();
+        self.saw_step_usage_this_turn = false;
+        self.turn_tool_calls = 0;
         let id = format!("u-{}", self.blocks.len() + 1);
         self.blocks.push(TranscriptBlock::UserBubble {
             id,
@@ -317,10 +330,20 @@ impl AgentThread {
     /// Stateless reducer applying any `AcpStreamEvent` to the live transcript & mascot.
     pub fn apply_event(&mut self, event: AcpStreamEvent, animator: &mut MascotAnimator) {
         match event {
-            AcpStreamEvent::SessionStarted { session_id, .. } => {
+            AcpStreamEvent::SessionStarted {
+                session_id,
+                model,
+                ..
+            } => {
                 if !session_id.is_empty() {
                     self.external_session_id = Some(session_id);
                     self.external_session_provider = Some(self.provider.clone());
+                }
+                if !model.trim().is_empty() {
+                    let inferred = acp_client::infer_context_window_for_model(&model);
+                    if inferred > 0 {
+                        self.meter.max_tokens = inferred;
+                    }
                 }
             }
             AcpStreamEvent::ActivityStateChanged(state) => animator.set_state(state),
@@ -437,6 +460,7 @@ impl AgentThread {
                 target_path,
                 ..
             } => {
+                self.turn_tool_calls = self.turn_tool_calls.saturating_add(1);
                 animator.set_state(AgentActivityState::ExecutingTool);
                 let elapsed_think = self
                     .thinking_started_at
@@ -552,11 +576,22 @@ impl AgentThread {
                 input_tokens,
                 output_tokens,
                 context_window_max,
+                is_cumulative_turn_total,
                 ..
             } => {
-                self.meter.used_tokens = input_tokens + output_tokens;
                 if context_window_max > 0 {
                     self.meter.max_tokens = context_window_max;
+                }
+                if !is_cumulative_turn_total {
+                    if input_tokens + output_tokens > 0 {
+                        self.saw_step_usage_this_turn = true;
+                        self.meter.used_tokens = input_tokens + output_tokens;
+                    }
+                } else if !self.saw_step_usage_this_turn && input_tokens + output_tokens > 0 {
+                    // Only fallback to turn-end summary for CLIs that never emit per-step usage (e.g. Codex).
+                    // Normalize multi-tool cumulative billing totals by estimated API roundtrips `(tool_calls + 1)`.
+                    let est_calls = (self.turn_tool_calls as u64).saturating_add(1);
+                    self.meter.used_tokens = (input_tokens / est_calls) + output_tokens;
                 }
             }
             AcpStreamEvent::CompactionCompleted {

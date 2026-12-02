@@ -577,11 +577,69 @@ pub fn format_acp_permission_response(request_id: &str, allow: bool) -> String {
     s
 }
 
+/// Terminates and reaps a child process on a detached background thread so GPUI's UI thread
+/// NEVER blocks on `child.wait()` (eliminates Windows `AppHangB1` freezes on kill/restart/drop).
+fn reap_child_nonblocking(mut child: Child, tree_guard: Option<ProcessTreeGuard>) {
+    thread::spawn(move || {
+        drop(tree_guard);
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+/// Coalesces adjacent `MessageDelta` / `ThinkingDelta` chunks inside a single per-frame drain
+/// so bursty `--include-partial-messages` streams never choke GPUI's UI thread.
+fn coalesce_stream_events(
+    raw: Vec<Result<AcpStreamEvent, String>>,
+) -> Vec<Result<AcpStreamEvent, String>> {
+    let mut out: Vec<Result<AcpStreamEvent, String>> = Vec::with_capacity(raw.len());
+    for item in raw {
+        match (&mut out.last_mut(), item) {
+            (
+                Some(Ok(AcpStreamEvent::MessageDelta {
+                    message_id: prev_id,
+                    text_delta: prev_txt,
+                })),
+                Ok(AcpStreamEvent::MessageDelta {
+                    message_id,
+                    text_delta,
+                }),
+            ) if *prev_id == message_id => {
+                prev_txt.push_str(&text_delta);
+            }
+            (
+                Some(Ok(AcpStreamEvent::ThinkingDelta {
+                    block_id: prev_id,
+                    text_delta: prev_txt,
+                    is_complete: prev_done,
+                    duration_ms: prev_dur,
+                })),
+                Ok(AcpStreamEvent::ThinkingDelta {
+                    block_id,
+                    text_delta,
+                    is_complete,
+                    duration_ms,
+                }),
+            ) if *prev_id == block_id && !*prev_done => {
+                prev_txt.push_str(&text_delta);
+                if is_complete {
+                    *prev_done = true;
+                }
+                if prev_dur.is_none() && duration_ms.is_some() {
+                    *prev_dur = duration_ms;
+                }
+            }
+            (_, other) => out.push(other),
+        }
+    }
+    out
+}
+
 /// Long-lived Claude Code CLI worker speaking bidirectional NDJSON (`stream-json`).
 pub struct PersistentClaudeWorker {
-    child: Child,
+    child: Option<Child>,
     _tree_guard: Option<ProcessTreeGuard>,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<mpsc::Sender<String>>,
     rx: mpsc::Receiver<Result<AcpStreamEvent, String>>,
     perm_rx: mpsc::Receiver<StdioPermissionPrompt>,
     alive: Arc<AtomicBool>,
@@ -765,10 +823,28 @@ impl PersistentClaudeWorker {
             }
         });
 
+        // Dedicated non-blocking stdin writer thread so UI thread NEVER blocks on Windows pipe write!
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        let alive_in = Arc::clone(&alive);
+        let mut stdin_owned = stdin;
+        thread::spawn(move || {
+            use std::io::Write;
+            while let Ok(payload) = stdin_rx.recv() {
+                if stdin_owned
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| stdin_owned.flush())
+                    .is_err()
+                {
+                    alive_in.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
         Ok(Self {
-            child,
+            child: Some(child),
             _tree_guard: tree_guard,
-            stdin: Some(stdin),
+            stdin_tx: Some(stdin_tx),
             rx,
             perm_rx,
             alive,
@@ -784,31 +860,27 @@ impl PersistentClaudeWorker {
                 self.pid
             );
         }
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
             bail!("persistent Claude worker stdin is closed");
         };
         let payload = format_stream_json_user_message(prompt);
         self.last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
-        if let Err(err) = stdin
-            .write_all(payload.as_bytes())
-            .and_then(|_| stdin.flush())
-        {
+        if stdin_tx.send(payload).is_err() {
             self.alive.store(false, Ordering::SeqCst);
-            return Err(err).context("failed to write stream-json user message to Claude stdin");
+            bail!("failed to enqueue stream-json user message to Claude stdin");
         }
         Ok(())
     }
 
     /// Responds to a Claude `--permission-prompt-tool stdio` `control_request` over stdin.
     pub fn respond_permission(&mut self, request_id: &str, allow: bool) -> Result<()> {
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(stdin_tx) = self.stdin_tx.as_ref() else {
             bail!("persistent Claude worker stdin is closed");
         };
         let line = format_claude_permission_response(request_id, allow);
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.flush())
-            .context("failed to write Claude permission control_response")
+        stdin_tx
+            .send(line)
+            .map_err(|_| anyhow!("failed to enqueue Claude permission control_response"))
     }
 
     pub fn poll_permission_requests(&mut self) -> Vec<StdioPermissionPrompt> {
@@ -821,15 +893,20 @@ impl PersistentClaudeWorker {
 
     pub fn poll_events(&mut self) -> Vec<Result<AcpStreamEvent, String>> {
         let mut out = Vec::new();
-        while let Ok(item) = self.rx.try_recv() {
-            out.push(item);
-        }
-        if self.alive.load(Ordering::SeqCst) {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.alive.store(false, Ordering::SeqCst);
+        for _ in 0..64 {
+            match self.rx.try_recv() {
+                Ok(item) => out.push(item),
+                Err(_) => break,
             }
         }
-        out
+        if self.alive.load(Ordering::SeqCst) {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        coalesce_stream_events(out)
     }
 
     pub fn is_alive(&self) -> bool {
@@ -846,10 +923,11 @@ impl PersistentClaudeWorker {
 
     pub fn kill(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
-        self.stdin.take();
-        self._tree_guard.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stdin_tx.take();
+        let guard = self._tree_guard.take();
+        if let Some(child) = self.child.take() {
+            reap_child_nonblocking(child, guard);
+        }
     }
 }
 
@@ -1124,7 +1202,7 @@ fn load_workspace_acp_mcp_servers(cwd: &str) -> Vec<serde_json::Value> {
 }
 
 pub struct PersistentAgyWorker {
-    child: Child,
+    child: Option<Child>,
     _tree_guard: Option<ProcessTreeGuard>,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     rx: mpsc::Receiver<Result<AcpStreamEvent, String>>,
@@ -1435,7 +1513,7 @@ impl PersistentAgyWorker {
         };
 
         let mut worker = Self {
-            child,
+            child: Some(child),
             _tree_guard: tree_guard,
             stdin: Some(stdin_arc),
             rx,
@@ -1608,7 +1686,7 @@ impl PersistentAgyWorker {
         });
 
         Ok(Self {
-            child,
+            child: Some(child),
             _tree_guard: tree_guard,
             stdin: Some(Arc::new(Mutex::new(stdin))),
             rx,
@@ -1711,15 +1789,20 @@ impl PersistentAgyWorker {
 
     pub fn poll_events(&mut self) -> Vec<Result<AcpStreamEvent, String>> {
         let mut out = Vec::new();
-        while let Ok(item) = self.rx.try_recv() {
-            out.push(item);
-        }
-        if self.alive.load(Ordering::SeqCst) {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.alive.store(false, Ordering::SeqCst);
+        for _ in 0..64 {
+            match self.rx.try_recv() {
+                Ok(item) => out.push(item),
+                Err(_) => break,
             }
         }
-        out
+        if self.alive.load(Ordering::SeqCst) {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        coalesce_stream_events(out)
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1737,9 +1820,10 @@ impl PersistentAgyWorker {
     pub fn kill(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
         self.stdin.take();
-        self._tree_guard.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let guard = self._tree_guard.take();
+        if let Some(child) = self.child.take() {
+            reap_child_nonblocking(child, guard);
+        }
     }
 }
 
@@ -3170,13 +3254,18 @@ impl PersistentProtocolWorker {
 
     pub fn poll_events(&mut self) -> Vec<Result<AcpStreamEvent, String>> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            if let Ok(AcpStreamEvent::SessionStarted { session_id, .. }) = &ev {
-                if !session_id.is_empty() {
-                    self.session_id = Some(session_id.clone());
+        for _ in 0..64 {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    if let Ok(AcpStreamEvent::SessionStarted { session_id, .. }) = &ev {
+                        if !session_id.is_empty() {
+                            self.session_id = Some(session_id.clone());
+                        }
+                    }
+                    out.push(ev);
                 }
+                Err(_) => break,
             }
-            out.push(ev);
         }
         // Non-blocking deferred retry after SQLite lock backoff (never sleeps on GPUI UI thread!)
         if let Some(retry_at) = self.sqlite_retry_at {
@@ -3217,7 +3306,7 @@ impl PersistentProtocolWorker {
                 }
             }
         }
-        out
+        coalesce_stream_events(out)
     }
 
     pub fn poll_permission_requests(&mut self) -> Vec<StdioPermissionPrompt> {
@@ -3247,10 +3336,9 @@ impl PersistentProtocolWorker {
             *g = None;
         }
         self.stdin.take();
-        self._tree_guard.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let guard = self._tree_guard.take();
+        if let Some(child) = self.child.take() {
+            reap_child_nonblocking(child, guard);
         }
     }
 }

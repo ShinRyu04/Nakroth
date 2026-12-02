@@ -183,6 +183,68 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_result_usage_never_inflates_context_meter_across_tool_loops() {
+        use acp_client::AcpStreamEvent;
+        let mut thread = chat::AgentThread::new("th-ctx", "Context Meter Test", "Nakroth");
+        let mut anim = MascotAnimator::default();
+
+        // Scenario A (Claude Code / Antigravity / OpenCode / OMP):
+        // Per-step assistant usage reports real ~28k context; turn-end `result` reports 168k cumulative sum across 6 tool calls.
+        thread.push_user_message("refactor workspace");
+        thread.apply_event(
+            AcpStreamEvent::TokenUsageUpdated {
+                input_tokens: 27_500,
+                output_tokens: 500,
+                cache_read_tokens: 24_000,
+                context_window_max: 0,
+                is_cumulative_turn_total: false,
+            },
+            &mut anim,
+        );
+        thread.apply_event(
+            AcpStreamEvent::TokenUsageUpdated {
+                input_tokens: 165_000,
+                output_tokens: 3_500,
+                cache_read_tokens: 144_000,
+                context_window_max: 369_200,
+                is_cumulative_turn_total: true,
+            },
+            &mut anim,
+        );
+        // Must preserve exact 28k occupancy AND update real context window to 369.2k!
+        assert_eq!(thread.meter.used_tokens, 28_000);
+        assert_eq!(thread.meter.max_tokens, 369_200);
+
+        // Scenario B (Codex `exec --json`): no per-step usage, 4 tool calls in 1 turn, cumulative `turn.completed` = 150k.
+        thread.push_user_message("run cargo test");
+        for i in 0..4 {
+            thread.apply_event(
+                AcpStreamEvent::ToolCallStarted {
+                    call_id: format!("c-{i}"),
+                    tool_name: "Bash".into(),
+                    title: "cargo test".into(),
+                    raw_input: serde_json::Value::Null,
+                    target_path: None,
+                },
+                &mut anim,
+            );
+        }
+        thread.apply_event(
+            AcpStreamEvent::TokenUsageUpdated {
+                input_tokens: 150_000,
+                output_tokens: 1_000,
+                cache_read_tokens: 120_000,
+                context_window_max: 400_000,
+                is_cumulative_turn_total: true,
+            },
+            &mut anim,
+        );
+        // Normalized by (4 tool calls + 1) = 5 calls -> 30k + 1k = 31k (NOT 151k!)
+        assert_eq!(thread.meter.used_tokens, 31_000);
+        assert_eq!(thread.meter.max_tokens, 400_000);
+    }
+
+    #[test]
     fn trailing_thinking_close_after_message_never_creates_duplicate_thought_card() {
         use acp_client::AcpStreamEvent;
         let mut thread = chat::AgentThread::new("th-byok", "Test BYOK", "Nakroth");

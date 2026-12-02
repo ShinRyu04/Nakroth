@@ -72,6 +72,93 @@ pub struct ToolDiffHunk {
     pub unified_patch: String,
 }
 
+/// Infers the native context window capacity (in tokens) from a model identifier
+/// when the CLI/API does not explicitly emit a `contextWindow` / `context_window_max` field.
+pub fn infer_context_window_for_model(model: &str) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return 200_000;
+    }
+    if m.contains("[1m]") || m.contains("1m") || m.contains("1000k") {
+        return 1_000_000;
+    }
+    if m.contains("gemini") || m.contains("hydrogen") || m.contains("helium") {
+        return 1_000_000;
+    }
+    if m.contains("gpt-4.1") {
+        return 1_000_000;
+    }
+    if m.contains("gpt-5") || m.contains("gpt-6") || m.contains("codex") {
+        return 400_000;
+    }
+    if m.contains("o3") || m.contains("o4") || m.contains("o1") {
+        return 200_000;
+    }
+    if m.contains("grok-4") || m.contains("grok-3") {
+        return 256_000;
+    }
+    if m.contains("gpt-4o")
+        || m.contains("deepseek")
+        || m.contains("qwen")
+        || m.contains("llama-3")
+        || m.contains("mistral")
+    {
+        return 128_000;
+    }
+    if m.contains("claude") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
+        return 200_000;
+    }
+    200_000
+}
+
+fn extract_context_window_from_json(val: &serde_json::Value) -> u64 {
+    if let Some(cw) = val
+        .get("contextWindow")
+        .or_else(|| val.get("context_window_max"))
+        .or_else(|| val.get("context_window"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        return cw;
+    }
+    // Claude Code `result` event `modelUsage.<model>.contextWindow` (authoritative API capacity!)
+    if let Some(mu) = val.get("modelUsage").and_then(|v| v.as_object()) {
+        for (model_key, entry) in mu {
+            if let Some(cw) = entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
+            {
+                return cw;
+            }
+            if !model_key.is_empty() {
+                let inf = infer_context_window_for_model(model_key);
+                if inf != 200_000 {
+                    return inf;
+                }
+            }
+        }
+    }
+    if let Some(cw) = val
+        .get("usage")
+        .and_then(|u| u.get("contextWindow").or_else(|| u.get("context_window")))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        return cw;
+    }
+    if let Some(model_str) = val
+        .get("model")
+        .or_else(|| val.pointer("/message/model"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return infer_context_window_for_model(model_str);
+    }
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AcpStreamEvent {
     SessionStarted {
@@ -122,6 +209,10 @@ pub enum AcpStreamEvent {
         output_tokens: u64,
         cache_read_tokens: u64,
         context_window_max: u64,
+        /// `true` for turn-end cumulative billing summaries (`result`, `turn.completed`, ACP `stopReason`),
+        /// `false` for live single-API-call context window occupancy (`assistant`, `step_update`, `usage_update`, BYOK).
+        #[serde(default)]
+        is_cumulative_turn_total: bool,
     },
     CompactionCompleted {
         before_tokens: u64,
@@ -707,6 +798,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                         output_tokens: 0,
                                         cache_read_tokens: 0,
                                         context_window_max: size.max(1),
+                                        is_cumulative_turn_total: false,
                                     });
                                 }
                             }
@@ -819,11 +911,17 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                     let outp = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
                     let cached = usage.get("cachedReadTokens").and_then(|v| v.as_u64()).unwrap_or(0);
                     if inp + outp + cached > 0 {
+                        let effective_inp = if cached > 0 && inp >= cached {
+                            inp
+                        } else {
+                            inp + cached
+                        };
                         events.push(AcpStreamEvent::TokenUsageUpdated {
-                            input_tokens: inp + cached,
+                            input_tokens: effective_inp,
                             output_tokens: outp,
                             cache_read_tokens: cached,
                             context_window_max: 1_000_000,
+                            is_cumulative_turn_total: true,
                         });
                     }
                 }
@@ -900,11 +998,17 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                         let cache_read = usage.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                         if input_tokens + output_tokens + cache_read > 0 {
+                            let effective_inp = if cache_read > 0 && input_tokens >= cache_read {
+                                input_tokens
+                            } else {
+                                input_tokens + cache_read
+                            };
                             events.push(AcpStreamEvent::TokenUsageUpdated {
-                                input_tokens: input_tokens + cache_read,
+                                input_tokens: effective_inp,
                                 output_tokens,
                                 cache_read_tokens: cache_read,
                                 context_window_max: 1_000_000,
+                                is_cumulative_turn_total: false,
                             });
                         }
                     }
@@ -1032,11 +1136,17 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                         let cache_read = usage.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                         if input_tokens + output_tokens + cache_read > 0 {
+                            let effective_inp = if cache_read > 0 && input_tokens >= cache_read {
+                                input_tokens
+                            } else {
+                                input_tokens + cache_read
+                            };
                             events.push(AcpStreamEvent::TokenUsageUpdated {
-                                input_tokens: input_tokens + cache_read,
+                                input_tokens: effective_inp,
                                 output_tokens,
                                 cache_read_tokens: cache_read,
                                 context_window_max: 1_000_000,
+                                is_cumulative_turn_total: true,
                             });
                         }
                     }
@@ -1241,12 +1351,18 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         .get("cache_read_input_tokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    if input_tokens + output_tokens + cache_read > 0 {
+                    let cache_creation = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if input_tokens + output_tokens + cache_read + cache_creation > 0 {
+                        let cw = extract_context_window_from_json(msg);
                         events.push(AcpStreamEvent::TokenUsageUpdated {
-                            input_tokens: input_tokens + cache_read,
+                            input_tokens: input_tokens + cache_read + cache_creation,
                             output_tokens,
                             cache_read_tokens: cache_read,
-                            context_window_max: 200_000,
+                            context_window_max: cw,
+                            is_cumulative_turn_total: false,
                         });
                     }
                 }
@@ -1591,6 +1707,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 output_tokens: val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
                 cache_read_tokens: val.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
                 context_window_max: val.get("context_window_max").and_then(|v| v.as_u64()).unwrap_or(200_000),
+                is_cumulative_turn_total: false,
             });
         }
         "compact_complete" => {
@@ -1696,14 +1813,27 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         let cached = usage
                             .get("cacheRead")
                             .or_else(|| usage.get("cache_read_tokens"))
+                            .or_else(|| usage.get("cache_read_input_tokens"))
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
-                        if inp + outp + cached > 0 {
+                        let cache_write = usage
+                            .get("cacheWrite")
+                            .or_else(|| usage.get("cache_creation_input_tokens"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if inp + outp + cached + cache_write > 0 {
+                            let cw = extract_context_window_from_json(msg);
+                            let effective_inp = if cached > 0 && cache_write == 0 && inp >= cached {
+                                inp
+                            } else {
+                                inp + cached + cache_write
+                            };
                             events.push(AcpStreamEvent::TokenUsageUpdated {
-                                input_tokens: inp + cached,
+                                input_tokens: effective_inp,
                                 output_tokens: outp,
                                 cache_read_tokens: cached,
-                                context_window_max: 200_000,
+                                context_window_max: cw,
+                                is_cumulative_turn_total: false,
                             });
                         }
                     }
@@ -1797,12 +1927,24 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                     .and_then(|c| c.get("read"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                if inp + outp + cached > 0 {
+                let cache_write = tokens
+                    .get("cache")
+                    .and_then(|c| c.get("write"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if inp + outp + cached + cache_write > 0 {
+                    let cw = extract_context_window_from_json(&val);
+                    let effective_inp = if cached > 0 && cache_write == 0 && inp >= cached {
+                        inp
+                    } else {
+                        inp + cached + cache_write
+                    };
                     events.push(AcpStreamEvent::TokenUsageUpdated {
-                        input_tokens: inp + cached,
+                        input_tokens: effective_inp,
                         output_tokens: outp,
                         cache_read_tokens: cached,
-                        context_window_max: 200_000,
+                        context_window_max: cw,
+                        is_cumulative_turn_total: false,
                     });
                 }
             }
@@ -1829,17 +1971,31 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
             if let Some(usage) = val.get("usage") {
                 let input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let is_openai_cached = usage.get("cached_input_tokens").is_some();
                 let cache_read = usage
                     .get("cache_read_input_tokens")
                     .or_else(|| usage.get("cached_input_tokens"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                if input_tokens + output_tokens + cache_read > 0 {
+                let cache_creation = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if input_tokens + output_tokens + cache_read + cache_creation > 0 {
+                    let cw = extract_context_window_from_json(&val);
+                    // OpenAI/Codex `input_tokens` ALREADY includes `cached_input_tokens`;
+                    // Anthropic `input_tokens` is uncached delta only (`input + cache_read + cache_creation`).
+                    let effective_inp = if is_openai_cached {
+                        input_tokens
+                    } else {
+                        input_tokens + cache_read + cache_creation
+                    };
                     events.push(AcpStreamEvent::TokenUsageUpdated {
-                        input_tokens: input_tokens + cache_read,
+                        input_tokens: effective_inp,
                         output_tokens,
                         cache_read_tokens: cache_read,
-                        context_window_max: 200_000,
+                        context_window_max: cw,
+                        is_cumulative_turn_total: true,
                     });
                 }
             }
@@ -2010,5 +2166,41 @@ mod tests {
             r#"{"type":"turn.failed","error":{"message":"The model `gpt-x` does not exist"}}"#,
         );
         assert!(failed.iter().any(|e| matches!(e, AcpStreamEvent::Error { message, .. } if message.contains("does not exist"))));
+    }
+
+    #[test]
+    fn parses_claude_model_usage_real_context_window_and_infers_model_capacities() {
+        assert_eq!(infer_context_window_for_model("claude-opus-4-6[1m]"), 1_000_000);
+        assert_eq!(infer_context_window_for_model("gemini-2.5-pro"), 1_000_000);
+        assert_eq!(infer_context_window_for_model("gpt-5.4-codex"), 400_000);
+        assert_eq!(infer_context_window_for_model("claude-sonnet-4-6"), 200_000);
+        assert_eq!(infer_context_window_for_model("deepseek-chat"), 128_000);
+
+        let result_line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":12000,"output_tokens":800,"cache_read_input_tokens":4000},"modelUsage":{"claude-opus-4-6[1m]":{"inputTokens":12000,"outputTokens":800,"contextWindow":1000000}}}"#;
+        let evs = parse_acp_jsonl_line(result_line);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AcpStreamEvent::TokenUsageUpdated {
+                input_tokens: 16_000,
+                output_tokens: 800,
+                cache_read_tokens: 4_000,
+                context_window_max: 1_000_000,
+                is_cumulative_turn_total: true,
+            }
+        )));
+
+        // Codex `cached_input_tokens` is a subset of `input_tokens` — MUST NOT be double-counted!
+        let codex_turn = r#"{"type":"turn.completed","usage":{"input_tokens":45000,"cached_input_tokens":38000,"output_tokens":900}}"#;
+        let cevs = parse_acp_jsonl_line(codex_turn);
+        assert!(cevs.iter().any(|e| matches!(
+            e,
+            AcpStreamEvent::TokenUsageUpdated {
+                input_tokens: 45_000,
+                output_tokens: 900,
+                cache_read_tokens: 38_000,
+                is_cumulative_turn_total: true,
+                ..
+            }
+        )));
     }
 }

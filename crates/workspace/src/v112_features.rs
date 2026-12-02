@@ -442,20 +442,18 @@ impl NakrothRootWindow {
                     }
                 })
                 .await;
-            let _ = cx.update(|cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    match fetched {
-                        Ok((bytes, lines)) => {
-                            ws.web_preview_split.status_line =
-                                format!("200 OK · {bytes} bytes · Live DOM ready");
-                            ws.web_preview_split.html_preview_lines = lines;
-                        }
-                        Err(err) => {
-                            ws.web_preview_split.status_line = err;
-                        }
+            let _ = this.update(cx, |ws, cx| {
+                match fetched {
+                    Ok((bytes, lines)) => {
+                        ws.web_preview_split.status_line =
+                            format!("200 OK · {bytes} bytes · Live DOM ready");
+                        ws.web_preview_split.html_preview_lines = lines;
                     }
-                    cx.notify();
-                });
+                    Err(err) => {
+                        ws.web_preview_split.status_line = err;
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -477,31 +475,29 @@ impl NakrothRootWindow {
             let result = bg
                 .spawn(async move { crate::voice_and_awake::capture_single_voice_utterance(locale) })
                 .await;
-            let _ = cx.update(|cx| {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.voice_waveform.listening = false;
-                    match result {
-                        Ok(transcript) if !transcript.trim().is_empty() => {
-                            ws.voice_waveform.commit_hypothesis(&transcript);
-                            let draft = &mut ws.current_thread_mut().draft_input;
-                            if !draft.is_empty() && !draft.ends_with(' ') {
-                                draft.push(' ');
-                            }
-                            draft.push_str(transcript.trim());
-                            ws.docks.right_visible = true;
-                            ws.settings_status_toast = format!("Voice transcribed: {}", transcript.trim());
+            let _ = this.update(cx, |ws, cx| {
+                ws.voice_waveform.listening = false;
+                match result {
+                    Ok(transcript) if !transcript.trim().is_empty() => {
+                        ws.voice_waveform.commit_hypothesis(&transcript);
+                        let draft = &mut ws.current_thread_mut().draft_input;
+                        if !draft.is_empty() && !draft.ends_with(' ') {
+                            draft.push(' ');
                         }
-                        Ok(_) => {
-                            ws.voice_waveform.interim_transcript.clear();
-                            ws.settings_status_toast = "No speech detected (mic timeout)".into();
-                        }
-                        Err(err) => {
-                            ws.voice_waveform.interim_transcript.clear();
-                            ws.settings_status_toast = format!("Voice STT: {err}");
-                        }
+                        draft.push_str(transcript.trim());
+                        ws.docks.right_visible = true;
+                        ws.settings_status_toast = format!("Voice transcribed: {}", transcript.trim());
                     }
-                    cx.notify();
-                });
+                    Ok(_) => {
+                        ws.voice_waveform.interim_transcript.clear();
+                        ws.settings_status_toast = "No speech detected (mic timeout)".into();
+                    }
+                    Err(err) => {
+                        ws.voice_waveform.interim_transcript.clear();
+                        ws.settings_status_toast = format!("Voice STT: {err}");
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

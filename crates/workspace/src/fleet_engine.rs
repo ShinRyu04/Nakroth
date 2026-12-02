@@ -73,6 +73,9 @@ impl NakrothRootWindow {
 
     /// Loads persisted Fleet tasks, proposals, and recent News ledger events for `self.project_path`.
     pub fn load_fleet_ledger_for_project(&mut self) {
+        if !self.git_branch.is_empty() {
+            self.fleet.integration_branch = self.git_branch.clone();
+        }
         let Some(db) = self.db.clone() else {
             return;
         };
@@ -95,6 +98,9 @@ impl NakrothRootWindow {
                 self.fleet = restored;
                 self.fleet_columns = self.fleet.split_columns.clamp(1, 3);
             }
+        }
+        if !self.git_branch.is_empty() {
+            self.fleet.integration_branch = self.git_branch.clone();
         }
         if let Ok(events) = db.list_fleet_task_events(&self.project_path, 80) {
             self.fleet_news_events = events
@@ -153,6 +159,9 @@ impl NakrothRootWindow {
         prompt: &str,
         parent_id: Option<String>,
     ) -> Result<String, String> {
+        if self.project_path.trim().is_empty() {
+            return Err("Open a Git project folder first before creating a Fleet worktree task.".to_string());
+        }
         let title_clean = title.trim();
         let final_title = if title_clean.is_empty() {
             format!("Task #{}", self.fleet.tasks.len() + 1)
@@ -161,7 +170,16 @@ impl NakrothRootWindow {
         };
         let repo_root = PathBuf::from(&self.project_path);
         let integration_branch = git_ops::current_branch(&repo_root)
-            .unwrap_or_else(|| self.git_branch.clone());
+            .or_else(|| {
+                if !self.git_branch.trim().is_empty() {
+                    Some(self.git_branch.clone())
+                } else if !self.fleet.integration_branch.trim().is_empty() {
+                    Some(self.fleet.integration_branch.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         if !integration_branch.is_empty() {
             self.fleet.integration_branch = integration_branch.clone();
         }
@@ -391,9 +409,27 @@ impl NakrothRootWindow {
     /// Also refreshes the task's real git diff counts.
     pub fn run_fleet_conflict_radar(&mut self, task_id: &str) {
         self.refresh_fleet_task_diff(task_id);
+        if self.project_path.trim().is_empty() {
+            if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
+                t.radar = RadarStatus::Error("Open a Git project folder first.".to_string());
+            }
+            return;
+        }
         let repo_root = PathBuf::from(&self.project_path);
         let integration_branch = git_ops::current_branch(&repo_root)
-            .unwrap_or_else(|| self.fleet.integration_branch.clone());
+            .or_else(|| {
+                if !self.git_branch.trim().is_empty() {
+                    Some(self.git_branch.clone())
+                } else if !self.fleet.integration_branch.trim().is_empty() {
+                    Some(self.fleet.integration_branch.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        if !integration_branch.is_empty() {
+            self.fleet.integration_branch = integration_branch.clone();
+        }
         let Some((task_branch, task_title, wt_path)) = self
             .fleet
             .tasks
@@ -408,10 +444,16 @@ impl NakrothRootWindow {
         // ONLY if requested or keep merge-tree checking committed changes; note: committing on the
         // isolated task branch never touches main, and ensures merge-tree inspects real agent edits!
         if wt_path != repo_root && wt_path.is_dir() {
-            let _ = git_ops::commit_worktree_changes_if_dirty(
+            if let Err(err) = git_ops::commit_worktree_changes_if_dirty(
                 &wt_path,
                 &format!("fleet({task_branch}): snapshot for radar"),
-            );
+            ) {
+                self.fleet.push_task_chat(
+                    task_id,
+                    "system",
+                    format!("Snapshot commit skipped before Conflict Radar: {err}"),
+                );
+            }
         }
 
         let res = git_ops::check_conflict_radar(&repo_root, &integration_branch, &task_branch);
@@ -450,9 +492,25 @@ impl NakrothRootWindow {
 
     /// Human-only Safe Integrate (`git merge --no-ff`) with main protection gate and auto-abort.
     pub fn integrate_fleet_task(&mut self, task_id: &str) -> Result<String, String> {
+        if self.project_path.trim().is_empty() {
+            return Err("Open a Git project folder first before integrating.".to_string());
+        }
         let repo_root = PathBuf::from(&self.project_path);
         let integration_branch = git_ops::current_branch(&repo_root)
-            .unwrap_or_else(|| self.fleet.integration_branch.clone());
+            .or_else(|| {
+                if !self.git_branch.trim().is_empty() {
+                    Some(self.git_branch.clone())
+                } else if !self.fleet.integration_branch.trim().is_empty() {
+                    Some(self.fleet.integration_branch.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        if integration_branch.is_empty() {
+            return Err("Could not determine the active integration branch.".to_string());
+        }
+        self.fleet.integration_branch = integration_branch.clone();
         let Some((task_branch, task_title, wt_path)) = self
             .fleet
             .tasks
@@ -608,10 +666,21 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
         if let Some(mut old) = self.fleet_task_ptys.remove(task_id) {
             old.close();
         }
+        if !wt_path.is_dir() {
+            let msg = format!(
+                "Cannot open terminal: worktree directory missing at `{}`",
+                wt_path.display()
+            );
+            if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
+                t.error_message = Some(msg.clone());
+            }
+            self.fleet.push_task_chat(task_id, "system", msg);
+            return;
+        }
         let (cols, rows) = self.compute_terminal_grid_size();
         let profile = self.terminal_shell_profile.clone();
         let cwd_str = wt_path.to_string_lossy().into_owned();
-        if let Ok(sess) = crate::pty_terminal::InteractivePtySession::spawn_with_scrollback(
+        match crate::pty_terminal::InteractivePtySession::spawn_with_scrollback(
             &profile,
             &cwd_str,
             cols,
@@ -619,11 +688,20 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
             None,
             self.settings.terminal_scrollback,
         ) {
-            self.terminal_lines
-                .push(format!("--- Fleet Worktree Terminal ({title} · {cwd_str}) ---"));
-            self.fleet_task_ptys.insert(task_id.to_string(), sess);
-            self.fleet_active_terminal_task_id = Some(task_id.to_string());
-            self.input_target = InputTarget::TerminalInput;
+            Ok(sess) => {
+                self.terminal_lines
+                    .push(format!("--- Fleet Worktree Terminal ({title} · {cwd_str}) ---"));
+                self.fleet_task_ptys.insert(task_id.to_string(), sess);
+                self.fleet_active_terminal_task_id = Some(task_id.to_string());
+                self.input_target = InputTarget::TerminalInput;
+            }
+            Err(err) => {
+                let msg = format!("Failed to start worktree terminal in `{cwd_str}`: {err}");
+                if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
+                    t.error_message = Some(msg.clone());
+                }
+                self.fleet.push_task_chat(task_id, "system", msg);
+            }
         }
     }
 
@@ -919,6 +997,8 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
                 "proposal_rejected",
                 &format!("Rejected proposed task `{title}`"),
             );
+        } else {
+            self.persist_fleet_ledger();
         }
     }
 
