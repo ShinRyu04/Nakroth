@@ -1,51 +1,51 @@
 {
-  "version": "1.1.6",
-  "tag": "v1.1.6",
-  "released_at": "2026-11-30T15:14:12Z",
-  "release_url": "https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.6",
-  "checksums_url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/SHA256SUMS.txt",
+  "version": "1.1.8",
+  "tag": "v1.1.8",
+  "released_at": "2026-12-03T03:54:00Z",
+  "release_url": "https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.8",
+  "checksums_url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/SHA256SUMS.txt",
   "platforms": {
     "windows_exe": {
-      "filename": "Nakroth-Setup-1.1.6-x64.exe",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/Nakroth-Setup-1.1.6-x64.exe",
-      "sha256": "927f7fea1810b0a99bc4ecf8b6f1b58cc99cd9847415b3204cef59839aea1c72",
-      "size_mb": 31.99
+      "filename": "Nakroth-Setup-1.1.8-x64.exe",
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/Nakroth-Setup-1.1.8-x64.exe",
+      "sha256": "d3404bc378aaf0059eee8b8bdef031815936b30b9ce78a982169312eca7e0183",
+      "size_mb": 32.15
     },
     "windows_zip": {
       "filename": "Nakroth-Windows-x64-Portable.zip",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/Nakroth-Windows-x64-Portable.zip",
-      "sha256": "3d0dcfc4466fed5a6d5ab4631016135b7bf69ef250e89a348eac6a1c3c28b4c0",
-      "size_mb": 45.61
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/Nakroth-Windows-x64-Portable.zip",
+      "sha256": "f4360378744d3de7880af6f85f3e9d4058e53a1cb5f6a073bf4770a1474dae1e",
+      "size_mb": 45.84
     },
     "linux_deb": {
-      "filename": "nakroth_1.1.6_amd64.deb",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/nakroth_1.1.6_amd64.deb",
-      "sha256": "2f0a873a701cb306164592c4f8f91d5318ad290142423763ad29a55d29661126",
-      "size_mb": 38.37
+      "filename": "nakroth_1.1.8_amd64.deb",
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/nakroth_1.1.8_amd64.deb",
+      "sha256": "a213ac5a397ea4f87e330f26c3c04767d865ab015c4c5df50e5856429726141f",
+      "size_mb": 38.53
     },
     "linux_rpm": {
-      "filename": "nakroth-1.1.6-1.x86_64.rpm",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/nakroth-1.1.6-1.x86_64.rpm",
-      "sha256": "917768fe50ab7a7ba218aea34122f8c396a0ad1f1c277381bf1925742271ca51",
-      "size_mb": 47.98
+      "filename": "nakroth-1.1.8-1.x86_64.rpm",
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/nakroth-1.1.8-1.x86_64.rpm",
+      "sha256": "a9c6f1c0c44c46faea818fa55717a2344f231d07a1b027d4b65b21c7af3c1a0a",
+      "size_mb": 48.19
     },
     "linux_appimage": {
-      "filename": "Nakroth-1.1.6-x86_64.AppImage",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/Nakroth-1.1.6-x86_64.AppImage",
-      "sha256": "82f7692c56fcab1581a729b721452ea79ef0ee05cdd24d087fab50a100ed54f5",
-      "size_mb": 47.52
+      "filename": "Nakroth-1.1.8-x86_64.AppImage",
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/Nakroth-1.1.8-x86_64.AppImage",
+      "sha256": "af0c736f3bdad0ce390aa890d54b3cd8a88c22ed475ee5e25d538e607fde7efe",
+      "size_mb": 47.75
     },
     "macos_dmg": {
-      "filename": "Nakroth-1.1.6-arm64.dmg",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/Nakroth-1.1.6-arm64.dmg",
-      "sha256": "efe9c1599a07ca8daaf8299e8b97edd4e9aca758510944bcc4974a488de07d9c",
-      "size_mb": 47.18
+      "filename": "Nakroth-1.1.8-arm64.dmg",
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/Nakroth-1.1.8-arm64.dmg",
+      "sha256": "963670945b825def9880618fd1c1d9942eb1b7e9924ca9b69a8bc515fb55f975",
+      "size_mb": 47.38
     },
     "macos_pkg": {
-      "filename": "Nakroth-1.1.6-arm64.pkg",
-      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.6/Nakroth-1.1.6-arm64.pkg",
-      "sha256": "f71f04efa6cc8efbf5bbfeb6bc9cd80a9b80d84a628742e35ef3a143bbce8f93",
-      "size_mb": 45.45
+      "filename": "Nakroth-1.1.8-arm64.pkg",
+      "url": "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.8/Nakroth-1.1.8-arm64.pkg",
+      "sha256": "7ebe2b16bc73ffada1ebd655c20d77961a3435404538c845e0ba76b8adde73bf",
+      "size_mb": 45.64
     }
   }
 }
