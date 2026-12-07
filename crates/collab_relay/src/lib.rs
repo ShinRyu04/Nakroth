@@ -1596,6 +1596,10 @@ mod tests {
             &format!("GET /api/file?path=../../Windows/win.ini&token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
         );
         assert!(trav_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            MobileRelayEvent::DevicePaired { label, .. } if label == "Mobile Client · PWA"
+        ));
 
         let approve_body = r#"{"task_id":"task-42"}"#;
         let approve_req = format!(
