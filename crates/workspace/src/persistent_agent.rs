@@ -339,7 +339,16 @@ pub fn resolve_cli_path_cached(bin: &str) -> Option<PathBuf> {
 
     let resolved = match probe_cli_readiness(key) {
         ReadinessStatus::Ready(path) | ReadinessStatus::NeedsLogin(path) => Some(path),
-        ReadinessStatus::NotInstalled | ReadinessStatus::Misconfigured(_) => None,
+        ReadinessStatus::NotInstalled | ReadinessStatus::Misconfigured(_) => {
+            if key == "dsh-tui" {
+                match probe_cli_readiness("dst") {
+                    ReadinessStatus::Ready(path) | ReadinessStatus::NeedsLogin(path) => Some(path),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
     };
 
     if let Ok(mut guard) = cli_path_cache().lock() {
@@ -1914,6 +1923,10 @@ impl PersistentCliProtocol {
             Self::GeminiStreamJson => {
                 args.push("--output-format".into());
                 args.push("stream-json".into());
+                if let Some(s) = sid {
+                    args.push("--resume".into());
+                    args.push(s.into());
+                }
                 if let Some(mv) = m {
                     args.push("-m".into());
                     args.push(mv);

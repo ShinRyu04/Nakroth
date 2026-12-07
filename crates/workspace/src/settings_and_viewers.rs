@@ -4162,6 +4162,43 @@ fn render_settings_appearance(
                                         } else {
                                             "Close Guard: OFF"
                                         }),
+                                )
+                                .child(
+                                    div()
+                                        .ml(px(6.0))
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(4.0))
+                                        .bg(if ws.settings.pin_prompt_enabled {
+                                            palette.subtle_bg
+                                        } else {
+                                            t.bg_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if ws.settings.pin_prompt_enabled {
+                                            palette.primary
+                                        } else {
+                                            t.border_subtle
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_primary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _win, cx| {
+                                                this.settings.pin_prompt_enabled =
+                                                    !this.settings.pin_prompt_enabled;
+                                                let _ = this.settings.save_to(&paths::settings_file());
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if ws.settings.pin_prompt_enabled {
+                                            "Pin Prompt: ON"
+                                        } else {
+                                            "Pin Prompt: OFF"
+                                        }),
                                 ),
                         ),
                 ),
@@ -5102,15 +5139,7 @@ fn render_settings_ssh_wsl(
                                     let cur_p = ws.ssh_remote_path.clone();
                                     move |this, _ev, _win, cx| {
                                         cx.stop_propagation();
-                                        let parent = if cur_p == "~" || cur_p == "/" {
-                                            "/".to_string()
-                                        } else {
-                                            cur_p
-                                                .trim_end_matches('/')
-                                                .rsplit_once('/')
-                                                .map(|(a, _)| if a.is_empty() { "/".to_string() } else { a.to_string() })
-                                                .unwrap_or_else(|| "~".to_string())
-                                        };
+                                        let parent = host::parent_remote_posix_path(&cur_p);
                                         this.browse_ssh_remote_dir(h_up.clone(), parent, cx);
                                         cx.notify();
                                     }
@@ -5121,13 +5150,7 @@ fn render_settings_ssh_wsl(
             );
         for (entry_name, is_dir) in ws.ssh_remote_entries.iter().take(24) {
             let h_c = active_h.clone();
-            let full_remote = if ws.ssh_remote_path == "~" {
-                format!("~/{entry_name}")
-            } else if ws.ssh_remote_path.ends_with('/') {
-                format!("{}{entry_name}", ws.ssh_remote_path)
-            } else {
-                format!("{}/{entry_name}", ws.ssh_remote_path)
-            };
+            let full_remote = host::join_remote_posix_path(&ws.ssh_remote_path, entry_name);
             let is_d = *is_dir;
             browser = browser.child(
                 h_flex()
@@ -6633,6 +6656,15 @@ pub fn render_diff_review_viewer(
                                 }),
                         )
                         .child(
+                            div().h(px(28.0)).px(px(10.0)).rounded(px(5.0))
+                                .bg(t.bg_elevated).cursor_pointer().flex().items_center()
+                                .text_size(px(11.5)).text_color(t.text_primary)
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    this.send_review_notes_to_agent(cx);
+                                }))
+                                .child(format!("{} ({})", i18n::tr("Send review notes to AI"), ws.review_notes.pending_count())),
+                        )
+                        .child(
                             div()
                                 .h(px(28.0))
                                 .px(px(10.0))
@@ -6675,6 +6707,20 @@ pub fn render_diff_review_viewer(
                 ),
         );
 
+    for note in ws.review_notes.notes.iter().filter(|note| note.file == session.path) {
+        let id = note.id.clone();
+        let status = if note.resolved { i18n::tr("Resolved") } else { i18n::tr("Mark resolved") };
+        col = col.child(h_flex().w_full().justify_between().p(px(8.0)).bg(t.bg_panel)
+            .child(div().text_size(px(11.0)).text_color(t.text_secondary)
+                .child(format!("L{} · {}", note.start_line, note.comment)))
+            .child(div().cursor_pointer().text_size(px(10.0)).text_color(palette.primary)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    this.review_notes.mark_resolved(&id);
+                    this.persist_review_notes();
+                    cx.notify();
+                })).child(status)));
+    }
+
     if session.hunks.is_empty() {
         col = col.child(
             div()
@@ -6683,7 +6729,7 @@ pub fn render_diff_review_viewer(
                 .child(i18n::tr("No diff hunks — working file matches HEAD.")),
         );
     } else {
-        for rh in session.hunks.iter().take(10) {
+        for rh in &session.hunks {
             let hid = rh.id;
             let status_lbl = match rh.decision {
                 HunkDecision::Pending => "Pending",
@@ -6765,7 +6811,18 @@ pub fn render_diff_review_viewer(
             if ws.diff_side_by_side {
                 let mut left_col = v_flex().flex_1().min_w_0().border_r_1().border_color(t.border_hairline);
                 let mut right_col = v_flex().flex_1().min_w_0();
-                for line in rh.hunk.lines.iter().take(24) {
+                let mut old_line = rh.hunk.old_start;
+                let mut new_line = rh.hunk.new_start;
+                for line in &rh.hunk.lines {
+                    let line_number = match line {
+                        git_ui::DiffLine::Removed(_) => { let n = old_line; old_line += 1; n },
+                        git_ui::DiffLine::Added(_) => { let n = new_line; new_line += 1; n },
+                        git_ui::DiffLine::Context(_) => { let n = new_line; old_line += 1; new_line += 1; n },
+                    };
+                    let file = session.path.clone();
+                    let excerpt = match line {
+                        git_ui::DiffLine::Added(s) | git_ui::DiffLine::Removed(s) | git_ui::DiffLine::Context(s) => s.clone(),
+                    };
                     match line {
                         git_ui::DiffLine::Removed(s) => {
                             left_col = left_col.child(
@@ -6773,6 +6830,12 @@ pub fn render_diff_review_viewer(
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .bg(rgba(0xef444424))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        this.review_note_target = Some((file.clone(), line_number, excerpt.clone()));
+                                        this.review_note_draft.clear();
+                                        cx.notify();
+                                    }))
                                     .font_family("JetBrains Mono")
                                     .text_size(px(11.5))
                                     .text_color(t.accent_danger)
@@ -6791,6 +6854,12 @@ pub fn render_diff_review_viewer(
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .bg(rgba(0x10b98122))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        this.review_note_target = Some((file.clone(), line_number, excerpt.clone()));
+                                        this.review_note_draft.clear();
+                                        cx.notify();
+                                    }))
                                     .font_family("JetBrains Mono")
                                     .text_size(px(11.5))
                                     .text_color(t.accent_emerald)
@@ -6813,6 +6882,12 @@ pub fn render_diff_review_viewer(
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .bg(t.bg_panel)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        this.review_note_target = Some((file.clone(), line_number, excerpt.clone()));
+                                        this.review_note_draft.clear();
+                                        cx.notify();
+                                    }))
                                     .font_family("JetBrains Mono")
                                     .text_size(px(11.5))
                                     .text_color(t.text_muted)
@@ -6823,21 +6898,31 @@ pub fn render_diff_review_viewer(
                 }
                 hunk_card = hunk_card.child(h_flex().w_full().min_w_0().child(left_col).child(right_col));
             } else {
-                for line in rh.hunk.lines.iter().take(24) {
-                    let (prefix, bg, col_txt, body) = match line {
-                        git_ui::DiffLine::Added(s) => ("+", rgba(0x10b98122), t.accent_emerald, s),
-                        git_ui::DiffLine::Removed(s) => ("-", rgba(0xef444424), t.accent_danger, s),
-                        git_ui::DiffLine::Context(s) => (" ", t.bg_panel, t.text_muted, s),
+                let mut new_line = rh.hunk.new_start;
+                let mut old_line = rh.hunk.old_start;
+                for line in &rh.hunk.lines {
+                    let (prefix, bg, col_txt, body, line_number) = match line {
+                        git_ui::DiffLine::Added(s) => { let n = new_line; new_line += 1; ("+", rgba(0x10b98122), t.accent_emerald, s, n) },
+                        git_ui::DiffLine::Removed(s) => { let n = old_line; old_line += 1; ("-", rgba(0xef444424), t.accent_danger, s, n) },
+                        git_ui::DiffLine::Context(s) => { let n = new_line; new_line += 1; old_line += 1; (" ", t.bg_panel, t.text_muted, s, n) },
                     };
+                    let file = session.path.clone();
+                    let excerpt = body.clone();
                     hunk_card = hunk_card.child(
                         div()
                             .px(px(10.0))
                             .py(px(2.0))
                             .bg(bg)
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                this.review_note_target = Some((file.clone(), line_number, excerpt.clone()));
+                                this.review_note_draft.clear();
+                                cx.notify();
+                            }))
                             .font_family("JetBrains Mono")
                             .text_size(px(11.5))
                             .text_color(col_txt)
-                            .child(format!("{prefix} {body}")),
+                            .child(format!("{line_number:>4} {prefix} {body}")),
                     );
                 }
             }

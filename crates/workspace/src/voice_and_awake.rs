@@ -102,11 +102,13 @@ mod win32_power {
     }
 }
 
-/// Prevents Windows from sleeping while any AI Agent or Fleet Lane is active.
+/// Prevents the host OS from sleeping while any AI Agent or Fleet Lane is active.
 #[derive(Debug, Default)]
 pub struct KeepAwakeGuard {
     pub active: bool,
     pub manual_override: bool,
+    #[cfg(not(target_os = "windows"))]
+    inhibit_child: Option<std::process::Child>,
 }
 
 impl KeepAwakeGuard {
@@ -126,6 +128,46 @@ impl KeepAwakeGuard {
                 ES_CONTINUOUS
             };
             let _ = win32_power::SetThreadExecutionState(flags);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(mut child) = self.inhibit_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if should_keep {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Ok(child) = std::process::Command::new("systemd-inhibit")
+                        .args([
+                            "--what=idle:sleep",
+                            "--who=Nakroth",
+                            "--why=Active AI Agent",
+                            "sleep",
+                            "infinity",
+                        ])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        self.inhibit_child = Some(child);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let pid_str = std::process::id().to_string();
+                    if let Ok(child) = std::process::Command::new("caffeinate")
+                        .args(["-i", "-w", &pid_str])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        self.inhibit_child = Some(child);
+                    }
+                }
+            }
         }
         self.active
     }
@@ -248,8 +290,35 @@ pub fn is_current_process_foreground() -> Option<bool> {
             Some(fg_pid == std::process::id())
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "System Events" to get unix id of first application process whose frontmost is true"#,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(pid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                    return Some(pid == std::process::id());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(out) = std::process::Command::new("xdotool")
+            .args(["getwindowfocus", "getwindowpid"])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(pid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                    return Some(pid == std::process::id());
+                }
+            }
+        }
         None
     }
 }

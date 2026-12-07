@@ -487,10 +487,63 @@ pub fn test_ssh_connection(target: &str) -> Result<String, String> {
     }
 }
 
+/// Normalizes a remote POSIX path (converting accidental Windows `\` separators into `/`).
+pub fn normalize_remote_posix_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "~".to_string();
+    }
+    let slashed = trimmed.replace('\\', "/");
+    if slashed == "/" {
+        return "/".to_string();
+    }
+    let leading_slash = slashed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slashed.split('/') {
+        if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        if leading_slash { "/".to_string() } else { "~".to_string() }
+    } else if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Joins a remote POSIX parent directory and child entry strictly using `/`.
+pub fn join_remote_posix_path(base: &str, child: &str) -> String {
+    let clean_base = normalize_remote_posix_path(base);
+    let clean_child = child.trim().replace('\\', "/").trim_matches('/').to_string();
+    if clean_child.is_empty() {
+        return clean_base;
+    }
+    if clean_base == "/" {
+        format!("/{clean_child}")
+    } else {
+        format!("{clean_base}/{clean_child}")
+    }
+}
+
+/// Resolves the POSIX parent directory for an SSH remote browser path.
+pub fn parent_remote_posix_path(cur: &str) -> String {
+    let clean = normalize_remote_posix_path(cur);
+    if clean == "/" || clean == "~" {
+        return "/".to_string();
+    }
+    match clean.rsplit_once('/') {
+        Some(("", _)) => "/".to_string(),
+        Some((parent, _)) => parent.to_string(),
+        None => "~".to_string(),
+    }
+}
+
 /// Lists directory entries on a remote SSH host (`ls -1pA <remote_path>`).
 /// Returns `(name, is_dir)` pairs sorted with directories first.
 pub fn list_remote_ssh_dir(target: &str, remote_path: &str) -> Result<Vec<(String, bool)>, String> {
-    let safe_path = if remote_path.trim().is_empty() { "~" } else { remote_path.trim() };
+    let safe_path = normalize_remote_posix_path(remote_path);
     let escaped = safe_path.replace('\'', "'\\''");
     let script = if safe_path == "~" {
         "ls -1pA ~".to_string()
@@ -522,7 +575,8 @@ pub fn list_remote_ssh_dir(target: &str, remote_path: &str) -> Result<Vec<(Strin
 
 /// Reads a text file from a remote SSH host (`cat '<remote_path>'`).
 pub fn read_remote_ssh_file(target: &str, remote_path: &str) -> Result<String, String> {
-    let escaped = remote_path.trim().replace('\'', "'\\''");
+    let posix = normalize_remote_posix_path(remote_path);
+    let escaped = posix.replace('\'', "'\\''");
     let out = ssh_command_base(target)
         .arg(format!("cat '{escaped}'"))
         .output()
@@ -631,5 +685,19 @@ mod tests {
         assert!(escape_remote_ssh_path("/tmp/bad\0null").is_err());
         assert!(escape_remote_ssh_path("/tmp/bad\rpath").is_err());
         assert!(write_remote_ssh_file("-oProxyCommand=evil", "/tmp/a", "hi").is_err());
+    }
+
+    #[test]
+    fn remote_posix_path_join_and_parent_handle_root_home_and_backslashes() {
+        assert_eq!(join_remote_posix_path("/", "etc"), "/etc");
+        assert_eq!(join_remote_posix_path("~", "projects"), "~/projects");
+        assert_eq!(
+            join_remote_posix_path(r"~\repo\sub", r"src\main.rs"),
+            "~/repo/sub/src/main.rs"
+        );
+        assert_eq!(parent_remote_posix_path("/var/log"), "/var");
+        assert_eq!(parent_remote_posix_path("/etc"), "/");
+        assert_eq!(parent_remote_posix_path("~/work"), "~");
+        assert_eq!(parent_remote_posix_path("~"), "/");
     }
 }

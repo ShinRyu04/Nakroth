@@ -815,6 +815,7 @@ pub fn provider_from_agent_key(key: &str) -> AgentProviderKind {
         "codex" => AgentProviderKind::CodexCli,
         "gemini" => AgentProviderKind::GeminiCli,
         "pi" => AgentProviderKind::PiCli,
+        "dsh-tui" | "dsh" | "dst" => AgentProviderKind::DshTuiCli,
         "gh" | "copilot" => AgentProviderKind::GitHubCopilotCli,
         _ => AgentProviderKind::ClaudeCodeCli,
     }

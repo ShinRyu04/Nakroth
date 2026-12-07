@@ -600,12 +600,89 @@ use crate::{NakrothRootWindow, OpenDocumentKind};
 use gpui::{div, prelude::*, px, rgba, Context, Div, MouseButton};
 use ui::{h_flex, v_flex};
 
+pub fn render_review_note_modal(
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let Some((file, line, _)) = &ws.review_note_target else { return div(); };
+    div().absolute().inset_0().bg(rgba(0x00000099)).flex().items_center().justify_center().occlude()
+        .child(v_flex().w(px(480.0)).p(px(18.0)).gap(px(12.0)).rounded(px(8.0))
+            .bg(t.bg_popover).border_1().border_color(t.border_subtle)
+            .child(div().text_size(px(13.0)).text_color(t.text_primary)
+                .child(format!("{} · {}:{}", i18n::tr("Review note"), file.display(), line)))
+            .child(div().min_h(px(100.0)).p(px(10.0)).bg(t.bg_elevated)
+                .text_size(px(12.0)).text_color(t.text_secondary)
+                .child(if ws.review_note_draft.is_empty() {
+                    format!("{}│", i18n::tr("Type a note, Ctrl+Enter to add..."))
+                } else { format!("{}│", ws.review_note_draft) }))
+            .child(h_flex().gap(px(12.0))
+                .child(div().cursor_pointer().text_color(t.text_muted)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.review_note_target = None;
+                        this.review_note_draft.clear();
+                        cx.notify();
+                    })).child(i18n::tr("Cancel")))
+                .child(div().cursor_pointer().text_color(t.accent_emerald)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.add_pending_review_note();
+                        cx.notify();
+                    })).child(i18n::tr("Add note")))))
+}
+
+pub fn render_shortcut_sheet(
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let query = ws.shortcut_sheet_query.to_ascii_lowercase();
+    let entries = ws.keymap.active_cheat_sheet_entries();
+    let mut rows = v_flex().w_full().gap(px(3.0));
+    let mut shown = 0;
+    for (category, binding) in entries {
+        if !query.is_empty()
+            && !format!("{} {} {}", category, binding.description, binding.keystroke)
+                .to_ascii_lowercase().contains(&query)
+        {
+            continue;
+        }
+        shown += 1;
+        rows = rows.child(
+            h_flex().w_full().justify_between().gap(px(12.0)).px(px(8.0)).py(px(5.0))
+                .child(v_flex().gap(px(2.0))
+                    .child(div().text_size(px(11.5)).text_color(t.text_primary).child(binding.description.clone()))
+                    .child(div().text_size(px(10.0)).text_color(t.text_muted).child(category)))
+                .child(div().text_size(px(11.0)).text_color(palette.primary).child(binding.keystroke.clone())),
+        );
+    }
+    if shown == 0 {
+        rows = rows.child(div().p(px(12.0)).text_color(t.text_muted).child(i18n::tr("No matching active shortcuts")));
+    }
+    div().absolute().inset_0().bg(rgba(0x00000099)).flex().items_center().justify_center().occlude()
+        .child(v_flex().w(px(560.0)).p(px(18.0)).gap(px(10.0)).rounded(px(10.0))
+            .bg(t.bg_popover).border_1().border_color(t.border_subtle)
+            .child(h_flex().justify_between()
+                .child(div().text_size(px(15.0)).text_color(t.text_primary).child(i18n::tr("Keyboard shortcuts")))
+                .child(div().cursor_pointer().text_color(t.text_muted)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.shortcut_sheet_open = false;
+                        this.shortcut_sheet_query.clear();
+                        cx.notify();
+                    })).child(format!("{} · Esc", i18n::tr("Close")))))
+            .child(div().p(px(8.0)).rounded(px(5.0)).bg(t.bg_elevated)
+                .text_color(t.text_secondary).text_size(px(11.0))
+                .child(format!("{}: {}│", i18n::tr("Search active shortcuts"), ws.shortcut_sheet_query)))
+            .child(div().id("shortcut-sheet-scroll").h(px(430.0)).overflow_y_scroll().child(rows)))
+}
+
 pub fn render_confirm_close_modal(
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
+    let dirty_count = ws.open_tabs.iter().filter(|tab| tab.is_dirty).count();
     div()
         .absolute()
         .inset_0()
@@ -627,13 +704,13 @@ pub fn render_confirm_close_modal(
                     div()
                         .text_size(px(14.0))
                         .text_color(t.text_primary)
-                        .child("AI agent is still running"),
+                        .child(i18n::tr("Close Nakroth?")),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(t.text_secondary)
-                        .child("Closing Nakroth now will stop active AI turns and Fleet workers. Close anyway?"),
+                        .child(format!("{}: {dirty_count}. {}", i18n::tr("Unsaved tabs"), i18n::tr("Closing also stops active AI turns and Fleet workers."))),
                 )
                 .child(
                     h_flex()
@@ -658,7 +735,38 @@ pub fn render_confirm_close_modal(
                                         cx.notify();
                                     }),
                                 )
-                                .child("Keep Open"),
+                                .child(i18n::tr("Keep Open")),
+                        )
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.bg_elevated)
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, window, cx| {
+                                        let previous = this.active_tab_idx;
+                                        for idx in 0..this.open_tabs.len() {
+                                            if this.open_tabs[idx].is_dirty {
+                                                this.active_tab_idx = Some(idx);
+                                                this.save_active_tab();
+                                            }
+                                        }
+                                        this.active_tab_idx = previous;
+                                        if this.open_tabs.iter().any(|tab| tab.is_dirty) {
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.confirm_close_modal_open = false;
+                                        this.on_clean_exit();
+                                        window.remove_window();
+                                    }),
+                                )
+                                .child(i18n::tr("Save All & Close")),
                         )
                         .child(
                             div()
@@ -677,7 +785,7 @@ pub fn render_confirm_close_modal(
                                         window.remove_window();
                                     }),
                                 )
-                                .child("Stop & Close"),
+                                .child(i18n::tr("Stop & Close")),
                         ),
                 ),
         )

@@ -96,12 +96,23 @@ pub struct ChatSelectableRegion {
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-/// Cross-block drag-select state for Nakroth AI chat transcripts (Editor / Fleet / Chat modes).
+#[derive(Clone)]
+pub struct PinnedUserPromptEntry {
+    pub block_idx: usize,
+    pub text: String,
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// Cross-block & line/character-level drag-select state for Nakroth AI chat transcripts.
 #[derive(Clone, Default)]
 pub struct ChatTranscriptSelection {
     pub regions: Rc<RefCell<Vec<ChatSelectableRegion>>>,
+    pub user_prompts: Rc<RefCell<Vec<PinnedUserPromptEntry>>>,
+    pub scroll_container_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub anchor_id: Option<usize>,
     pub end_id: Option<usize>,
+    pub anchor_point: Option<(f32, f32)>,
+    pub end_point: Option<(f32, f32)>,
     pub dragging: bool,
     pub drag_origin: Option<(f32, f32)>,
 }
@@ -116,6 +127,43 @@ impl ChatTranscriptSelection {
         if let Ok(mut guard) = self.regions.try_borrow_mut() {
             guard.clear();
         }
+        if let Ok(mut up) = self.user_prompts.try_borrow_mut() {
+            up.clear();
+        }
+    }
+
+    /// Registers a `UserBubble` for sticky "pinned prompt follows reading position" tracking.
+    pub fn register_user_prompt(
+        &self,
+        block_idx: usize,
+        text: String,
+        bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    ) {
+        if let Ok(mut up) = self.user_prompts.try_borrow_mut() {
+            up.push(PinnedUserPromptEntry {
+                block_idx,
+                text,
+                bounds,
+            });
+        }
+    }
+
+    /// Returns the instruction prompt whose answer is currently scrolled into view at the top.
+    pub fn pinned_prompt_above_fold(&self) -> Option<(usize, String)> {
+        let vp = self.scroll_container_bounds.get()?;
+        let vp_top: f32 = vp.origin.y.into();
+        let up = self.user_prompts.try_borrow().ok()?;
+        let mut best: Option<(usize, String)> = None;
+        for entry in up.iter() {
+            let Some(b) = entry.bounds.get() else {
+                continue;
+            };
+            let b_top: f32 = b.origin.y.into();
+            if b_top < vp_top - 4.0 {
+                best = Some((entry.block_idx, entry.text.clone()));
+            }
+        }
+        best
     }
 
     /// Registers a rendered text region and returns the `Rc<Cell>` to attach via `RecordedBounds`.
@@ -138,6 +186,8 @@ impl ChatTranscriptSelection {
     pub fn clear(&mut self) {
         self.anchor_id = None;
         self.end_id = None;
+        self.anchor_point = None;
+        self.end_point = None;
         self.dragging = false;
         self.drag_origin = None;
     }
@@ -202,10 +252,13 @@ impl ChatTranscriptSelection {
         if let Some(id) = hit {
             if shift && self.anchor_id.is_some() {
                 self.end_id = Some(id);
+                self.end_point = Some((px_x, px_y));
                 self.dragging = false;
             } else {
                 self.anchor_id = Some(id);
                 self.end_id = None;
+                self.anchor_point = Some((px_x, px_y));
+                self.end_point = Some((px_x, px_y));
                 self.dragging = true;
                 self.drag_origin = Some((px_x, px_y));
             }
@@ -228,11 +281,10 @@ impl ChatTranscriptSelection {
                 return false;
             }
         }
+        self.end_point = Some((px_x, px_y));
         if let Some(hit) = self.hit_test(pos, true) {
-            if self.end_id != Some(hit) {
-                self.end_id = Some(hit);
-                return true;
-            }
+            self.end_id = Some(hit);
+            return true;
         }
         false
     }
@@ -246,27 +298,74 @@ impl ChatTranscriptSelection {
         if self.end_id.is_none() {
             // Simple click without dragging clears anchor so it doesn't stick.
             self.anchor_id = None;
+            self.anchor_point = None;
+            self.end_point = None;
         }
         true
     }
 
-    /// Concatenates the text of all selected regions in screen order (`id` ascending).
+    /// Concatenates the selected lines/characters across selected regions in screen order.
     pub fn selected_text(&self) -> Option<String> {
         let (lo, hi) = self.selected_range()?;
         let guard = self.regions.try_borrow().ok()?;
-        let mut selected: Vec<(usize, &str)> = guard
+        let mut selected: Vec<&ChatSelectableRegion> = guard
             .iter()
             .filter(|r| r.id >= lo && r.id <= hi && !r.text.trim().is_empty())
-            .map(|r| (r.id, r.text.as_str()))
             .collect();
         if selected.is_empty() {
             return None;
         }
-        selected.sort_by_key(|(id, _)| *id);
-        selected.dedup_by_key(|(id, _)| *id);
+        selected.sort_by_key(|r| r.id);
+        selected.dedup_by_key(|r| r.id);
+
+        if selected.len() == 1 {
+            let reg = selected[0];
+            if let (Some(b), Some((ax, ay)), Some((ex, ey))) =
+                (reg.bounds.get(), self.anchor_point, self.end_point)
+            {
+                let top: f32 = b.origin.y.into();
+                let h: f32 = b.size.height.into();
+                let left: f32 = b.origin.x.into();
+                let w: f32 = b.size.width.into();
+                let lines: Vec<&str> = reg.text.lines().collect();
+                if h > 4.0 && lines.len() > 1 {
+                    let y0 = ay.min(ey);
+                    let y1 = ay.max(ey);
+                    let r0 = (((y0 - top) / h).clamp(0.0, 0.999) * lines.len() as f32) as usize;
+                    let r1 = (((y1 - top) / h).clamp(0.0, 0.999) * lines.len() as f32) as usize;
+                    let (lo_r, hi_r) = (r0.min(r1), r0.max(r1).min(lines.len() - 1));
+                    // If user dragged across almost full height, return full block; otherwise slice exact lines
+                    if lo_r > 0 || hi_r + 1 < lines.len() {
+                        let sub = lines[lo_r..=hi_r].join("\n");
+                        if !sub.trim().is_empty() {
+                            return Some(sub);
+                        }
+                    }
+                } else if lines.len() == 1 && w > 8.0 {
+                    let span_w = (ex - ax).abs();
+                    if span_w < w * 0.72 {
+                        let chars: Vec<char> = lines[0].chars().collect();
+                        if chars.len() > 4 {
+                            let x0 = ax.min(ex);
+                            let x1 = ax.max(ex);
+                            let c0 = (((x0 - left) / w).clamp(0.0, 0.99) * chars.len() as f32) as usize;
+                            let c1 = ((((x1 - left) / w).clamp(0.01, 1.0) * chars.len() as f32).ceil() as usize)
+                                .min(chars.len());
+                            if c1 > c0 {
+                                let slice: String = chars[c0..c1].iter().collect();
+                                if !slice.trim().is_empty() {
+                                    return Some(slice);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let joined = selected
             .into_iter()
-            .map(|(_, t)| t.trim_end())
+            .map(|r| r.text.trim_end())
             .collect::<Vec<_>>()
             .join("\n\n");
         if joined.trim().is_empty() {

@@ -5503,7 +5503,30 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 }
                             }
 
-                            // 2. Paint monospace text layer
+                            // 1b. Paint pixel-exact Unicode Block Elements (`▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟` etc.) as geometric GPUI quads
+                            //     so TUI pixel art (`dsh-tui`, etc.) renders razor-sharp with ZERO font ascent/descent seams!
+                            let mut has_block_glyphs = false;
+                            for sp in &resolved_spans {
+                                let mut col_cursor = sp.col_start;
+                                for ch in sp.text.chars() {
+                                    let cp = ch as u32;
+                                    if (0x2580..=0x259F).contains(&cp) {
+                                        has_block_glyphs = true;
+                                        line_div = paint_terminal_block_glyph(
+                                            line_div,
+                                            ch,
+                                            col_cursor,
+                                            char_w,
+                                            row_h,
+                                            sp.fg,
+                                        );
+                                    }
+                                    col_cursor += terminal_char_display_width(ch);
+                                }
+                            }
+                            let _ = has_block_glyphs;
+
+                            // 2. Paint monospace text layer (skipping block elements already painted as crisp quads)
                             if alt_bg {
                                 // Column-anchored TUI chunks: split on blank/space-only gaps so every UI widget,
                                 // border, badge, and ASCII art segment snaps to its exact `col * char_w` pixel grid!
@@ -5550,12 +5573,20 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 };
 
                                 for sp in resolved_spans {
-                                    // Split span on any run of >= 2 ASCII spaces (leading, internal, or full-blank)
-                                    // so every TUI widget, badge, and ASCII art segment snaps to its exact `col * char_w` pixel grid!
+                                    // Split span on any >=2 spaces OR any block-element glyph (already quad-painted)
+                                    // so every TUI widget, badge, and text segment snaps to its exact `col * char_w` grid!
                                     let bytes = sp.text.as_bytes();
                                     let mut pos = 0usize;
                                     let mut col_off = 0usize;
                                     while pos < bytes.len() {
+                                        if let Some(ch) = sp.text[pos..].chars().next() {
+                                            if (0x2580..=0x259F).contains(&(ch as u32)) {
+                                                line_div = flush_chunk(line_div, &mut chunk_col, &mut chunk_text, &mut chunk_hl);
+                                                pos += ch.len_utf8();
+                                                col_off += terminal_char_display_width(ch);
+                                                continue;
+                                            }
+                                        }
                                         // Count contiguous ASCII spaces at `pos`
                                         let mut sp_len = 0usize;
                                         while pos + sp_len < bytes.len() && bytes[pos + sp_len] == b' ' {
@@ -5567,7 +5598,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             col_off += sp_len;
                                             continue;
                                         }
-                                        // Advance until next >=2 space run or end of span
+                                        // Advance until next >=2 space run, block element, or end of span
                                         let seg_start = pos;
                                         let seg_col = sp.col_start + col_off;
                                         let mut seg_cols = 0usize;
@@ -5576,8 +5607,11 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                                 break;
                                             }
                                             if let Some(ch) = sp.text[pos..].chars().next() {
+                                                if (0x2580..=0x259F).contains(&(ch as u32)) {
+                                                    break;
+                                                }
                                                 pos += ch.len_utf8();
-                                                seg_cols += 1;
+                                                seg_cols += terminal_char_display_width(ch);
                                             } else {
                                                 break;
                                             }
@@ -5623,7 +5657,13 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     Vec::with_capacity(resolved_spans.len());
                                 for sp in resolved_spans {
                                     let start = row_text.len();
-                                    row_text.push_str(&sp.text);
+                                    for ch in sp.text.chars() {
+                                        if (0x2580..=0x259F).contains(&(ch as u32)) {
+                                            row_text.push(' ');
+                                        } else {
+                                            row_text.push(ch);
+                                        }
+                                    }
                                     let end = row_text.len();
                                     if start < end {
                                         let mut hl = gpui::HighlightStyle {
@@ -6966,4 +7006,109 @@ pub fn render_extension_webview_viewer(
                         ),
                 ),
         )
+}
+
+#[inline]
+fn terminal_char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_control() || (0x0300..=0x036F).contains(&cp) || (0xFE00..=0xFE0F).contains(&cp) {
+        return 0;
+    }
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Paints Unicode Block Elements (`U+2580..=U+259F`: `▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟` etc.) as
+/// pixel-exact geometric GPUI quads so TUI pixel art (`dsh-tui`, etc.) renders razor-sharp.
+fn paint_terminal_block_glyph(
+    mut line: Div,
+    ch: char,
+    col: usize,
+    char_w: f32,
+    row_h: f32,
+    fg: Rgba,
+) -> Div {
+    let x = col as f32 * char_w;
+    let w = char_w.ceil().max(1.0);
+    let h = row_h + 0.5;
+    let half_w = (char_w * 0.5).ceil().max(1.0);
+    let half_h = (row_h * 0.5).ceil().max(1.0);
+    let add_rect = |l: Div, rx: f32, ry: f32, rw: f32, rh: f32, clr: Rgba| -> Div {
+        l.child(
+            div()
+                .absolute()
+                .left(px(rx))
+                .top(px(ry))
+                .w(px(rw))
+                .h(px(rh))
+                .bg(clr),
+        )
+    };
+    match ch {
+        '▀' => line = add_rect(line, x, 0.0, w, half_h, fg),
+        '▄' => line = add_rect(line, x, row_h * 0.5, w, half_h, fg),
+        '█' => line = add_rect(line, x, -0.25, w, h, fg),
+        '▌' => line = add_rect(line, x, -0.25, half_w, h, fg),
+        '▐' => line = add_rect(line, x + char_w * 0.5, -0.25, half_w, h, fg),
+        '░' => line = add_rect(line, x, -0.25, w, h, Rgba { a: fg.a * 0.25, ..fg }),
+        '▒' => line = add_rect(line, x, -0.25, w, h, Rgba { a: fg.a * 0.50, ..fg }),
+        '▓' => line = add_rect(line, x, -0.25, w, h, Rgba { a: fg.a * 0.75, ..fg }),
+        '▁' | '▂' | '▃' | '▅' | '▆' | '▇' => {
+            let frac = match ch {
+                '▁' => 0.125,
+                '▂' => 0.25,
+                '▃' => 0.375,
+                '▅' => 0.625,
+                '▆' => 0.75,
+                _ => 0.875,
+            };
+            let bh = (row_h * frac).ceil().max(1.0);
+            line = add_rect(line, x, row_h - bh, w, bh + 0.25, fg);
+        }
+        '▔' => line = add_rect(line, x, 0.0, w, (row_h * 0.125).ceil().max(1.0), fg),
+        '▏' | '▎' | '▍' | '▋' | '▊' | '▉' => {
+            let frac = match ch {
+                '▏' => 0.125,
+                '▎' => 0.25,
+                '▍' => 0.375,
+                '▋' => 0.625,
+                '▊' => 0.75,
+                _ => 0.875,
+            };
+            line = add_rect(line, x, -0.25, (char_w * frac).ceil().max(1.0), h, fg);
+        }
+        '▕' => {
+            let bw = (char_w * 0.125).ceil().max(1.0);
+            line = add_rect(line, x + char_w - bw, -0.25, bw, h, fg);
+        }
+        '▖' | '▗' | '▘' | '▙' | '▚' | '▛' | '▜' | '▝' | '▞' | '▟' => {
+            let (tl, tr, bl, br) = match ch {
+                '▘' => (true, false, false, false),
+                '▝' => (false, true, false, false),
+                '▖' => (false, false, true, false),
+                '▗' => (false, false, false, true),
+                '▚' => (true, false, false, true),
+                '▞' => (false, true, true, false),
+                '▛' => (true, true, true, false),
+                '▜' => (true, true, false, true),
+                '▙' => (true, false, true, true),
+                _ => (false, true, true, true),
+            };
+            if tl { line = add_rect(line, x, 0.0, half_w, half_h, fg); }
+            if tr { line = add_rect(line, x + char_w * 0.5, 0.0, half_w, half_h, fg); }
+            if bl { line = add_rect(line, x, row_h * 0.5, half_w, half_h, fg); }
+            if br { line = add_rect(line, x + char_w * 0.5, row_h * 0.5, half_w, half_h, fg); }
+        }
+        _ => {}
+    }
+    line
 }

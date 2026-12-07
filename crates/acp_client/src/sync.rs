@@ -305,6 +305,30 @@ pub fn provider_capabilities(provider: &AgentProviderKind) -> ProviderCapabiliti
             default_effort: "Default".into(),
             supports_resume: true,
         },
+        AgentProviderKind::DshTuiCli => ProviderCapabilities {
+            permission_label: "DSH Policy".into(),
+            permissions: vec![
+                PermissionOption {
+                    policy: AgentPermissionPolicy::ReadOnlyPlan,
+                    label: "Read Only".into(),
+                    cli_value: "read-only".into(),
+                },
+                PermissionOption {
+                    policy: AgentPermissionPolicy::AcceptEdits,
+                    label: "Workspace Write".into(),
+                    cli_value: "workspace-write".into(),
+                },
+                PermissionOption {
+                    policy: AgentPermissionPolicy::BypassPermissions,
+                    label: "Full Access".into(),
+                    cli_value: "danger-full-access".into(),
+                },
+            ],
+            effort_label: Some("Kernel".into()),
+            effort_levels: vec!["Default".into(), "DSH".into(), "Claude".into(), "Codex".into()],
+            default_effort: "Default".into(),
+            supports_resume: true,
+        },
         AgentProviderKind::NativeOllamaLocal => ProviderCapabilities {
             permission_label: "Local tools".into(),
             permissions: vec![
@@ -515,6 +539,13 @@ pub fn discover_synced_providers() -> Vec<SyncedProviderEntry> {
             "Cursor Agent",
             "CR",
             "brands/cursor.png",
+        ),
+        (
+            "dsh-tui",
+            AgentProviderKind::DshTuiCli,
+            "DSH TUI (3 Kernels)",
+            "DS",
+            "fluxicon/square-terminal.svg",
         ),
     ];
 
@@ -1413,6 +1444,33 @@ pub fn sync_models_for_provider(provider: &AgentProviderKind) -> Vec<SyncedModel
                 push_unique(m.to_string(), m.to_string(), Some("deepseek".to_string()), provider.clone());
             }
         }
+        AgentProviderKind::DshTuiCli => {
+            let active_kernel = user_home()
+                .and_then(|h| fs::read_to_string(h.join(".dsh-tui").join("kernel.json")).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("backend").and_then(|b| b.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "dsh".to_string());
+            push_unique(
+                String::new(),
+                format!("Default (Kernel: {active_kernel})"),
+                Some("dsh-tui".to_string()),
+                AgentProviderKind::DshTuiCli,
+            );
+            for (id, lbl) in [
+                ("backend:dsh", "Kernel: DSH (dsh-core)"),
+                ("backend:claude", "Kernel: Claude Code"),
+                ("backend:codex", "Kernel: Codex CLI"),
+                ("deepseek-chat", "deepseek-chat (DSH)"),
+                ("deepseek-reasoner", "deepseek-reasoner (DSH)"),
+            ] {
+                push_unique(
+                    id.to_string(),
+                    lbl.to_string(),
+                    Some("dsh-tui".to_string()),
+                    AgentProviderKind::DshTuiCli,
+                );
+            }
+        }
         _ => {
             push_unique(String::new(), "Default (recommended)".to_string(), None, provider.clone());
         }
@@ -1922,89 +1980,32 @@ pub fn scan_past_sessions(project_root: &Path, limit: usize) -> Vec<SyncedPastSe
         }
     }
 
-    // 4. Oh My Pi (OMP) past sessions (~/.omp/agent/sessions/**/*.jsonl)
-    let omp_sessions = home.join(".omp").join("agent").join("sessions");
-    if omp_sessions.is_dir() {
-        let mut files = Vec::new();
-        collect_jsonl_files(&omp_sessions, 3, &mut files);
-        files.sort_by(|a, b| b.1.cmp(&a.1));
-        for (p, mtime, len) in files.into_iter().take(limit) {
-            let Ok(f) = File::open(&p) else {
-                continue;
-            };
-            let mut sid = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let mut cwd = project_root.to_path_buf();
-            let mut title: Option<String> = None;
-            let mut msg_count: usize = 0;
-            for line in BufReader::new(f).lines().take(50).flatten() {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-                    "session" => {
-                        if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
-                            sid = id.to_string();
-                        }
-                        if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
-                            cwd = PathBuf::from(c);
-                        }
-                    }
-                    "title" => {
-                        if title.is_none() {
-                            if let Some(t) = v.get("title").and_then(|x| x.as_str()).and_then(clean_session_title) {
-                                title = Some(t);
-                            }
-                        }
-                    }
-                    "message" => {
-                        if let Some(msg) = v.get("message") {
-                            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                            if matches!(role, "user" | "assistant") {
-                                msg_count += 1;
-                            }
-                            if role == "user" && title.is_none() {
-                                if let Some(c) = msg.get("content") {
-                                    let txt = extract_text_from_content(c);
-                                    if let Some(clean) = clean_session_title(&txt) {
-                                        title = Some(clean);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if msg_count == 0 {
-                continue;
-            }
-            let norm_cwd = cwd.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-            let norm_proj = project_root
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            let is_cur = !norm_proj.is_empty() && norm_cwd.trim_end_matches('/') == norm_proj.trim_end_matches('/');
-            results.push(SyncedPastSession {
-                session_id: sid.clone(),
-                provider: AgentProviderKind::OmpCli,
-                title: title.unwrap_or_else(|| {
-                    let short_id: String = sid.chars().take(8).collect();
-                    format!("OMP {short_id}")
-                }),
-                cwd,
-                source_path: p,
-                updated_at_epoch_secs: mtime,
-                relative_age: format_relative_age(mtime),
-                approx_tokens: (len / 5).max(150),
-                message_count: msg_count,
-                is_current_project: is_cur,
-            });
-        }
-    }
+    // 4 & 5. Oh My Pi (OMP) + Pi Coding Agent past sessions
+    scan_pi_style_sessions(
+        &home.join(".omp").join("agent").join("sessions"),
+        AgentProviderKind::OmpCli,
+        "OMP",
+        project_root,
+        limit,
+        &mut results,
+    );
+    scan_pi_style_sessions(
+        &home.join(".pi").join("agent").join("sessions"),
+        AgentProviderKind::PiCli,
+        "Pi",
+        project_root,
+        limit,
+        &mut results,
+    );
+
+    // 6. DSH TUI sessions (~/.dsh-tui/session-lists/*.json)
+    scan_dsh_tui_sessions(&home, project_root, limit, &mut results);
+
+    // 7. Gemini CLI sessions (~/.gemini/tmp/*/chats/*.json)
+    scan_gemini_cli_sessions(&home, project_root, limit, &mut results);
+
+    // 8. OpenCode sessions (~/.local/share/opencode/storage/session/**/*.json)
+    scan_opencode_sessions(&home, project_root, limit, &mut results);
 
     // Sort: current project sessions first (newest first), then global newest first
     results.sort_by(|a, b| {
@@ -2016,8 +2017,383 @@ pub fn scan_past_sessions(project_root: &Path, limit: usize) -> Vec<SyncedPastSe
     results
 }
 
+fn scan_pi_style_sessions(
+    sessions_dir: &Path,
+    provider: AgentProviderKind,
+    fallback_prefix: &str,
+    project_root: &Path,
+    limit: usize,
+    results: &mut Vec<SyncedPastSession>,
+) {
+    if !sessions_dir.is_dir() {
+        return;
+    }
+    let mut files = Vec::new();
+    collect_jsonl_files(sessions_dir, 3, &mut files);
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    for (p, mtime, len) in files.into_iter().take(limit) {
+        let Ok(f) = File::open(&p) else {
+            continue;
+        };
+        let mut sid = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let mut cwd = project_root.to_path_buf();
+        let mut title: Option<String> = None;
+        let mut msg_count: usize = 0;
+        for line in BufReader::new(f).lines().take(50).flatten() {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "session" => {
+                    if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        sid = id.to_string();
+                    }
+                    if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        cwd = PathBuf::from(c);
+                    }
+                }
+                "title" => {
+                    if title.is_none() {
+                        if let Some(t) = v.get("title").and_then(|x| x.as_str()).and_then(clean_session_title) {
+                            title = Some(t);
+                        }
+                    }
+                }
+                "message" => {
+                    if let Some(msg) = v.get("message") {
+                        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                        if matches!(role, "user" | "assistant") {
+                            msg_count += 1;
+                        }
+                        if role == "user" && title.is_none() {
+                            if let Some(c) = msg.get("content") {
+                                let txt = extract_text_from_content(c);
+                                if let Some(clean) = clean_session_title(&txt) {
+                                    title = Some(clean);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if msg_count == 0 {
+            continue;
+        }
+        let is_cur = paths_match_project(&cwd, project_root);
+        results.push(SyncedPastSession {
+            session_id: sid.clone(),
+            provider: provider.clone(),
+            title: title.unwrap_or_else(|| {
+                let short_id: String = sid.chars().take(8).collect();
+                format!("{fallback_prefix} {short_id}")
+            }),
+            cwd,
+            source_path: p,
+            updated_at_epoch_secs: mtime,
+            relative_age: format_relative_age(mtime),
+            approx_tokens: (len / 5).max(150),
+            message_count: msg_count,
+            is_current_project: is_cur,
+        });
+    }
+}
+
+fn scan_dsh_tui_sessions(
+    home: &Path,
+    project_root: &Path,
+    limit: usize,
+    results: &mut Vec<SyncedPastSession>,
+) {
+    let lists_dir = home.join(".dsh-tui").join("session-lists");
+    if !lists_dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(&lists_dir) else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(rows) = val.get("rows").and_then(|r| r.as_array()) else {
+            continue;
+        };
+        for row in rows.iter().take(limit) {
+            let sid = row.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if sid.is_empty() || !seen.insert(sid.to_string()) {
+                continue;
+            }
+            let backend = row.get("backendId").and_then(|v| v.as_str()).unwrap_or("dsh");
+            let raw_title = row
+                .get("title")
+                .and_then(|t| t.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(sid);
+            let title_clean = clean_session_title(raw_title)
+                .unwrap_or_else(|| format!("DSH {}", sid.chars().take(8).collect::<String>()));
+            let title = if backend != "dsh" {
+                format!("[{backend}] {title_clean}")
+            } else {
+                title_clean
+            };
+            let cwd_str = row.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = if cwd_str.is_empty() {
+                project_root.to_path_buf()
+            } else {
+                PathBuf::from(cwd_str)
+            };
+            let updated_ms = row.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+            let updated_secs = if updated_ms > 10_000_000_000 {
+                updated_ms / 1000
+            } else {
+                updated_ms
+            };
+            let bytes = row.get("bytes").and_then(|v| v.as_u64()).unwrap_or(1024);
+            let is_cur = paths_match_project(&cwd, project_root);
+            results.push(SyncedPastSession {
+                session_id: sid.to_string(),
+                provider: AgentProviderKind::DshTuiCli,
+                title,
+                cwd,
+                source_path: path.clone(),
+                updated_at_epoch_secs: updated_secs,
+                relative_age: format_relative_age(updated_secs),
+                approx_tokens: (bytes / 5).max(160),
+                message_count: 2,
+                is_current_project: is_cur,
+            });
+        }
+    }
+}
+
+fn scan_gemini_cli_sessions(
+    home: &Path,
+    project_root: &Path,
+    limit: usize,
+    results: &mut Vec<SyncedPastSession>,
+) {
+    let tmp_dir = home.join(".gemini").join("tmp");
+    if !tmp_dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(&tmp_dir) else {
+        return;
+    };
+    let mut chat_files = Vec::new();
+    for entry in rd.flatten() {
+        let chats_dir = entry.path().join("chats");
+        if !chats_dir.is_dir() {
+            continue;
+        }
+        if let Ok(crd) = fs::read_dir(&chats_dir) {
+            for ce in crd.flatten() {
+                let p = ce.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(meta) = ce.metadata() {
+                        if meta.is_file() && meta.len() > 40 {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            chat_files.push((p, mtime, meta.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    chat_files.sort_by(|a, b| b.1.cmp(&a.1));
+    for (p, mtime, len) in chat_files.into_iter().take(limit) {
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let sid = val
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("gemini")
+                    .to_string()
+            });
+        let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) else {
+            continue;
+        };
+        if msgs.is_empty() {
+            continue;
+        }
+        let mut title = None;
+        for m in msgs {
+            let t = m.get("type").or_else(|| m.get("role")).and_then(|v| v.as_str()).unwrap_or("");
+            if t == "user" {
+                let txt = m.get("content").map(extract_text_from_content).unwrap_or_default();
+                if let Some(c) = clean_session_title(&txt) {
+                    title = Some(c);
+                    break;
+                }
+            }
+        }
+        let Some(final_title) = title else {
+            continue;
+        };
+        results.push(SyncedPastSession {
+            session_id: sid,
+            provider: AgentProviderKind::GeminiCli,
+            title: final_title,
+            cwd: project_root.to_path_buf(),
+            source_path: p,
+            updated_at_epoch_secs: mtime,
+            relative_age: format_relative_age(mtime),
+            approx_tokens: (len / 5).max(150),
+            message_count: msgs.len(),
+            is_current_project: false,
+        });
+    }
+}
+
+fn scan_opencode_sessions(
+    home: &Path,
+    project_root: &Path,
+    limit: usize,
+    results: &mut Vec<SyncedPastSession>,
+) {
+    let sess_dir = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("storage")
+        .join("session");
+    if !sess_dir.is_dir() {
+        return;
+    }
+    let mut stack = vec![sess_dir];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("json") && meta.len() > 20 {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    files.push((p, mtime, meta.len()));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    for (p, mtime, len) in files.into_iter().take(limit) {
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let sid = val.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if sid.is_empty() {
+            continue;
+        }
+        let raw_title = val.get("title").and_then(|v| v.as_str()).unwrap_or(sid);
+        let title = clean_session_title(raw_title)
+            .unwrap_or_else(|| format!("OpenCode {}", sid.chars().take(8).collect::<String>()));
+        let cwd = val
+            .get("directory")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| project_root.to_path_buf());
+        let is_cur = paths_match_project(&cwd, project_root);
+        results.push(SyncedPastSession {
+            session_id: sid.to_string(),
+            provider: AgentProviderKind::OpenCodeCli,
+            title,
+            cwd,
+            source_path: p,
+            updated_at_epoch_secs: mtime,
+            relative_age: format_relative_age(mtime),
+            approx_tokens: (len / 5).max(150),
+            message_count: 2,
+            is_current_project: is_cur,
+        });
+    }
+}
+
 /// Hydrates full conversation turns and token count from a synced session file on disk.
 pub fn load_past_session_transcript(session: &SyncedPastSession) -> (Vec<SyncedReplayTurn>, u64) {
+    if session.provider == AgentProviderKind::GeminiCli {
+        if let Ok(raw) = fs::read_to_string(&session.source_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
+                    let mut turns = Vec::new();
+                    for m in msgs {
+                        let role = m.get("type").or_else(|| m.get("role")).and_then(|v| v.as_str()).unwrap_or("");
+                        let txt = m.get("content").map(extract_text_from_content).unwrap_or_default();
+                        if !txt.trim().is_empty() {
+                            if role == "user" {
+                                turns.push(SyncedReplayTurn::User(txt));
+                            } else if role == "gemini" || role == "model" || role == "assistant" {
+                                turns.push(SyncedReplayTurn::Assistant(txt));
+                            }
+                        }
+                    }
+                    return (turns, session.approx_tokens);
+                }
+            }
+        }
+        return (Vec::new(), session.approx_tokens);
+    }
+    if session.provider == AgentProviderKind::DshTuiCli {
+        if let Some(home) = user_home() {
+            // If DSH TUI session ran under Claude or Codex kernel, reuse its full JSONL transcript!
+            let claude_dir = home.join(".claude").join("projects");
+            let mut candidates = Vec::new();
+            collect_jsonl_files(&claude_dir, 2, &mut candidates);
+            if let Some((p, _, _)) = candidates.into_iter().find(|(p, _, _)| {
+                p.file_stem().and_then(|s| s.to_str()) == Some(session.session_id.as_str())
+            }) {
+                let mut proxy = session.clone();
+                proxy.provider = AgentProviderKind::ClaudeCodeCli;
+                proxy.source_path = p;
+                return load_past_session_transcript(&proxy);
+            }
+        }
+        return (
+            vec![SyncedReplayTurn::Assistant(format!(
+                "Resumable **DSH TUI** session `{}` (cwd: `{}`). Send your next prompt to continue this session.",
+                session.session_id,
+                session.cwd.display()
+            ))],
+            session.approx_tokens,
+        );
+    }
     let Ok(file) = File::open(&session.source_path) else {
         return (Vec::new(), session.approx_tokens);
     };
@@ -2191,7 +2567,7 @@ pub fn load_past_session_transcript(session: &SyncedPastSession) -> (Vec<SyncedR
     (turns, tokens.max(session.approx_tokens))
 }
 
-/// Safely deletes a synced local session file (restricted to Claude, Codex, Antigravity, OMP, or Pi session directories).
+/// Safely deletes a synced local session file (restricted to supported CLI session directories).
 pub fn delete_past_session_file(path: &Path) -> anyhow::Result<()> {
     let Some(home) = user_home() else {
         anyhow::bail!("Home directory unavailable");
@@ -2200,8 +2576,11 @@ pub fn delete_past_session_file(path: &Path) -> anyhow::Result<()> {
         home.join(".claude").join("projects"),
         home.join(".codex").join("sessions"),
         home.join(".gemini").join("antigravity").join("brain"),
+        home.join(".gemini").join("tmp"),
         home.join(".omp").join("agent").join("sessions"),
         home.join(".pi").join("agent").join("sessions"),
+        home.join(".dsh-tui").join("session-lists"),
+        home.join(".local").join("share").join("opencode").join("storage").join("session"),
     ];
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let allowed = allowed_roots.iter().any(|r| {
@@ -2251,6 +2630,7 @@ pub fn agent_key_for_provider(provider: &AgentProviderKind) -> &'static str {
         AgentProviderKind::GooseCli => "goose",
         AgentProviderKind::AiderCli => "aider",
         AgentProviderKind::CursorAgentCli => "cursor-agent",
+        AgentProviderKind::DshTuiCli => "dsh-tui",
         AgentProviderKind::NativeOllamaLocal => "ollama",
         AgentProviderKind::NativeAnthropic => "anthropic",
         AgentProviderKind::NativeOpenAi => "openai",

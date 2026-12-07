@@ -31,6 +31,7 @@ pub fn provider_short_label(p: &AgentProviderKind) -> &'static str {
         AgentProviderKind::GooseCli => "Goose",
         AgentProviderKind::AiderCli => "Aider",
         AgentProviderKind::CursorAgentCli => "Cursor Agent",
+        AgentProviderKind::DshTuiCli => "DSH TUI",
         AgentProviderKind::NativeAnthropic => "Anthropic API",
         AgentProviderKind::NativeOpenAi => "OpenAI API",
         AgentProviderKind::NativeGemini => "Gemini API",
@@ -2004,6 +2005,8 @@ pub fn render_transcript_body(
                     let reg_id = region_seq;
                     region_seq += 1;
                     let reg_bounds = ws.chat_selection.register_region(reg_id, text.clone());
+                    ws.chat_selection
+                        .register_user_prompt(idx, text.clone(), reg_bounds.clone());
                     let is_sel = ws.chat_selection.is_region_selected(reg_id);
 
                     let bubble_inner = h_flex()
@@ -2407,6 +2410,8 @@ pub fn render_transcript_body(
                     let reg_id = region_seq;
                     region_seq += 1;
                     let reg_bounds = ws.chat_selection.register_region(reg_id, text.clone());
+                    ws.chat_selection
+                        .register_user_prompt(idx, text.clone(), reg_bounds.clone());
                     let is_sel = ws.chat_selection.is_region_selected(reg_id);
                     let md = render_rich_assistant_markdown(text, ws, cx);
 
@@ -2827,46 +2832,102 @@ pub fn render_transcript_body(
     }
 
     let auto_follow_paused = !ws.transcript_auto_follow;
-    div()
+    let pinned_prompt = if ws.settings.pin_prompt_enabled {
+        ws.chat_selection.pinned_prompt_above_fold()
+    } else {
+        None
+    };
+    let scroll_vp_bounds = ws.chat_selection.scroll_container_bounds.clone();
+    let mut container = v_flex()
         .relative()
         .flex_1()
         .w_full()
         .min_h_0()
-        .overflow_hidden()
+        .overflow_hidden();
+    if let Some((_, pin_txt)) = pinned_prompt {
+        let single: String = pin_txt
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        container = container.child(
+            h_flex()
+                .w_full()
+                .px(px(12.0))
+                .py(px(5.0))
+                .gap(px(6.0))
+                .items_center()
+                .bg(t.bg_elevated)
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_popover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.transcript_auto_follow = false;
+                        this.transcript_scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(palette.primary)
+                        .child("📌"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .child(single),
+                ),
+        );
+    }
+    container
         .child(
-            div()
-                .id("ai-transcript-scroll")
-                .size_full()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&ws.transcript_scroll_handle)
-                .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _win, cx| {
-                    let dy: f32 = match ev.delta {
-                        gpui::ScrollDelta::Lines(p) => p.y,
-                        gpui::ScrollDelta::Pixels(p) => p.y.into(),
-                    };
-                    if dy > 0.05 {
-                        // User scrolled upward to read earlier messages: pause sticky auto-follow!
-                        if this.transcript_auto_follow {
-                            this.transcript_auto_follow = false;
-                            cx.notify();
-                        }
-                    } else if dy < -0.05 {
-                        // Check if user scrolled back down near the bottom to re-engage sticky follow
-                        let max_y: f32 = this.transcript_scroll_handle.max_offset().height.into();
-                        let cur_y: f32 = this.transcript_scroll_handle.offset().y.into();
-                        if max_y <= 1.0 || (-cur_y) + 48.0 >= max_y {
-                            if !this.transcript_auto_follow {
-                                this.transcript_auto_follow = true;
+            crate::necoder_parity::RecordedBounds::new(
+                div()
+                    .id("ai-transcript-scroll")
+                    .size_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&ws.transcript_scroll_handle)
+                    .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _win, cx| {
+                        let dy: f32 = match ev.delta {
+                            gpui::ScrollDelta::Lines(p) => p.y,
+                            gpui::ScrollDelta::Pixels(p) => p.y.into(),
+                        };
+                        if dy > 0.05 {
+                            // User scrolled upward to read earlier messages: pause sticky auto-follow!
+                            if this.transcript_auto_follow {
+                                this.transcript_auto_follow = false;
                                 cx.notify();
                             }
+                        } else if dy < -0.05 {
+                            // Check if user scrolled back down near the bottom to re-engage sticky follow
+                            let max_y: f32 = this.transcript_scroll_handle.max_offset().height.into();
+                            let cur_y: f32 = this.transcript_scroll_handle.offset().y.into();
+                            if max_y <= 1.0 || (-cur_y) + 48.0 >= max_y {
+                                if !this.transcript_auto_follow {
+                                    this.transcript_auto_follow = true;
+                                    cx.notify();
+                                }
+                            }
                         }
-                    }
-                }))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .when(ws.can_undo_checkpoint_rewind || !ws.checkpoint_toast.is_empty(), |el| {
+                    }))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .when(ws.can_undo_checkpoint_rewind || !ws.checkpoint_toast.is_empty(), |el| {
                             el.child(
                                 h_flex()
                                     .w_full()
@@ -2926,8 +2987,10 @@ pub fn render_transcript_body(
                                     ),
                             )
                         })
-                        .child(feed),
-                ),
+                            .child(feed),
+                    ),
+                scroll_vp_bounds,
+            ),
         )
         .child(
             h_flex()
@@ -3992,6 +4055,8 @@ pub fn render_composer_box(
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.composer_popup = None;
                             this.input_target = InputTarget::AiComposer;
                             this.input_all_selected = false;
                             let len = this.current_thread().draft_input.len();
@@ -4429,6 +4494,10 @@ pub fn render_right_ai_panel_interactive(
     if !ws.ai_panel_list_view {
         for (ti, th) in ws.ai_threads.iter().enumerate().take(4) {
             let active_th = ti == ws.active_thread_idx;
+            let copy_sid = th
+                .external_session_id
+                .clone()
+                .unwrap_or_else(|| th.id.clone());
             let mut pill = h_flex()
                 .h(px(24.0))
                 .px(px(7.0))
@@ -4444,6 +4513,17 @@ pub fn render_right_ai_panel_interactive(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
                         this.switch_ai_thread(ti);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_sid.clone()));
+                        let msg = format!("Copied session ID: {copy_sid}");
+                        this.ai_done_toast = Some((msg.clone(), std::time::Instant::now()));
+                        this.settings_status_toast = msg;
                         cx.notify();
                     }),
                 )
@@ -4507,6 +4587,7 @@ pub fn render_right_ai_panel_interactive(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
                         this.hovered_ai_btn_tooltip = None;
+                        this.refresh_synced_sessions();
                         this.open_thread_history();
                         cx.notify();
                     }),
@@ -7006,6 +7087,7 @@ pub fn render_composer_popup_overlay(
                                         .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(11.5))
                                         .text_color(if selected { t.text_primary } else { t.text_secondary })
                                         .child(m.label.clone()),
@@ -7190,7 +7272,7 @@ pub fn render_composer_popup_overlay(
     let popup_h = match kind {
         ComposerPopupKind::Permission => 168.0,
         ComposerPopupKind::Effort => 188.0,
-        _ => 296.0,
+        _ => 320.0,
     };
     let scroll_viewport = v_flex()
         .id("composer-popup-scroll")

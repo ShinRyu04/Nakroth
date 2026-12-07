@@ -1113,6 +1113,121 @@ impl Drop for InteractivePtySession {
     }
 }
 
+/// Encodes a GPUI keyboard event into canonical VT100 / xterm escape sequences.
+/// Supports `DECCKM` (`application_cursor`), xterm modifier codes (`Shift`=2, `Alt`=3, `Ctrl`=5,
+/// `Ctrl+Shift`=6, `Ctrl+Alt`=7, etc.), `Home`/`End`/`PageUp`/`PageDown`, `F1..F12`,
+/// `Ctrl+Space`/`[`/`\\`/`]`/`/`, and `Alt+<char>` escapes cleanly.
+pub fn encode_terminal_keystroke(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    app_cursor: bool,
+) -> Option<String> {
+    let k = match key {
+        "arrowup" => "up",
+        "arrowdown" => "down",
+        "arrowright" => "right",
+        "arrowleft" => "left",
+        other => other,
+    };
+    let mod_code: u8 = 1 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 };
+
+    if matches!(k, "up" | "down" | "right" | "left" | "home" | "end") {
+        let final_ch = match k {
+            "up" => 'A',
+            "down" => 'B',
+            "right" => 'C',
+            "left" => 'D',
+            "home" => 'H',
+            "end" => 'F',
+            _ => unreachable!(),
+        };
+        if mod_code == 1 {
+            let prefix = if app_cursor { "\x1bO" } else { "\x1b[" };
+            return Some(format!("{prefix}{final_ch}"));
+        }
+        return Some(format!("\x1b[1;{mod_code}{final_ch}"));
+    }
+
+    if let Some(tilde_num) = match k {
+        "insert" => Some(2),
+        "delete" => Some(3),
+        "pageup" => Some(5),
+        "pagedown" => Some(6),
+        "f5" => Some(15),
+        "f6" => Some(17),
+        "f7" => Some(18),
+        "f8" => Some(19),
+        "f9" => Some(20),
+        "f10" => Some(21),
+        "f11" => Some(23),
+        "f12" => Some(24),
+        _ => None,
+    } {
+        if mod_code == 1 {
+            return Some(format!("\x1b[{tilde_num}~"));
+        }
+        return Some(format!("\x1b[{tilde_num};{mod_code}~"));
+    }
+
+    if let Some(fn_ch) = match k {
+        "f1" => Some('P'),
+        "f2" => Some('Q'),
+        "f3" => Some('R'),
+        "f4" => Some('S'),
+        _ => None,
+    } {
+        if mod_code == 1 {
+            return Some(format!("\x1bO{fn_ch}"));
+        }
+        return Some(format!("\x1b[1;{mod_code}{fn_ch}"));
+    }
+
+    if ctrl {
+        match k {
+            "backspace" => return Some(if alt { "\x1b\x17" } else { "\x17" }.to_string()),
+            "space" | "2" | "@" => return Some("\x00".to_string()),
+            "[" => return Some("\x1b".to_string()),
+            "\\" => return Some("\x1c".to_string()),
+            "]" => return Some("\x1d".to_string()),
+            "^" | "6" => return Some("\x1e".to_string()),
+            "_" | "-" | "/" => return Some("\x1f".to_string()),
+            _ if k.len() == 1 => {
+                let b = k.as_bytes()[0].to_ascii_lowercase();
+                if (b'a'..=b'z').contains(&b) {
+                    let ctrl_ch = (b - b'a' + 1) as char;
+                    return Some(if alt {
+                        format!("\x1b{ctrl_ch}")
+                    } else {
+                        ctrl_ch.to_string()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match k {
+        "enter" | "return" => Some(if alt { "\x1b\r" } else { "\r" }.to_string()),
+        "backspace" => Some(if alt { "\x1b\x7f" } else { "\x7f" }.to_string()),
+        "tab" => Some(if shift { "\x1b[Z" } else { "\t" }.to_string()),
+        "escape" => Some("\x1b".to_string()),
+        "space" => Some(if alt { "\x1b " } else { " " }.to_string()),
+        "control" | "shift" | "alt" | "platform" | "meta" | "capslock" | "numlock"
+        | "scrolllock" => None,
+        _ => {
+            let typed = crate::v112_features::resolve_typed_char(k, key_char, shift)?;
+            if alt {
+                Some(format!("\x1b{typed}"))
+            } else {
+                Some(typed)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,5 +1320,16 @@ mod tests {
         assert_eq!(fresh.screen().scrollback(), 0);
         assert!(fresh.screen().contents().contains("fresh-omp-frame"));
         assert!(!fresh.screen().contents().contains("old-banner"));
+    }
+
+    #[test]
+    fn encodes_terminal_arrows_decckm_and_modifiers() {
+        assert_eq!(encode_terminal_keystroke("up", None, false, false, false, false).as_deref(), Some("\x1b[A"));
+        assert_eq!(encode_terminal_keystroke("up", None, false, false, false, true).as_deref(), Some("\x1bOA"));
+        assert_eq!(encode_terminal_keystroke("arrowright", None, true, false, false, false).as_deref(), Some("\x1b[1;5C"));
+        assert_eq!(encode_terminal_keystroke("left", None, false, true, false, true).as_deref(), Some("\x1b[1;2D"));
+        assert_eq!(encode_terminal_keystroke("down", None, false, false, true, false).as_deref(), Some("\x1b[1;3B"));
+        assert_eq!(encode_terminal_keystroke("f", Some("f"), false, false, true, false).as_deref(), Some("\x1bf"));
+        assert_eq!(encode_terminal_keystroke("space", None, true, false, false, false).as_deref(), Some("\x00"));
     }
 }

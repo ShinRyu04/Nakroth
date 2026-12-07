@@ -259,14 +259,125 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
-pub fn current_platform_key() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows_exe"
-    } else if cfg!(target_os = "macos") {
-        "macos_dmg"
-    } else {
-        "linux_appimage"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedInstallKind {
+    WindowsInstaller,
+    WindowsPortable,
+    MacosApp,
+    LinuxAppImage,
+    LinuxDeb,
+    LinuxRpm,
+    LinuxArchive,
+}
+
+pub fn detect_install_kind_from_env(
+    os: &str,
+    exe_path: Option<&Path>,
+    appimage_env: bool,
+    dpkg_installed: bool,
+    rpm_installed: bool,
+) -> DetectedInstallKind {
+    match os {
+        "windows" => {
+            if let Some(exe) = exe_path {
+                let norm = exe.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+                let has_uninstaller = exe.parent().is_some_and(|dir| {
+                    std::fs::read_dir(dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .starts_with("unins")
+                        })
+                });
+                if has_uninstaller
+                    || norm.contains("\\program files\\")
+                    || norm.contains("\\appdata\\local\\programs\\")
+                {
+                    return DetectedInstallKind::WindowsInstaller;
+                }
+            }
+            DetectedInstallKind::WindowsPortable
+        }
+        "macos" => DetectedInstallKind::MacosApp,
+        _ => {
+            if appimage_env {
+                DetectedInstallKind::LinuxAppImage
+            } else if dpkg_installed {
+                DetectedInstallKind::LinuxDeb
+            } else if rpm_installed {
+                DetectedInstallKind::LinuxRpm
+            } else {
+                DetectedInstallKind::LinuxAppImage
+            }
+        }
     }
+}
+
+pub fn platform_key_candidates_for_kind(kind: DetectedInstallKind) -> &'static [&'static str] {
+    match kind {
+        DetectedInstallKind::WindowsInstaller => &["windows_exe", "windows_installer", "windows_zip"],
+        DetectedInstallKind::WindowsPortable => &["windows_zip", "windows_portable", "windows_exe"],
+        DetectedInstallKind::MacosApp => &["macos_dmg", "macos_pkg"],
+        DetectedInstallKind::LinuxAppImage => &["linux_appimage", "linux_deb", "linux_rpm"],
+        DetectedInstallKind::LinuxDeb => &["linux_deb", "linux_appimage", "linux_rpm"],
+        DetectedInstallKind::LinuxRpm => &["linux_rpm", "linux_appimage", "linux_deb"],
+        DetectedInstallKind::LinuxArchive => &["linux_appimage", "linux_deb", "linux_rpm"],
+    }
+}
+
+pub fn detect_current_install_kind() -> DetectedInstallKind {
+    let exe = std::env::current_exe().ok();
+    let appimage_env = std::env::var_os("APPIMAGE").is_some();
+    let dpkg_installed = Path::new("/var/lib/dpkg/info/nakroth.list").is_file();
+    let rpm_installed = if cfg!(target_os = "linux") && !dpkg_installed && !appimage_env {
+        Path::new("/usr/bin/nakroth").is_file()
+            && crate::hidden_command("rpm")
+                .args(["-q", "nakroth"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+    } else {
+        false
+    };
+    detect_install_kind_from_env(
+        std::env::consts::OS,
+        exe.as_deref(),
+        appimage_env,
+        dpkg_installed,
+        rpm_installed,
+    )
+}
+
+pub fn current_platform_key() -> &'static str {
+    platform_key_candidates_for_kind(detect_current_install_kind())[0]
+}
+
+pub fn resolve_platform_asset<'a>(
+    platforms: &'a HashMap<String, RemotePlatformAsset>,
+    candidates: &[&str],
+) -> Option<&'a RemotePlatformAsset> {
+    for key in candidates {
+        if let Some(asset) = platforms.get(*key) {
+            return Some(asset);
+        }
+    }
+    let os_prefix = if cfg!(target_os = "windows") {
+        "windows_"
+    } else if cfg!(target_os = "macos") {
+        "macos_"
+    } else {
+        "linux_"
+    };
+    platforms
+        .iter()
+        .find(|(k, _)| k.starts_with(os_prefix))
+        .map(|(_, v)| v)
 }
 
 fn curl_bin() -> &'static str {
@@ -300,10 +411,9 @@ pub fn check_for_available_update(current_version: &str) -> Result<Option<Availa
     if !is_newer_version(current_version, &manifest.version) {
         return Ok(None);
     }
-    let key = current_platform_key();
-    let asset = manifest
-        .platforms
-        .get(key)
+    let candidates = platform_key_candidates_for_kind(detect_current_install_kind());
+    let key = candidates[0];
+    let asset = resolve_platform_asset(&manifest.platforms, candidates)
         .cloned()
         .ok_or_else(|| anyhow!("manifest v{} has no asset for `{key}`", manifest.version))?;
     let changelog = fetch_recent_release_changelog(current_version);
@@ -354,14 +464,38 @@ pub fn download_and_verify_update(update: &AvailableUpdate) -> Result<PathBuf> {
 }
 
 pub fn launch_verified_installer(path: &Path) -> Result<()> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
     #[cfg(windows)]
     {
-        std::process::Command::new(path)
-            .spawn()
-            .with_context(|| format!("failed to launch {}", path.display()))?;
+        if ext == "zip" {
+            let extract_dir = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(path.file_stem().and_then(|s| s.to_str()).unwrap_or("nakroth-update"));
+            let ps_script = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; Start-Process explorer.exe -ArgumentList '/select,{}'",
+                path.display().to_string().replace('\'', "''"),
+                extract_dir.display().to_string().replace('\'', "''"),
+                extract_dir.join("nakroth.exe").display().to_string().replace('\'', "''")
+            );
+            crate::hidden_command("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+                .spawn()
+                .with_context(|| format!("failed to extract portable update {}", path.display()))?;
+        } else {
+            std::process::Command::new(path)
+                .spawn()
+                .with_context(|| format!("failed to launch {}", path.display()))?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = ext;
         std::process::Command::new("open")
             .arg(path)
             .spawn()
@@ -369,11 +503,17 @@ pub fn launch_verified_installer(path: &Path) -> Result<()> {
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(path, perms);
+        if ext == "deb" || ext == "rpm" {
+            if std::process::Command::new("xdg-open").arg(path).spawn().is_ok() {
+                return Ok(());
+            }
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(path, perms);
+            }
         }
         let target = path.parent().unwrap_or(path);
         std::process::Command::new("xdg-open")
@@ -394,5 +534,52 @@ mod tests {
         assert!(is_newer_version("v1.1.0", "v1.1.1"));
         assert!(!is_newer_version("1.1.0", "1.1.0"));
         assert!(!is_newer_version("1.1.0", "1.0.9"));
+    }
+
+    #[test]
+    fn detects_windows_and_linux_install_channels() {
+        let pf = PathBuf::from(r"C:\Program Files\Nakroth\nakroth.exe");
+        assert_eq!(
+            detect_install_kind_from_env("windows", Some(&pf), false, false, false),
+            DetectedInstallKind::WindowsInstaller
+        );
+        let portable = PathBuf::from(r"D:\Portable\Nakroth\nakroth.exe");
+        assert_eq!(
+            detect_install_kind_from_env("windows", Some(&portable), false, false, false),
+            DetectedInstallKind::WindowsPortable
+        );
+        assert_eq!(
+            detect_install_kind_from_env("linux", None, false, true, false),
+            DetectedInstallKind::LinuxDeb
+        );
+        assert_eq!(
+            detect_install_kind_from_env("linux", None, false, false, true),
+            DetectedInstallKind::LinuxRpm
+        );
+        assert_eq!(
+            detect_install_kind_from_env("linux", None, true, true, false),
+            DetectedInstallKind::LinuxAppImage
+        );
+    }
+
+    #[test]
+    fn resolves_preferred_and_fallback_platform_assets() {
+        let mut platforms = HashMap::new();
+        platforms.insert(
+            "windows_zip".to_string(),
+            RemotePlatformAsset {
+                filename: "Nakroth-Windows-x64-Portable.zip".to_string(),
+                url: "https://example.com/portable.zip".to_string(),
+                sha256: "abc".to_string(),
+                size_mb: 45.0,
+            },
+        );
+        let cands = platform_key_candidates_for_kind(DetectedInstallKind::WindowsPortable);
+        let picked = resolve_platform_asset(&platforms, cands).expect("asset");
+        assert_eq!(picked.filename, "Nakroth-Windows-x64-Portable.zip");
+
+        let inst_cands = platform_key_candidates_for_kind(DetectedInstallKind::WindowsInstaller);
+        let fallback = resolve_platform_asset(&platforms, inst_cands).expect("fallback");
+        assert_eq!(fallback.filename, "Nakroth-Windows-x64-Portable.zip");
     }
 }

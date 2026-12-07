@@ -35,6 +35,10 @@
 
 Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
 
+## In Development: `v1.1.9`
+
+The next update is under development. Current work includes CLI session continuity in Threads, dsh-TUI integration and terminal rendering/input fixes, right-side AI chat fixes, a close confirmation for unsaved tabs or running agents, a searchable list of active keyboard shortcuts, and inline diff review notes with batch AI submission. These changes are being verified; downloads below remain the released `v1.1.8` packages.
+
 ## What's New in `v1.1.8`
 
 - **AI Chat Copy, Cross-Block Drag-Select, Clean Typography & Inline Media**: Drag-select across messages and blocks (`Ctrl+C` / `Esc`), 1-click Copy on every User and AI bubble, crisp `12px` default chat font with `1.5x` line-height, subtle left accent bars, auto-fold for long prompts, inline Markdown/HTML image previews with click-to-zoom lightbox, and automatic AI Composer scroll-tracking as prompts grow.

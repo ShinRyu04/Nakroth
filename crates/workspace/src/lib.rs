@@ -82,7 +82,7 @@ use keymap_core::KeymapRegistry;
 use lang::LanguageId;
 use panels::{BottomPanelTab, DockLayoutState};
 use ports::{scan_local_listening_ports, ListeningPort, OutputChannels};
-use review_view::{FileReviewSession, HunkDecision};
+use review_view::{FileReviewSession, HunkDecision, ReviewNoteStore};
 use search::ripgrep::{run_global_search, GlobalSearchQuery, GlobalSearchReport};
 use search_ui::{CommandPaletteState, PaletteItem};
 use settings_core::NakrothSettings;
@@ -904,6 +904,7 @@ pub struct NakrothRootWindow {
     pub mobile_vps_ssh_draft: String,
     pub mobile_vps_port_draft: String,
     pub mobile_vps_url_draft: String,
+    pub mobile_remove_confirm_device: Option<String>,
     pub persistent_protocol_worker: Option<persistent_agent::PersistentProtocolWorker>,
     pub persistent_protocol_meta: Option<(String, String, String, String, String, String, bool)>,
     pub persistent_protocol_in_chat: bool,
@@ -942,6 +943,11 @@ pub struct NakrothRootWindow {
     pub chat_inspected_editor_thread: Option<(String, usize)>,
     pub confirm_close_modal_open: bool,
     pub disk_conflict_prompt: Option<v113_features::DiskConflictPrompt>,
+    pub review_notes: ReviewNoteStore,
+    pub review_note_target: Option<(PathBuf, usize, String)>,
+    pub review_note_draft: String,
+    pub shortcut_sheet_open: bool,
+    pub shortcut_sheet_query: String,
     pub symbol_jump_open: bool,
     pub symbol_jump_query: String,
     pub symbol_jump_selected: usize,
@@ -1846,6 +1852,7 @@ impl NakrothRootWindow {
             mobile_vps_ssh_draft: init_vps_ssh,
             mobile_vps_port_draft: init_vps_port,
             mobile_vps_url_draft: init_vps_url,
+            mobile_remove_confirm_device: None,
             persistent_protocol_worker: None,
             persistent_protocol_meta: None,
             persistent_protocol_in_chat: false,
@@ -1883,6 +1890,12 @@ impl NakrothRootWindow {
             chat_inspected_editor_thread: None,
             confirm_close_modal_open: false,
             disk_conflict_prompt: None,
+            review_notes: std::fs::read(paths::app_data_dir().join("review_notes.json"))
+                .ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default(),
+            review_note_target: None,
+            review_note_draft: String::new(),
+            shortcut_sheet_open: false,
+            shortcut_sheet_query: String::new(),
             symbol_jump_open: false,
             symbol_jump_query: String::new(),
             symbol_jump_selected: 0,
@@ -3857,6 +3870,7 @@ impl NakrothRootWindow {
             "goose" => Some(AgentProviderKind::GooseCli),
             "aider" => Some(AgentProviderKind::AiderCli),
             "cursor-agent" | "cursor" => Some(AgentProviderKind::CursorAgentCli),
+            "dsh-tui" | "dsh" | "dst" => Some(AgentProviderKind::DshTuiCli),
             _ => None,
         };
         if let Some(pk) = target_prov {
@@ -4934,6 +4948,47 @@ impl NakrothRootWindow {
         }
     }
 
+    pub fn persist_review_notes(&self) {
+        let path = paths::app_data_dir().join("review_notes.json");
+        if let Ok(data) = serde_json::to_vec_pretty(&self.review_notes) {
+            if std::fs::create_dir_all(paths::app_data_dir()).is_ok() {
+                let _ = std::fs::write(path, data);
+            }
+        }
+    }
+
+    pub fn add_pending_review_note(&mut self) {
+        let comment = self.review_note_draft.trim().to_string();
+        if comment.is_empty() { return; }
+        if let Some((file, line, excerpt)) = self.review_note_target.take() {
+            self.review_notes.add_note(file, line, line, excerpt, comment);
+            self.persist_review_notes();
+            self.review_note_draft.clear();
+        }
+    }
+
+    pub fn send_review_notes_to_agent(&mut self, cx: &mut Context<Self>) {
+        if self.review_notes.pending_count() == 0 { return; }
+        if !self.current_thread().draft_input.trim().is_empty()
+            || !self.current_thread().attachments.is_empty()
+        {
+            self.settings_status_toast = i18n::tr("Send or clear your current AI draft before submitting review notes.").to_string();
+            cx.notify();
+            return;
+        }
+        let prompt = self.review_notes.format_batch_prompt();
+        self.current_thread_mut().draft_input = prompt;
+        self.docks.right_visible = true;
+        self.input_target = InputTarget::AiComposer;
+        self.send_ai_prompt(cx);
+        cx.notify();
+    }
+
+    pub fn needs_close_confirmation(&self) -> bool {
+        self.open_tabs.iter().any(|tab| tab.is_dirty)
+            || (self.settings.confirm_close_active_agent && self.has_any_running_agent())
+    }
+
     pub fn on_clean_exit(&mut self) {
         self.discord_rpc.disconnect();
         if let Some(srv) = self.live_server.take() {
@@ -5576,6 +5631,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn browse_ssh_remote_dir(&mut self, host_alias: String, remote_path: String, cx: &mut Context<Self>) {
+        let remote_path = host::normalize_remote_posix_path(&remote_path);
         self.ssh_active_host = Some(host_alias.clone());
         self.ssh_remote_path = remote_path.clone();
         self.ssh_status_msg = format!("Listing {host_alias}:{remote_path}…");
@@ -5603,6 +5659,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn open_ssh_remote_file(&mut self, host_alias: String, remote_path: String, cx: &mut Context<Self>) {
+        let remote_path = host::normalize_remote_posix_path(&remote_path);
         self.ssh_status_msg = format!("Fetching {host_alias}:{remote_path}…");
         cx.spawn(async move |this, cx| {
             let h = host_alias.clone();
@@ -6883,6 +6940,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     if index < self.prompt_queue.len() {
                         self.prompt_queue.remove(index);
                     }
+                }
+                collab_relay::MobileRelayEvent::DevicePaired { label, .. } => {
+                    self.ai_done_toast = Some((
+                        format!("Mobile device paired: {label}"),
+                        std::time::Instant::now(),
+                    ));
+                    voice_and_awake::fire_os_toast_notification(
+                        "Nakroth Mobile Paired",
+                        &format!("{label} connected to live workspace relay"),
+                    );
                 }
             }
             self.sync_mobile_relay_snapshot();
@@ -8350,7 +8417,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.sync_active_thread_to_pool();
         self.synced_models = self.models_for_provider(&self.active_thread.provider);
         self.effort_level = self.active_thread.effort_preset.clone();
+        self.chat_selection.clear();
         self.transcript_scroll = 0;
+        self.transcript_auto_follow = true;
+        self.transcript_scroll_handle.scroll_to_bottom();
     }
 
     pub fn close_ai_thread(&mut self, idx: usize) {
@@ -8819,12 +8889,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn resume_past_session(&mut self, session: SyncedPastSession) {
-        // If already open in ai_threads, switch right to it
-        if let Some(pos) = self
-            .ai_threads
-            .iter()
-            .position(|th| th.external_session_id.as_deref() == Some(session.session_id.as_str()))
-        {
+        let in_chat = self.is_chat_pool_active();
+        if let Some(pos) = if in_chat {
+            self.chat_threads
+                .iter()
+                .position(|th| th.external_session_id.as_deref() == Some(session.session_id.as_str()))
+        } else {
+            self.ai_threads
+                .iter()
+                .position(|th| th.external_session_id.as_deref() == Some(session.session_id.as_str()))
+        } {
             self.switch_ai_thread(pos);
             self.thread_history_open = false;
             self.docks.right_visible = true;
@@ -8834,7 +8908,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
         let (turns, total_tok) = load_past_session_transcript(&session);
         self.sync_active_thread_to_pool();
-        let next_n = self.ai_threads.len() + 1;
+        let next_n = if in_chat {
+            self.chat_threads.len() + 1
+        } else {
+            self.ai_threads.len() + 1
+        };
         let mut thread = AgentThread::new(&format!("resumed-{next_n}"), &session.title, &self.project_name);
         thread.provider = session.provider.clone();
         let models = sync_models_for_provider(&session.provider);
@@ -8882,13 +8960,60 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         self.synced_models = models;
-        self.ai_threads.push(thread.clone());
-        self.active_thread_idx = self.ai_threads.len() - 1;
-        self.active_thread = thread;
+        if in_chat {
+            self.chat_threads.push(thread.clone());
+            self.active_chat_thread_idx = self.chat_threads.len() - 1;
+            self.active_chat_thread = thread;
+        } else {
+            self.ai_threads.push(thread.clone());
+            self.active_thread_idx = self.ai_threads.len() - 1;
+            self.active_thread = thread;
+        }
         self.thread_history_open = false;
         self.docks.right_visible = true;
         self.transcript_scroll = 0;
         self.input_target = InputTarget::AiComposer;
+    }
+
+    /// Forks the active thread into a brand-new tab (`fork-N`), preserving full transcript,
+    /// provider, model, policy, and external session metadata without altering the original tab.
+    pub fn fork_current_thread(&mut self, custom_name: Option<&str>) {
+        let in_chat = self.is_chat_pool_active();
+        self.sync_active_thread_to_pool();
+        let src = self.current_thread().clone();
+        let pool_len = if in_chat {
+            self.chat_threads.len()
+        } else {
+            self.ai_threads.len()
+        };
+        let next_n = pool_len + 1;
+        let forked_title = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let base = src.title.trim();
+                if base.is_empty() {
+                    format!("Fork {next_n}")
+                } else {
+                    format!("Fork · {}", base.chars().take(28).collect::<String>())
+                }
+            });
+        let mut forked = src.clone();
+        forked.id = format!("fork-{next_n}");
+        forked.title = forked_title.clone();
+        forked.draft_input.clear();
+        forked.last_input_epoch_secs = chrono::Utc::now().timestamp().max(0) as u64;
+        if in_chat {
+            self.chat_threads.push(forked.clone());
+            self.active_chat_thread_idx = self.chat_threads.len() - 1;
+            self.active_chat_thread = forked;
+        } else {
+            self.ai_threads.push(forked.clone());
+            self.active_thread_idx = self.ai_threads.len() - 1;
+            self.active_thread = forked;
+        }
+        self.settings_status_toast = format!("Forked thread → {forked_title}");
     }
 
     pub fn delete_past_session(&mut self, session_id: &str) {
@@ -11251,6 +11376,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn stop_mobile_relay(&mut self) {
+        self.mobile_remove_confirm_device = None;
         if let Some(mut tunnel) = self.mobile_tunnel.take() {
             tunnel.stop();
         }
@@ -11262,6 +11388,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
         self.mobile_relay_rx = None;
         self.mobile_relay = None;
+    }
+
+    pub fn revoke_mobile_paired_device(&mut self, device_id: &str) {
+        if collab_relay::revoke_mobile_device(&self.mobile_relay_state, device_id) {
+            self.settings_status_toast = format!("Removed paired device: {device_id}");
+        }
+        self.mobile_remove_confirm_device = None;
     }
 
     pub fn toggle_mobile_cloudflared_tunnel(&mut self, cx: &mut Context<Self>) {
@@ -12753,6 +12886,16 @@ fn encode_base64(bytes: &[u8]) -> String {
         if text.is_empty() && attached_now.is_empty() {
             return;
         }
+        if text == "/fork" || text.starts_with("/fork ") {
+            let custom = text.strip_prefix("/fork").map(str::trim);
+            self.current_thread_mut().draft_input.clear();
+            self.v114.composer_cursor = 0;
+            self.v114.touch_caret();
+            self.composer_suggest_selected = 0;
+            self.fork_current_thread(custom);
+            cx.notify();
+            return;
+        }
         // Prompt Queue: if an AI turn is currently running and this isn't an instant slash command,
         // queue the prompt cleanly so it auto-runs next (or user can click "Run Now" to steer).
         if self.mascot_agent_running && !text.is_empty() && !text.starts_with('/') {
@@ -12785,7 +12928,9 @@ fn encode_base64(bytes: &[u8]) -> String {
         self.current_thread_mut().attachments.clear();
         self.composer_suggest_selected = 0;
         self.current_thread_mut().push_user_message(&display_text);
-        self.create_ai_turn_checkpoint(&display_text, cx);
+        if !self.project_path.trim().is_empty() {
+            self.create_ai_turn_checkpoint(&display_text, cx);
+        }
         self.current_thread_mut().mark_working();
         self.transcript_auto_follow = true;
         self.transcript_scroll_handle.scroll_to_bottom();
@@ -12889,6 +13034,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                 AgentProviderKind::GooseCli => Some("goose"),
                 AgentProviderKind::AiderCli => Some("aider"),
                 AgentProviderKind::CursorAgentCli => Some("cursor-agent"),
+                AgentProviderKind::DshTuiCli => Some("dsh-tui"),
                 _ => None,
             };
             let has_ready_cli_early = early_cli_bin
@@ -13280,6 +13426,7 @@ fn encode_base64(bytes: &[u8]) -> String {
             AgentProviderKind::GooseCli => Some("goose"),
             AgentProviderKind::AiderCli => Some("aider"),
             AgentProviderKind::CursorAgentCli => Some("cursor-agent"),
+            AgentProviderKind::DshTuiCli => Some("dsh-tui"),
             _ => None,
         };
         let has_ready_cli = cli_bin
@@ -14030,11 +14177,51 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             is_stream_json = true;
                             args.push("--output-format".into());
                             args.push("stream-json".into());
+                            if let Some(sid) = &resume_sid {
+                                args.push("--resume".into());
+                                args.push(sid.clone());
+                            }
                             if let Some(m) = &raw_model {
                                 args.push("-m".into());
                                 args.push(m.clone());
                             }
                             args.push("-p".into());
+                            args.push(bg_prompt);
+                        }
+                        "dsh-tui" | "dst" => {
+                            is_stream_json = true;
+                            args.push("run".into());
+                            args.push("--cwd".into());
+                            args.push(cwd.clone());
+                            args.push("--output-format".into());
+                            args.push("stream-json".into());
+                            if let Some(sid) = &resume_sid {
+                                args.push("--session-id".into());
+                                args.push(sid.clone());
+                            }
+                            let eff_lower = effort_now.trim().to_ascii_lowercase();
+                            let backend_opt = raw_model
+                                .as_deref()
+                                .and_then(|m| m.strip_prefix("backend:"))
+                                .map(str::to_string)
+                                .or_else(|| match eff_lower.as_str() {
+                                    "dsh" | "claude" | "codex" => Some(eff_lower),
+                                    _ => None,
+                                });
+                            if let Some(bk) = backend_opt {
+                                args.push("--backend".into());
+                                args.push(bk);
+                            } else if let Some(m) = &raw_model {
+                                args.push("--provider".into());
+                                args.push("deepseek".into());
+                                args.push("--model".into());
+                                args.push(m.clone());
+                            }
+                            if !perm_cli_val.is_empty() {
+                                args.push("--permission-mode".into());
+                                args.push(perm_cli_val.clone());
+                            }
+                            args.push("--".into());
                             args.push(bg_prompt);
                         }
                         "agy" => {
@@ -16498,7 +16685,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 self.docks.right_visible = !self.docks.right_visible;
                 self.persist_docks();
             }
-            "workspace::OpenShortcutsSheet" | "workspace::OpenShortcutsSettings" => {
+            "workspace::OpenShortcutsSheet" => {
+                self.shortcut_sheet_open = !self.shortcut_sheet_open;
+                self.shortcut_sheet_query.clear();
+            }
+            "workspace::OpenShortcutsSettings" => {
                 self.mode = WorkspaceMode::Editor;
                 self.open_settings_tab(SettingsTab::KeyboardShortcuts);
             }
@@ -16661,6 +16852,48 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         let alt = ks.modifiers.alt;
         let key = ks.key.as_str();
 
+        if self.review_note_target.is_some() {
+            match key {
+                "escape" => { self.review_note_target = None; self.review_note_draft.clear(); cx.notify(); }
+                "backspace" => { self.review_note_draft.pop(); cx.notify(); }
+                "enter" if ctrl => {
+                    self.add_pending_review_note();
+                    cx.notify();
+                }
+                "enter" => { self.review_note_draft.push('\n'); cx.notify(); }
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.review_note_draft.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.shortcut_sheet_open {
+            match key {
+                "escape" => {
+                    self.shortcut_sheet_open = false;
+                    self.shortcut_sheet_query.clear();
+                    cx.notify();
+                }
+                "backspace" => {
+                    self.shortcut_sheet_query.pop();
+                    cx.notify();
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.shortcut_sheet_query.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.symbol_jump_open {
             if key == "escape" {
                 self.symbol_jump_open = false;
@@ -16753,9 +16986,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             return;
         }
 
-        // Direct raw VT100 keystroke pass-through when interactive PTY terminal (primary or split) is focused
+        // Direct raw VT100 keystroke pass-through when interactive PTY terminal (primary, split, or Fleet) is focused
+        let fleet_pty_active = self.mode == WorkspaceMode::Fleet
+            && self
+                .fleet_active_terminal_task_id
+                .as_ref()
+                .is_some_and(|tid| self.fleet_task_ptys.contains_key(tid));
         if self.input_target == InputTarget::TerminalInput
-            && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some())
+            && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some() || fleet_pty_active)
         {
             if ctrl && key == "`" {
                 self.docks.bottom_visible = !self.docks.bottom_visible;
@@ -16886,81 +17124,41 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
                 return;
             }
-            let app_cursor = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+            let app_cursor = if fleet_pty_active {
+                self.fleet_active_terminal_task_id
+                    .as_ref()
+                    .and_then(|tid| self.fleet_task_ptys.get(tid))
+                    .map(|p| p.application_cursor())
+                    .unwrap_or(false)
+            } else if self.terminal_split_focused && self.split_interactive_pty.is_some() {
                 self.split_interactive_pty.as_ref().map(|p| p.application_cursor()).unwrap_or(false)
             } else {
                 self.interactive_pty.as_ref().map(|p| p.application_cursor()).unwrap_or(false)
             };
-            let raw_seq: Option<String> = if ctrl && key == "left" {
-                Some("\x1b[1;5D".to_string())
-            } else if ctrl && key == "right" {
-                Some("\x1b[1;5C".to_string())
-            } else if ctrl && key == "up" {
-                Some("\x1b[1;5A".to_string())
-            } else if ctrl && key == "down" {
-                Some("\x1b[1;5B".to_string())
-            } else if ctrl && key == "home" {
-                Some("\x1b[1;5H".to_string())
-            } else if ctrl && key == "end" {
-                Some("\x1b[1;5F".to_string())
-            } else if ctrl && key == "backspace" {
-                Some("\x17".to_string())
-            } else if ctrl && key == "delete" {
-                Some("\x1b[3;5~".to_string())
-            } else if ctrl && key.len() == 1 {
-                let b = key.as_bytes()[0].to_ascii_lowercase();
-                if (b'a'..=b'z').contains(&b) {
-                    Some(((b - b'a' + 1) as char).to_string())
-                } else {
-                    None
-                }
-            } else if alt && key == "left" {
-                Some("\x1bb".to_string())
-            } else if alt && key == "right" {
-                Some("\x1bf".to_string())
-            } else if alt && key == "backspace" {
-                Some("\x1b\x7f".to_string())
-            } else {
-                match key {
-                    "enter" => Some("\r".to_string()),
-                    "backspace" => Some("\x7f".to_string()),
-                    "tab" => Some(if shift { "\x1b[Z" } else { "\t" }.to_string()),
-                    "escape" => Some("\x1b".to_string()),
-                    "up" => Some(if app_cursor { "\x1bOA" } else { "\x1b[A" }.to_string()),
-                    "down" => Some(if app_cursor { "\x1bOB" } else { "\x1b[B" }.to_string()),
-                    "right" => Some(if app_cursor { "\x1bOC" } else { "\x1b[C" }.to_string()),
-                    "left" => Some(if app_cursor { "\x1bOD" } else { "\x1b[D" }.to_string()),
-                    "home" => Some(if app_cursor { "\x1bOH" } else { "\x1b[H" }.to_string()),
-                    "end" => Some(if app_cursor { "\x1bOF" } else { "\x1b[F" }.to_string()),
-                    "delete" => Some("\x1b[3~".to_string()),
-                    "insert" => Some("\x1b[2~".to_string()),
-                    "pageup" => Some("\x1b[5~".to_string()),
-                    "pagedown" => Some("\x1b[6~".to_string()),
-                    "f1" => Some("\x1bOP".to_string()),
-                    "f2" => Some("\x1bOQ".to_string()),
-                    "f3" => Some("\x1bOR".to_string()),
-                    "f4" => Some("\x1bOS".to_string()),
-                    "f5" => Some("\x1b[15~".to_string()),
-                    "f6" => Some("\x1b[17~".to_string()),
-                    "f7" => Some("\x1b[18~".to_string()),
-                    "f8" => Some("\x1b[19~".to_string()),
-                    "f9" => Some("\x1b[20~".to_string()),
-                    "f10" => Some("\x1b[21~".to_string()),
-                    "f11" => Some("\x1b[23~".to_string()),
-                    "f12" => Some("\x1b[24~".to_string()),
-                    "space" => Some(" ".to_string()),
-                    "control" | "shift" | "alt" | "platform" | "meta" | "capslock" | "numlock" | "scrolllock" => None,
-                    _ => v112_features::resolve_typed_char(key, ks.key_char.as_deref(), shift),
-                }
-            };
+            let raw_seq = pty_terminal::encode_terminal_keystroke(
+                key,
+                ks.key_char.as_deref(),
+                ctrl,
+                shift,
+                alt,
+                app_cursor,
+            );
             if let Some(seq) = raw_seq {
-                let target_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
-                    &mut self.split_interactive_pty
+                if fleet_pty_active {
+                    if let Some(tid) = self.fleet_active_terminal_task_id.clone() {
+                        if let Some(pty) = self.fleet_task_ptys.get_mut(&tid) {
+                            let _ = pty.write_input(&seq);
+                        }
+                    }
                 } else {
-                    &mut self.interactive_pty
-                };
-                if let Some(pty) = target_pty {
-                    let _ = pty.write_input(&seq);
+                    let target_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                        &mut self.split_interactive_pty
+                    } else {
+                        &mut self.interactive_pty
+                    };
+                    if let Some(pty) = target_pty {
+                        let _ = pty.write_input(&seq);
+                    }
                 }
                 cx.notify();
                 return;
@@ -17889,6 +18087,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 || self.update_changelog_open
                 || self.confirm_close_modal_open
                 || self.symbol_jump_open
+                || self.shortcut_sheet_open
+                || self.review_note_target.is_some()
                 || self.project_dashboard_open
                 || self.ssh_host_key_prompt.is_some()
                 || self.active_context_menu.is_some()
@@ -17909,6 +18109,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             self.chat_delete_confirm_idx = None;
             self.confirm_close_modal_open = false;
             self.symbol_jump_open = false;
+            self.shortcut_sheet_open = false;
+            self.shortcut_sheet_query.clear();
+            self.review_note_target = None;
+            self.review_note_draft.clear();
             self.project_dashboard_open = false;
             self.ssh_host_key_prompt = None;
             self.settings_open = false;
@@ -20173,6 +20377,12 @@ impl Render for NakrothRootWindow {
         }
         if self.symbol_jump_open {
             root = root.child(v113_features::render_symbol_jump_modal(self, cx));
+        }
+        if self.shortcut_sheet_open {
+            root = root.child(v113_features::render_shortcut_sheet(self, cx));
+        }
+        if self.review_note_target.is_some() {
+            root = root.child(v113_features::render_review_note_modal(self, cx));
         }
         if let Some(conflict) = self.disk_conflict_prompt.clone() {
             root = root.child(v113_features::render_disk_conflict_modal(self, &conflict, cx));

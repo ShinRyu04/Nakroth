@@ -223,7 +223,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
-                cx.new(|cx| {
+                let root = cx.new(|cx| {
                     let fh = cx.focus_handle();
                     fh.focus(window);
                     // Adaptive smooth ticker: 33ms (~30 FPS) when animating or streaming,
@@ -282,7 +282,21 @@ fn main() -> Result<()> {
                         ws.open_diff_files(std::path::PathBuf::from(left), std::path::PathBuf::from(right));
                     }
                     ws
-                })
+                });
+                let close_root = root.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    close_root.update(cx, |ws, cx| {
+                        if ws.needs_close_confirmation() {
+                            ws.confirm_close_modal_open = true;
+                            cx.notify();
+                            false
+                        } else {
+                            ws.on_clean_exit();
+                            true
+                        }
+                    })
+                });
+                root
             },
         );
         cx.activate(true);

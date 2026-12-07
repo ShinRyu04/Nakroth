@@ -140,6 +140,21 @@ pub struct MobileRelaySnapshot {
     pub prompt_queue: Vec<String>,
     #[serde(default)]
     pub available_providers: Vec<MobileProviderInfo>,
+    #[serde(default)]
+    pub paired_devices: Vec<MobilePairedDevice>,
+    #[serde(default)]
+    pub revoked_device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MobilePairedDevice {
+    pub device_id: String,
+    pub label: String,
+    pub peer_ip: String,
+    pub user_agent: String,
+    pub first_seen_secs: u64,
+    pub last_seen_secs: u64,
+    pub request_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,6 +530,7 @@ pub enum MobileRelayEvent {
     Prompt { text: String },
     ClearChat,
     RemoveQueuedPrompt { index: usize },
+    DevicePaired { device_id: String, label: String },
 }
 
 struct RelayServerCtx {
@@ -885,6 +901,8 @@ fn handle_relay_connection(mut stream: TcpStream, ctx: &RelayServerCtx) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
     let mut auth_bearer: Option<String> = None;
+    let mut user_agent = String::new();
+    let mut forwarded_for = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("authorization") {
@@ -895,9 +913,21 @@ fn handle_relay_connection(mut stream: TcpStream, ctx: &RelayServerCtx) {
                 {
                     auth_bearer = Some(tok.trim().to_string());
                 }
+            } else if k.trim().eq_ignore_ascii_case("user-agent") {
+                user_agent = v.trim().chars().take(180).collect();
+            } else if k.trim().eq_ignore_ascii_case("x-forwarded-for") {
+                forwarded_for = v.split(',').next().unwrap_or("").trim().to_string();
             }
         }
     }
+    let peer_ip = if !forwarded_for.is_empty() {
+        forwarded_for
+    } else {
+        stream
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "unknown".to_string())
+    };
 
     let body_slice = &buf[h_end..buf.len().min(h_end + content_length)];
     let body_text = String::from_utf8_lossy(body_slice);
@@ -1013,6 +1043,50 @@ fn handle_relay_connection(mut stream: TcpStream, ctx: &RelayServerCtx) {
             r#"{"error":"unauthorized"}"#,
         );
         return;
+    }
+
+    let device_label = summarize_mobile_user_agent(&user_agent);
+    let device_id = format!("{device_label} @ {peer_ip}");
+    let mut newly_paired: Option<(String, String)> = None;
+    let mut revoked = false;
+    if let Ok(mut snap) = ctx.shared_state.lock() {
+        if snap.revoked_device_ids.iter().any(|id| id == &device_id) {
+            revoked = true;
+        } else {
+            let now_secs = now_unix_secs();
+            if let Some(dev) = snap.paired_devices.iter_mut().find(|d| d.device_id == device_id) {
+                dev.last_seen_secs = now_secs;
+                dev.request_count = dev.request_count.saturating_add(1);
+                if !user_agent.is_empty() {
+                    dev.user_agent = user_agent.clone();
+                }
+            } else {
+                snap.paired_devices.push(MobilePairedDevice {
+                    device_id: device_id.clone(),
+                    label: device_label.clone(),
+                    peer_ip: peer_ip.clone(),
+                    user_agent: user_agent.clone(),
+                    first_seen_secs: now_secs,
+                    last_seen_secs: now_secs,
+                    request_count: 1,
+                });
+                newly_paired = Some((device_id, device_label));
+            }
+        }
+    }
+    if revoked {
+        let _ = write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            r#"{"error":"device_revoked"}"#,
+        );
+        return;
+    }
+    if let Some((device_id, label)) = newly_paired {
+        let _ = ctx
+            .tx
+            .send(MobileRelayEvent::DevicePaired { device_id, label });
     }
 
     match (method, path) {
@@ -1279,6 +1353,55 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn summarize_mobile_user_agent(ua: &str) -> String {
+    let lower = ua.to_ascii_lowercase();
+    let os = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        "Android"
+    } else if lower.contains("macintosh") || lower.contains("mac os") {
+        "macOS"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "Mobile Client"
+    };
+    let browser = if lower.contains("crios") || lower.contains("chrome") {
+        "Chrome"
+    } else if lower.contains("fxios") || lower.contains("firefox") {
+        "Firefox"
+    } else if lower.contains("safari") && !lower.contains("chrome") {
+        "Safari"
+    } else {
+        "PWA"
+    };
+    format!("{os} · {browser}")
+}
+
+/// Revokes a paired mobile device by ID, removing it from `paired_devices` and blocking future polls.
+pub fn revoke_mobile_device(state: &MobileRelaySharedState, device_id: &str) -> bool {
+    let Ok(mut snap) = state.lock() else {
+        return false;
+    };
+    let before = snap.paired_devices.len();
+    snap.paired_devices.retain(|d| d.device_id != device_id);
+    if !snap.revoked_device_ids.iter().any(|id| id == device_id) {
+        snap.revoked_device_ids.push(device_id.to_string());
+    }
+    snap.paired_devices.len() < before
+}
+
 fn extract_json_string(body: &str, key: &str) -> Option<String> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
@@ -1451,11 +1574,15 @@ mod tests {
 
         let state_resp = send_raw(
             port,
-            &format!("GET /api/state?token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            &format!("GET /api/state?token={token} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1\r\nConnection: close\r\n\r\n"),
         );
         assert!(state_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(state_resp.contains("perm-7"));
         assert!(state_resp.contains("Ready to run tests."));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            MobileRelayEvent::DevicePaired { label, .. } if label.contains("iPhone")
+        ));
 
         let unauth_resp = send_raw(
             port,

@@ -161,6 +161,12 @@ pub fn render_colored_agent_logo(provider: &AgentProviderKind, size: f32) -> Any
             rgba(0x27272aff),
             rgba(0x52525baa),
         ),
+        AgentProviderKind::DshTuiCli => render_brand_png_badge(
+            "brands/deepseek.png",
+            size,
+            rgba(0x10b98124),
+            rgba(0x34d39966),
+        ),
         AgentProviderKind::NativeDeepSeek => render_brand_png_badge(
             "brands/deepseek.png",
             size,
@@ -4584,6 +4590,173 @@ pub fn render_settings_phone_connection(
                         ),
                 ),
         );
+        let paired_devices = ws
+            .mobile_relay_state
+            .lock()
+            .map(|s| s.paired_devices.clone())
+            .unwrap_or_default();
+        let mut paired_section = v_flex()
+            .w_full()
+            .p(px(12.0))
+            .gap(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgba(0x0c0c0fff))
+            .border_1()
+            .border_color(t.border_subtle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.text_primary)
+                            .child(format!("Paired Devices ({})", paired_devices.len())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(i18n::tr("Devices authenticating with current pairing session")),
+                    ),
+            );
+        if paired_devices.is_empty() {
+            paired_section = paired_section.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.text_muted)
+                    .child(i18n::tr("No phones paired yet. Scan the QR code above to pair.")),
+            );
+        } else {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            for dev in paired_devices {
+                let dev_id = dev.device_id.clone();
+                let confirming = ws.mobile_remove_confirm_device.as_deref() == Some(dev_id.as_str());
+                let ago = now_secs.saturating_sub(dev.last_seen_secs);
+                let seen_txt = if ago < 10 {
+                    "active now".to_string()
+                } else if ago < 60 {
+                    format!("{ago}s ago")
+                } else {
+                    format!("{}m ago", ago / 60)
+                };
+                paired_section = paired_section.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(t.bg_panel)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .justify_between()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_primary)
+                                        .child(format!("{} · {}", dev.label, dev.peer_ip)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_family("Consolas")
+                                        .text_color(t.text_muted)
+                                        .child(format!("Last seen {seen_txt} · {} reqs", dev.request_count)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .items_center()
+                                .when(confirming, |row| {
+                                    let id_yes = dev_id.clone();
+                                    row.child(
+                                        div()
+                                            .h(px(24.0))
+                                            .px(px(9.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.accent_danger)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(rgba(0xffffffff))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, _win, cx| {
+                                                    cx.stop_propagation();
+                                                    this.revoke_mobile_paired_device(&id_yes);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Confirm Remove"),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.bg_elevated)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_secondary)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _ev, _win, cx| {
+                                                    cx.stop_propagation();
+                                                    this.mobile_remove_confirm_device = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    )
+                                })
+                                .when(!confirming, |row| {
+                                    let id_ask = dev_id.clone();
+                                    row.child(
+                                        div()
+                                            .h(px(24.0))
+                                            .px(px(9.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.bg_elevated)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(t.accent_danger)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _ev, _win, cx| {
+                                                    cx.stop_propagation();
+                                                    this.mobile_remove_confirm_device = Some(id_ask.clone());
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Remove"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+        page = page.child(paired_section);
     }
 
     // Custom VPS / Cross-Network Relay card (SSH Reverse Tunnel &/or Custom Domain URL)

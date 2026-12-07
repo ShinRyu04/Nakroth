@@ -595,9 +595,7 @@ pub fn render_topbar(
                                     MouseButton::Left,
                                     cx.listener(|this, _ev, window, cx| {
                                         cx.stop_propagation();
-                                        if this.settings.confirm_close_active_agent
-                                            && this.has_any_running_agent()
-                                        {
+                                        if this.needs_close_confirmation() {
                                             this.confirm_close_modal_open = true;
                                             cx.notify();
                                             return;

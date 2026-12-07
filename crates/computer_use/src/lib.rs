@@ -476,7 +476,7 @@ pub fn list_desktop_windows_raw() -> Result<Vec<DesktopWindowInfo>> {
     }
     #[cfg(not(windows))]
     {
-        Ok(Vec::new())
+        unix_impl::enum_windows()
     }
 }
 
@@ -490,6 +490,8 @@ pub fn focus_window_by_title(title_substr: &str) -> Result<String> {
         check_blocked_app_title(&p, "computer_focus", &w.title)?;
         #[cfg(windows)]
         win32_impl::focus_hwnd(w.hwnd);
+        #[cfg(not(windows))]
+        unix_impl::focus_window(w.hwnd, &w.title)?;
         record_audit("computer_focus", &w.title, true);
         Ok(format!("Focused window `{}`", w.title))
     } else {
@@ -515,7 +517,7 @@ pub fn manage_window(
     #[cfg(windows)]
     win32_impl::manage_hwnd(w.hwnd, action, rect_opt)?;
     #[cfg(not(windows))]
-    let _ = rect_opt;
+    unix_impl::manage_window(w.hwnd, &w.title, action, rect_opt)?;
     let msg = format!("{action} on `{}`", w.title);
     record_audit("computer_manage_window", &msg, true);
     Ok(msg)
@@ -544,8 +546,7 @@ pub fn capture_desktop_screenshot_with_limits(
     }
     #[cfg(not(windows))]
     {
-        let _ = (out_path, limits);
-        bail!("Error: Native desktop screenshot capture is currently implemented for Windows")
+        unix_impl::capture_desktop(out_path, limits)
     }
 }
 
@@ -570,8 +571,9 @@ pub fn capture_window_screenshot(title_substr: &str, out_path: &Path) -> Result<
     }
     #[cfg(not(windows))]
     {
-        let _ = (out_path, limits);
-        bail!("Error: Window screenshot requires Windows")
+        let res = unix_impl::capture_window(w.hwnd, out_path, limits)?;
+        record_audit("computer_window_screenshot", &format!("{} ({}x{})", w.title, res.0, res.1), true);
+        Ok(res)
     }
 }
 
@@ -580,21 +582,19 @@ pub fn click_desktop(x: i32, y: i32, button: &str) -> Result<String> {
     let p = check_policy(CuActionClass::Mouse, "computer_click", None)?;
     let (sx, sy) = map_capture_to_screen(x, y);
     #[cfg(windows)]
-    {
-        win32_impl::glide_and_click(sx, sy, button, p.mouse_speed_ms, p.human_override_guard)?;
-        let msg = if (sx, sy) != (x, y) {
-            format!("Clicked ({sx}, {sy}) [scaled from ({x}, {y})] with `{button}` button.")
-        } else {
-            format!("Clicked ({sx}, {sy}) with `{button}` button.")
-        };
-        record_audit("computer_click", &msg, true);
-        Ok(msg)
-    }
+    win32_impl::glide_and_click(sx, sy, button, p.mouse_speed_ms, p.human_override_guard)?;
     #[cfg(not(windows))]
     {
-        let _ = (sx, sy, button, p);
-        bail!("Error: Win32 desktop click requires Windows")
+        let _ = (p.mouse_speed_ms, p.human_override_guard);
+        unix_impl::click(sx, sy, button)?;
     }
+    let msg = if (sx, sy) != (x, y) {
+        format!("Clicked ({sx}, {sy}) [scaled from ({x}, {y})] with `{button}` button.")
+    } else {
+        format!("Clicked ({sx}, {sy}) with `{button}` button.")
+    };
+    record_audit("computer_click", &msg, true);
+    Ok(msg)
 }
 
 // 8. Drag desktop (x1, y1) -> (x2, y2) (auto-rescales from latest capture)
@@ -603,71 +603,54 @@ pub fn drag_desktop(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<String> {
     let (sx1, sy1) = map_capture_to_screen(x1, y1);
     let (sx2, sy2) = map_capture_to_screen(x2, y2);
     #[cfg(windows)]
-    {
-        win32_impl::glide_and_drag(sx1, sy1, sx2, sy2, p.mouse_speed_ms, p.human_override_guard)?;
-        let msg = format!("Dragged ({sx1},{sy1}) -> ({sx2},{sy2}).");
-        record_audit("computer_drag", &msg, true);
-        Ok(msg)
-    }
+    win32_impl::glide_and_drag(sx1, sy1, sx2, sy2, p.mouse_speed_ms, p.human_override_guard)?;
     #[cfg(not(windows))]
     {
-        let _ = (sx1, sy1, sx2, sy2, p);
-        bail!("Error: Win32 desktop drag requires Windows")
+        let _ = (p.mouse_speed_ms, p.human_override_guard);
+        unix_impl::drag(sx1, sy1, sx2, sy2)?;
     }
+    let msg = format!("Dragged ({sx1},{sy1}) -> ({sx2},{sy2}).");
+    record_audit("computer_drag", &msg, true);
+    Ok(msg)
 }
 
 // 9. Type Unicode text
 pub fn type_desktop_text(text: &str) -> Result<String> {
     let _p = check_policy(CuActionClass::Keyboard, "computer_type", None)?;
     #[cfg(windows)]
-    {
-        win32_impl::send_unicode_text(text)?;
-        let msg = format!("Typed {} char(s).", text.chars().count());
-        record_audit("computer_type", &msg, true);
-        Ok(msg)
-    }
+    win32_impl::send_unicode_text(text)?;
     #[cfg(not(windows))]
-    {
-        let _ = text;
-        bail!("Win32 desktop typing requires Windows")
-    }
+    unix_impl::type_text(text)?;
+    let msg = format!("Typed {} char(s).", text.chars().count());
+    record_audit("computer_type", &msg, true);
+    Ok(msg)
 }
 
 // 10. Press key combo (passes combo to policy so Guarded mode can block destructive hotkeys!)
 pub fn press_desktop_key(combo: &str) -> Result<String> {
     let _p = check_policy(CuActionClass::Keyboard, "computer_key", Some(combo))?;
     #[cfg(windows)]
-    {
-        win32_impl::send_key_combo(combo)?;
-        let msg = format!("Pressed key combo `{combo}`.");
-        record_audit("computer_key", combo, true);
-        Ok(msg)
-    }
+    win32_impl::send_key_combo(combo)?;
     #[cfg(not(windows))]
-    {
-        let _ = combo;
-        bail!("Error: Win32 key press requires Windows")
-    }
+    unix_impl::press_key(combo)?;
+    let msg = format!("Pressed key combo `{combo}`.");
+    record_audit("computer_key", combo, true);
+    Ok(msg)
 }
 
 // 11. Scroll mouse wheel
 pub fn scroll_desktop(delta_notches: i32) -> Result<String> {
     let _p = check_policy(CuActionClass::Mouse, "computer_scroll", None)?;
     #[cfg(windows)]
-    {
-        win32_impl::scroll_wheel(delta_notches);
-        let msg = format!("Scrolled {delta_notches} notch(es).");
-        record_audit("computer_scroll", &msg, true);
-        Ok(msg)
-    }
+    win32_impl::scroll_wheel(delta_notches);
     #[cfg(not(windows))]
-    {
-        let _ = delta_notches;
-        bail!("Win32 scroll requires Windows")
-    }
+    unix_impl::scroll_wheel(delta_notches)?;
+    let msg = format!("Scrolled {delta_notches} notch(es).");
+    record_audit("computer_scroll", &msg, true);
+    Ok(msg)
 }
 
-// 12. Clipboard Read (Win32 CF_UNICODETEXT)
+// 12. Clipboard Read (Win32 CF_UNICODETEXT / macOS pbpaste / Linux xclip|wl-paste)
 pub fn clipboard_read() -> Result<String> {
     let _p = check_policy(CuActionClass::ClipboardRead, "computer_clipboard_read", None)?;
     let txt = clipboard_read_raw()?;
@@ -682,15 +665,15 @@ pub fn clipboard_read_raw() -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(String::new())
+        unix_impl::read_clipboard_text()
     }
 }
 
-// 13. Clipboard Write (Win32 CF_UNICODETEXT)
+// 13. Clipboard Write (Win32 CF_UNICODETEXT / macOS pbcopy / Linux xclip|wl-copy)
 pub fn clipboard_write(text: &str) -> Result<String> {
     let _p = check_policy(CuActionClass::ClipboardWrite, "computer_clipboard_write", None)?;
     clipboard_write_raw(text)?;
-    let msg = format!("Wrote {} char(s) to Windows clipboard.", text.chars().count());
+    let msg = format!("Wrote {} char(s) to OS clipboard.", text.chars().count());
     record_audit("computer_clipboard_write", &msg, true);
     Ok(msg)
 }
@@ -703,8 +686,7 @@ pub fn clipboard_write_raw(text: &str) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = text;
-        bail!("Error: Win32 clipboard write requires Windows")
+        unix_impl::write_clipboard_text(text)
     }
 }
 
@@ -727,13 +709,7 @@ pub fn get_cursor_and_screen_info_raw() -> ScreenAndCursorInfo {
     }
     #[cfg(not(windows))]
     {
-        ScreenAndCursorInfo {
-            screen_width: 1920,
-            screen_height: 1080,
-            cursor_x: 0,
-            cursor_y: 0,
-            foreground_title: String::new(),
-        }
+        unix_impl::screen_and_cursor_info()
     }
 }
 
@@ -759,7 +735,9 @@ pub fn list_processes() -> Result<Vec<String>> {
     }
     #[cfg(not(windows))]
     {
-        Ok(Vec::new())
+        let procs = unix_impl::list_processes()?;
+        record_audit("computer_processes", &format!("{} unique process(es)", procs.len()), true);
+        Ok(procs)
     }
 }
 
@@ -1936,6 +1914,477 @@ mod win32_impl {
             CloseClipboard();
             Ok(())
         }
+    }
+}
+
+#[cfg(not(windows))]
+mod unix_impl {
+    use super::{CaptureLimits, DesktopWindowInfo, ScreenAndCursorInfo};
+    use anyhow::{anyhow, bail, Result};
+    use std::path::Path;
+    use std::process::Command;
+
+    fn run_ok(bin: &str, args: &[&str]) -> Result<String> {
+        let out = Command::new(bin)
+            .args(args)
+            .output()
+            .map_err(|e| anyhow!("Failed to run `{bin}`: {e}"))?;
+        if !out.status.success() {
+            bail!(
+                "`{bin}` exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    pub fn enum_windows() -> Result<Vec<DesktopWindowInfo>> {
+        #[cfg(target_os = "macos")]
+        {
+            let script = r#"tell application "System Events"
+    set out to ""
+    repeat with p in (every application process whose visible is true)
+        set pname to name of p
+        set pidVal to unix id of p
+        set out to out & (pidVal as string) & "\t" & pname & "\n"
+    end repeat
+    return out
+end tell"#;
+            let raw = run_ok("osascript", &["-e", script])?;
+            let mut wins = Vec::new();
+            for line in raw.lines() {
+                if let Some((pid_s, title)) = line.split_once('\t') {
+                    let hwnd = pid_s.trim().parse::<isize>().unwrap_or(0);
+                    let title = title.trim().to_string();
+                    if !title.is_empty() {
+                        wins.push(DesktopWindowInfo { hwnd, title });
+                    }
+                }
+            }
+            return Ok(wins);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(raw) = run_ok("wmctrl", &["-lp"]) {
+                let mut wins = Vec::new();
+                for line in raw.lines() {
+                    let mut cols = line.splitn(5, char::is_whitespace).filter(|s| !s.is_empty());
+                    let id_hex = cols.next().unwrap_or("");
+                    let _desk = cols.next();
+                    let _pid = cols.next();
+                    let _host = cols.next();
+                    let title = cols.next().unwrap_or("").trim().to_string();
+                    let hwnd = isize::from_str_radix(id_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                    if !title.is_empty() {
+                        wins.push(DesktopWindowInfo { hwnd, title });
+                    }
+                }
+                return Ok(wins);
+            }
+            if let Ok(raw) = run_ok("xdotool", &["search", "--onlyvisible", "--name", "."]) {
+                let mut wins = Vec::new();
+                for wid in raw.lines() {
+                    let wid_trim = wid.trim();
+                    if wid_trim.is_empty() {
+                        continue;
+                    }
+                    let title = run_ok("xdotool", &["getwindowname", wid_trim])
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let hwnd = wid_trim.parse::<isize>().unwrap_or(0);
+                    if !title.is_empty() {
+                        wins.push(DesktopWindowInfo { hwnd, title });
+                    }
+                }
+                return Ok(wins);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn focus_window(hwnd: isize, title: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = hwnd;
+            let escaped = title.replace('"', "\\\"");
+            let script = format!(r#"tell application "{escaped}" to activate"#);
+            let _ = run_ok("osascript", &["-e", &script])?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = title;
+            let id_s = hwnd.to_string();
+            if run_ok("xdotool", &["windowactivate", "--sync", &id_s]).is_ok() {
+                return Ok(());
+            }
+            let hex_id = format!("0x{hwnd:x}");
+            run_ok("wmctrl", &["-ia", &hex_id]).map(|_| ())
+        }
+    }
+
+    pub fn manage_window(
+        hwnd: isize,
+        title: &str,
+        action: &str,
+        rect_opt: Option<(i32, i32, i32, i32)>,
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = hwnd;
+            let escaped = title.replace('"', "\\\"");
+            let script = match action {
+                "minimize" => format!(
+                    r#"tell application "System Events" to tell process "{escaped}" to set value of attribute "AXMinimized" of window 1 to true"#
+                ),
+                "restore" => format!(
+                    r#"tell application "System Events" to tell process "{escaped}" to set value of attribute "AXMinimized" of window 1 to false"#
+                ),
+                "close" => format!(r#"tell application "{escaped}" to quit"#),
+                "move_resize" => {
+                    if let Some((x, y, w, h)) = rect_opt {
+                        format!(
+                            r#"tell application "System Events" to tell process "{escaped}"
+    set position of window 1 to {{{x}, {y}}}
+    set size of window 1 to {{{w}, {h}}}
+end tell"#
+                        )
+                    } else {
+                        return Ok(());
+                    }
+                }
+                _ => format!(r#"tell application "{escaped}" to activate"#),
+            };
+            let _ = run_ok("osascript", &["-e", &script])?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = title;
+            let id_s = hwnd.to_string();
+            match action {
+                "minimize" => {
+                    let _ = run_ok("xdotool", &["windowminimize", &id_s])?;
+                }
+                "maximize" => {
+                    let hex_id = format!("0x{hwnd:x}");
+                    let _ = run_ok("wmctrl", &["-ir", &hex_id, "-b", "add,maximized_vert,maximized_horz"])?;
+                }
+                "restore" => {
+                    let hex_id = format!("0x{hwnd:x}");
+                    let _ = run_ok("wmctrl", &["-ir", &hex_id, "-b", "remove,maximized_vert,maximized_horz"])?;
+                }
+                "close" => {
+                    let _ = run_ok("xdotool", &["windowclose", &id_s])?;
+                }
+                "move_resize" => {
+                    if let Some((x, y, w, h)) = rect_opt {
+                        let _ = run_ok("xdotool", &["windowmove", &id_s, &x.to_string(), &y.to_string()])?;
+                        let _ = run_ok("xdotool", &["windowsize", &id_s, &w.to_string(), &h.to_string()])?;
+                    }
+                }
+                _ => focus_window(hwnd, "")?,
+            }
+            Ok(())
+        }
+    }
+
+    fn normalize_and_save_capture(
+        tmp_png: &Path,
+        out_path: &Path,
+        limits: CaptureLimits,
+        record_scale: bool,
+    ) -> Result<(u32, u32, String)> {
+        let img = image::open(tmp_png)
+            .map_err(|e| anyhow!("Failed to decode captured image {}: {e}", tmp_png.display()))?;
+        let sw = img.width().max(1);
+        let sh = img.height().max(1);
+        let scale_w = limits.max_width as f32 / sw as f32;
+        let scale_h = limits.max_height as f32 / sh as f32;
+        let scale = scale_w.min(scale_h).min(1.0);
+        let dw = ((sw as f32 * scale).round() as u32).max(1);
+        let dh = ((sh as f32 * scale).round() as u32).max(1);
+        let final_img = if dw != sw || dh != sh {
+            img.resize_exact(dw, dh, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        final_img.save_with_format(out_path, image::ImageFormat::Png)?;
+        let _ = std::fs::remove_file(tmp_png);
+        if record_scale {
+            super::set_last_capture_scale(dw, dh, sw, sh);
+        }
+        Ok((dw, dh, out_path.display().to_string()))
+    }
+
+    pub fn capture_desktop(out_path: &Path, limits: CaptureLimits) -> Result<(u32, u32, String)> {
+        let tmp = out_path.with_extension("raw.png");
+        let tmp_s = tmp.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        {
+            run_ok("screencapture", &["-x", &tmp_s])?;
+            return normalize_and_save_capture(&tmp, out_path, limits, true);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let captured = run_ok("grim", &[&tmp_s]).is_ok()
+                || run_ok("scrot", &["-o", &tmp_s]).is_ok()
+                || run_ok("import", &["-window", "root", &tmp_s]).is_ok()
+                || run_ok("gnome-screenshot", &["-f", &tmp_s]).is_ok();
+            if !captured || !tmp.is_file() {
+                bail!("No Linux screenshot utility succeeded (tried grim, scrot, import, gnome-screenshot)");
+            }
+            normalize_and_save_capture(&tmp, out_path, limits, true)
+        }
+    }
+
+    pub fn capture_window(hwnd: isize, out_path: &Path, limits: CaptureLimits) -> Result<(u32, u32, String)> {
+        let tmp = out_path.with_extension("win.raw.png");
+        let tmp_s = tmp.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = hwnd;
+            run_ok("screencapture", &["-x", &tmp_s])?;
+            return normalize_and_save_capture(&tmp, out_path, limits, false);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let id_s = hwnd.to_string();
+            if run_ok("import", &["-window", &id_s, &tmp_s]).is_ok() && tmp.is_file() {
+                return normalize_and_save_capture(&tmp, out_path, limits, false);
+            }
+            capture_desktop(out_path, limits)
+        }
+    }
+
+    pub fn click(x: i32, y: i32, button: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let cmd_arg = match button {
+                "right" => format!("rc:{x},{y}"),
+                "double" => format!("dc:{x},{y}"),
+                _ => format!("c:{x},{y}"),
+            };
+            if run_ok("cliclick", &[&cmd_arg]).is_ok() {
+                return Ok(());
+            }
+            bail!("macOS click requires `cliclick` in PATH")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let btn = match button {
+                "right" => "3",
+                "middle" => "2",
+                _ => "1",
+            };
+            run_ok("xdotool", &["mousemove", "--sync", &x.to_string(), &y.to_string()])?;
+            if button == "double" {
+                run_ok("xdotool", &["click", "--repeat", "2", "1"])?;
+            } else {
+                run_ok("xdotool", &["click", btn])?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let dd = format!("dd:{x1},{y1}");
+            let du = format!("du:{x2},{y2}");
+            run_ok("cliclick", &[&dd, &du]).map(|_| ())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            run_ok("xdotool", &["mousemove", "--sync", &x1.to_string(), &y1.to_string()])?;
+            run_ok("xdotool", &["mousedown", "1"])?;
+            run_ok("xdotool", &["mousemove", "--sync", &x2.to_string(), &y2.to_string()])?;
+            run_ok("xdotool", &["mouseup", "1"])?;
+            Ok(())
+        }
+    }
+
+    pub fn type_text(text: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(r#"tell application "System Events" to keystroke "{escaped}""#);
+            run_ok("osascript", &["-e", &script]).map(|_| ())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            run_ok("xdotool", &["type", "--delay", "8", "--", text]).map(|_| ())
+        }
+    }
+
+    pub fn press_key(combo: &str) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
+            let key = parts.last().cloned().unwrap_or_default();
+            let escaped = key.replace('"', "\\\"");
+            let script = if parts.iter().any(|p| p == "cmd" || p == "super" || p == "command") {
+                format!(r#"tell application "System Events" to keystroke "{escaped}" using command down"#)
+            } else if parts.iter().any(|p| p == "ctrl" || p == "control") {
+                format!(r#"tell application "System Events" to keystroke "{escaped}" using control down"#)
+            } else {
+                format!(r#"tell application "System Events" to keystroke "{escaped}""#)
+            };
+            run_ok("osascript", &["-e", &script]).map(|_| ())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mapped = combo
+                .split('+')
+                .map(|p| match p.trim().to_ascii_lowercase().as_str() {
+                    "enter" | "return" => "Return",
+                    "esc" | "escape" => "Escape",
+                    "tab" => "Tab",
+                    "space" => "space",
+                    "backspace" => "BackSpace",
+                    "up" => "Up",
+                    "down" => "Down",
+                    "left" => "Left",
+                    "right" => "Right",
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+                .join("+");
+            run_ok("xdotool", &["key", "--clearmodifiers", &mapped]).map(|_| ())
+        }
+    }
+
+    pub fn scroll_wheel(delta_notches: i32) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let dir = if delta_notches >= 0 { "up" } else { "down" };
+            let count = delta_notches.abs().max(1);
+            let _ = (dir, count);
+            bail!("macOS scroll requires Accessibility event tap or `cliclick`")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let btn = if delta_notches >= 0 { "4" } else { "5" };
+            let repeat = delta_notches.abs().max(1).to_string();
+            run_ok("xdotool", &["click", "--repeat", &repeat, btn]).map(|_| ())
+        }
+    }
+
+    pub fn read_clipboard_text() -> Result<String> {
+        #[cfg(target_os = "macos")]
+        {
+            return run_ok("pbpaste", &[]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Ok(s) = run_ok("wl-paste", &["--no-newline"]) {
+                return Ok(s);
+            }
+            if let Ok(s) = run_ok("xclip", &["-o", "-selection", "clipboard"]) {
+                return Ok(s);
+            }
+            if let Ok(s) = run_ok("xsel", &["--clipboard", "--output"]) {
+                return Ok(s);
+            }
+            Ok(String::new())
+        }
+    }
+
+    pub fn write_clipboard_text(text: &str) -> Result<()> {
+        use std::io::Write;
+        let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+            &[("pbcopy", &[])]
+        } else {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        };
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        bail!("Failed to write OS clipboard (no clipboard helper available)")
+    }
+
+    pub fn screen_and_cursor_info() -> ScreenAndCursorInfo {
+        #[cfg(target_os = "macos")]
+        {
+            let title = run_ok(
+                "osascript",
+                &["-e", r#"tell application "System Events" to get name of first application process whose frontmost is true"#],
+            )
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+            return ScreenAndCursorInfo {
+                screen_width: 1920,
+                screen_height: 1080,
+                cursor_x: 0,
+                cursor_y: 0,
+                foreground_title: title,
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (mut sw, mut sh) = (1920u32, 1080u32);
+            if let Ok(geom) = run_ok("xdotool", &["getdisplaygeometry"]) {
+                let mut parts = geom.split_whitespace();
+                if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
+                    sw = w.parse().unwrap_or(1920);
+                    sh = h.parse().unwrap_or(1080);
+                }
+            }
+            let (mut cx, mut cy) = (0i32, 0i32);
+            if let Ok(loc) = run_ok("xdotool", &["getmouselocation", "--shell"]) {
+                for l in loc.lines() {
+                    if let Some(v) = l.strip_prefix("X=") {
+                        cx = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = l.strip_prefix("Y=") {
+                        cy = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let fg = run_ok("xdotool", &["getactivewindow", "getwindowname"])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            ScreenAndCursorInfo {
+                screen_width: sw,
+                screen_height: sh,
+                cursor_x: cx,
+                cursor_y: cy,
+                foreground_title: fg,
+            }
+        }
+    }
+
+    pub fn list_processes() -> Result<Vec<String>> {
+        let out = run_ok("ps", &["-e", "-o", "comm="])?;
+        let mut procs: Vec<String> = out
+            .lines()
+            .map(|l| l.trim().rsplit('/').next().unwrap_or("").to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        procs.sort();
+        procs.dedup();
+        Ok(procs)
     }
 }
 

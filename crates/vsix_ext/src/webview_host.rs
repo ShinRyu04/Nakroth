@@ -232,7 +232,6 @@ impl WebviewBridgeServer {
     /// Opens a sleek frameless dark HTML5 Video / YouTube preview player window for Extension Detail videos.
     pub fn launch_video_preview_window(cache_dir: &Path, title: &str, media_url: &str) -> bool {
         let dir = cache_dir.join("media-preview");
-        let _ = std::fs::create_dir_all(&dir);
         let safe_title = title.replace('<', "&lt;").replace('>', "&gt;");
         let safe_url = media_url.replace('"', "&quot;");
         let lower = media_url.to_ascii_lowercase();
@@ -280,7 +279,7 @@ impl WebviewBridgeServer {
 </html>"#
         );
         let preview_file = dir.join("video_preview.html");
-        if std::fs::write(&preview_file, html).is_err() {
+        if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&preview_file, html).is_err() {
             return false;
         }
         let file_url = format!("file:///{}", preview_file.to_string_lossy().replace('\\', "/"));
@@ -288,26 +287,36 @@ impl WebviewBridgeServer {
     }
 }
 
-fn launch_edge_app_url(cache_dir: &Path, url: &str, width: u32, height: u32) -> bool {
+fn find_edge_executable() -> Option<std::path::PathBuf> {
     let candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ];
-    let Some(edge) = candidates.iter().find(|p| Path::new(p).is_file()) else {
+    candidates.iter().map(Path::new).find(|p| p.is_file()).map(Path::to_path_buf)
+}
+
+fn launch_edge_app_url(cache_dir: &Path, url: &str, width: u32, height: u32) -> bool {
+    let Some(edge) = find_edge_executable() else {
         return false;
     };
+    let edge_owned = edge.to_path_buf();
     let profile = cache_dir.join("webview2-profile");
-    let _ = std::fs::create_dir_all(&profile);
-    let mut cmd = Command::new(edge);
-    cmd.args([
-        &format!("--app={url}"),
-        &format!("--user-data-dir={}", profile.display()),
-        &format!("--window-size={width},{height}"),
-        "--autoplay-policy=no-user-gesture-required",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ]);
-    cmd.spawn().is_ok()
+    let url_owned = url.to_string();
+    // Spawn off the UI thread so WebView2 window creation never re-enters GPUI's WndProc/RefCell borrow.
+    std::thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&profile);
+        let mut cmd = Command::new(edge_owned);
+        cmd.args([
+            &format!("--app={url_owned}"),
+            &format!("--user-data-dir={}", profile.display()),
+            &format!("--window-size={width},{height}"),
+            "--autoplay-policy=no-user-gesture-required",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]);
+        let _ = cmd.spawn();
+    });
+    true
 }
 
 fn serve_local_file(stream: &mut std::net::TcpStream, p: &Path, req: &str) {

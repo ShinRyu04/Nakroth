@@ -119,7 +119,7 @@ pub struct ReviewAnnotationNote {
     pub resolved: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ReviewNoteStore {
     pub notes: Vec<ReviewAnnotationNote>,
 }

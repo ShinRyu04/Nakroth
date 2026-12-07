@@ -5121,11 +5121,7 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
-                                    let parent = match cur_path.rsplit_once('/') {
-                                        Some(("", _)) => "/".to_string(),
-                                        Some((p, _)) => p.to_string(),
-                                        None => "~".to_string(),
-                                    };
+                                    let parent = host::parent_remote_posix_path(&cur_path);
                                     this.browse_ssh_remote_dir(up_host.clone(), parent, cx);
                                     cx.notify();
                                 }),
@@ -5135,12 +5131,7 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
             );
         for (name, is_dir) in ws.ssh_remote_entries.iter().take(28) {
             let entry_host = active_host.clone();
-            let base = ws.ssh_remote_path.trim_end_matches('/');
-            let full_remote = if base.is_empty() || base == "~" {
-                format!("~/{name}")
-            } else {
-                format!("{base}/{name}")
-            };
+            let full_remote = host::join_remote_posix_path(&ws.ssh_remote_path, name);
             let d_flag = *is_dir;
             remote_box = remote_box.child(
                 h_flex()

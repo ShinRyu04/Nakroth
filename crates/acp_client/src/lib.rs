@@ -21,6 +21,7 @@ pub enum AgentProviderKind {
     GooseCli,
     AiderCli,
     CursorAgentCli,
+    DshTuiCli,
     CustomAcpCommand {
         name: String,
         command: String,
@@ -392,6 +393,21 @@ pub fn builtin_cli_connectors() -> Vec<CliConnectorSpec> {
             default_models: vec!["default".into()],
             install_command: "curl https://cursor.com/install -fsS | bash".into(),
         },
+        CliConnectorSpec {
+            kind: AgentProviderKind::DshTuiCli,
+            display_name: "DSH TUI (3 Kernels)".into(),
+            binary_name: "dsh-tui".into(),
+            icon_asset: "fluxicon/square-terminal.svg".into(),
+            default_args: vec!["-p".into(), "--output-format".into(), "stream-json".into()],
+            default_models: vec![
+                "backend:dsh".into(),
+                "backend:claude".into(),
+                "backend:codex".into(),
+                "deepseek-chat".into(),
+                "deepseek-reasoner".into(),
+            ],
+            install_command: "npm install -g @deepseek-ai/dsh @deepseek-harness-tui/dsh-tui".into(),
+        },
     ]
 }
 
@@ -454,6 +470,11 @@ pub fn probe_cli_readiness(binary_name: &str) -> ReadinessStatus {
     }
     if binary_name == "gh" {
         if let ReadinessStatus::Ready(p) = probe_cli_readiness("copilot") {
+            return ReadinessStatus::Ready(p);
+        }
+    }
+    if binary_name == "dsh-tui" {
+        if let ReadinessStatus::Ready(p) = probe_cli_readiness("dst") {
             return ReadinessStatus::Ready(p);
         }
     }

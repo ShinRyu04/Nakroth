@@ -105,6 +105,13 @@ const WORKSPACE_CORE_COMMANDS: &[SlashCatalogItem] = &[
         auto_submit: true,
     },
     SlashCatalogItem {
+        name: "fork",
+        usage: "/fork [tab-name]",
+        insert_text: "/fork ",
+        description: "Workspace — fork current conversation into a new tab",
+        auto_submit: false,
+    },
+    SlashCatalogItem {
         name: "help",
         usage: "/help",
         insert_text: "/help",
@@ -729,6 +736,7 @@ fn is_provider_primary_skill_source(provider: &AgentProviderKind, src_lower: &st
             src_lower.contains("copilot") || src_lower.contains("github")
         }
         AgentProviderKind::CursorAgentCli => src_lower.contains("cursor"),
+        AgentProviderKind::DshTuiCli => src_lower.contains("dsh"),
         other => {
             let key = agent_key_for_provider(other);
             !key.is_empty() && key != "custom" && src_lower.contains(key)
@@ -760,6 +768,7 @@ fn provider_display_name(provider: &AgentProviderKind) -> String {
         AgentProviderKind::GooseCli => "Goose".to_string(),
         AgentProviderKind::AiderCli => "Aider".to_string(),
         AgentProviderKind::CursorAgentCli => "Cursor Agent".to_string(),
+        AgentProviderKind::DshTuiCli => "DSH TUI".to_string(),
         AgentProviderKind::CustomAcpCommand { name, .. } => format!("Custom ({name})"),
         AgentProviderKind::NativeAnthropic => "Native Anthropic".to_string(),
         AgentProviderKind::NativeOpenAi => "Native OpenAI".to_string(),

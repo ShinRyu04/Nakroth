@@ -148,6 +148,7 @@ fn active_creator_engines(ws: &NakrothRootWindow) -> Vec<(String, String)> {
             acp_client::AgentProviderKind::GooseCli => "Goose",
             acp_client::AgentProviderKind::AiderCli => "Aider",
             acp_client::AgentProviderKind::CursorAgentCli => "Cursor",
+            acp_client::AgentProviderKind::DshTuiCli => "DSH TUI",
             _ => continue,
         };
         if !engines.iter().any(|(k, _)| k == canon_key) {

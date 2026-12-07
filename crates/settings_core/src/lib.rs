@@ -213,6 +213,9 @@ pub struct NakrothSettings {
     /// Automatically persists session & hot-swaps when a freshly compiled Nakroth binary appears.
     #[serde(default = "default_true")]
     pub dev_auto_hot_swap: bool,
+    /// Keeps a sticky banner showing the prompt for the AI answer currently in view.
+    #[serde(default = "default_true")]
+    pub pin_prompt_enabled: bool,
     /// Optional explicit path to Nakroth source repo (auto-detected when empty).
     #[serde(default)]
     pub dev_source_dir: String,
@@ -537,6 +540,7 @@ impl Default for NakrothSettings {
             chat_user_font_size: default_chat_user_font_size(),
             chat_ai_font_size: default_chat_ai_font_size(),
             confirm_close_active_agent: true,
+            pin_prompt_enabled: true,
             icon_mix_enabled: false,
             icon_mix_rules: std::collections::BTreeMap::new(),
             discord_rpc_enabled: true,
