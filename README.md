@@ -35,9 +35,9 @@
 
 Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
 
-## In Development: `v1.1.9`
+## What's New in `v1.1.9`
 
-The next update is under development. Current work includes CLI session continuity in Threads, dsh-TUI integration and terminal rendering/input fixes, right-side AI chat fixes, a close confirmation for unsaved tabs or running agents, a searchable list of active keyboard shortcuts, and inline diff review notes with batch AI submission. These changes are being verified; downloads below remain the released `v1.1.8` packages.
+CLI session continuity in Threads, dsh-TUI terminal input/rendering improvements, right-side AI chat fixes, close confirmation for unsaved tabs or running agents, searchable active shortcuts, and inline diff review notes with batch AI submission. See the [v1.1.9 release notes](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.9) for details and verified packages.
 
 ## What's New in `v1.1.8`
 
@@ -142,12 +142,12 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 | Platform | Package | Install / Run |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | `Nakroth-Setup-1.1.8-x64.exe` | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
+| **Windows 10/11 (x64)** | `Nakroth-Setup-1.1.9-x64.exe` | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
 | **Windows Portable (x64)** | `Nakroth-Windows-x64-Portable.zip` | Extract anywhere and run `nakroth.exe` |
-| **Linux — Ubuntu / Debian** | `nakroth_1.1.8_amd64.deb` | `sudo apt install ./nakroth_1.1.8_amd64.deb` |
-| **Linux — Fedora / openSUSE / RHEL** | `nakroth-1.1.8-1.x86_64.rpm` | `sudo dnf install ./nakroth-1.1.8-1.x86_64.rpm` |
-| **Linux — Universal** | `Nakroth-1.1.8-x86_64.AppImage` | `chmod +x Nakroth-1.1.8-x86_64.AppImage && ./Nakroth-1.1.8-x86_64.AppImage` |
-| **macOS (Apple Silicon M1–M4)** | `Nakroth-1.1.8-arm64.dmg` / `.pkg` | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
+| **Linux — Ubuntu / Debian** | `nakroth_1.1.9_amd64.deb` | `sudo apt install ./nakroth_1.1.9_amd64.deb` |
+| **Linux — Fedora / openSUSE / RHEL** | `nakroth-1.1.9-1.x86_64.rpm` | `sudo dnf install ./nakroth-1.1.9-1.x86_64.rpm` |
+| **Linux — Universal** | `Nakroth-1.1.9-x86_64.AppImage` | `chmod +x Nakroth-1.1.9-x86_64.AppImage && ./Nakroth-1.1.9-x86_64.AppImage` |
+| **macOS (Apple Silicon M1–M4)** | `Nakroth-1.1.9-arm64.dmg` / `.pkg` | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
 
 Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every release.
 
