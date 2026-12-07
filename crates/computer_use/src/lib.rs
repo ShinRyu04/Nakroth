@@ -2241,17 +2241,20 @@ end tell"#
         {
             let mapped = combo
                 .split('+')
-                .map(|p| match p.trim().to_ascii_lowercase().as_str() {
-                    "enter" | "return" => "Return",
-                    "esc" | "escape" => "Escape",
-                    "tab" => "Tab",
-                    "space" => "space",
-                    "backspace" => "BackSpace",
-                    "up" => "Up",
-                    "down" => "Down",
-                    "left" => "Left",
-                    "right" => "Right",
-                    other => other,
+                .map(|p| {
+                    let key = p.trim().to_ascii_lowercase();
+                    match key.as_str() {
+                        "enter" | "return" => "Return".to_string(),
+                        "esc" | "escape" => "Escape".to_string(),
+                        "tab" => "Tab".to_string(),
+                        "space" => "space".to_string(),
+                        "backspace" => "BackSpace".to_string(),
+                        "up" => "Up".to_string(),
+                        "down" => "Down".to_string(),
+                        "left" => "Left".to_string(),
+                        "right" => "Right".to_string(),
+                        _ => key,
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("+");
