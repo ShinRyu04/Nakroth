@@ -4466,16 +4466,25 @@ fn execute_byok_computer_use(call: &ParsedToolCall) -> ByokToolResult {
     }
 }
 
+/// Chat permits computer use and shared todos, but no file or shell tools.
+pub fn chat_tool_result_allowed(tool: &str) -> bool {
+    tool.starts_with("computer_") || matches!(tool, "todo_add" | "todo_write" | "todowrite" | "update_steps")
+}
+
 /// Parses `<tool_call ...>...</tool_call>` directives from a BYOK model reply and executes them
-/// safely within `project_root`.
+/// safely within `project_root`. Chat restrictions apply before any tool executes.
 pub fn parse_and_execute_byok_tool_calls(
     reply_text: &str,
     project_root: &Path,
+    in_chat: bool,
 ) -> Vec<ByokToolResult> {
     let calls = parse_byok_tool_calls(reply_text);
     let mut results = Vec::with_capacity(calls.len());
 
     for call in calls {
+        if in_chat && !chat_tool_result_allowed(&call.name) {
+            continue;
+        }
         let tool = match call.name.as_str() {
             "read" | "view_file" => "read_file",
             "write" | "create_file" => "write_file",
@@ -4538,6 +4547,22 @@ mod tests {
     }
 
     #[test]
+    fn chat_mode_keeps_todo_results_but_blocks_file_tools() {
+        assert!(chat_tool_result_allowed("todo_add"));
+        assert!(chat_tool_result_allowed("computer_screenshot"));
+        assert!(!chat_tool_result_allowed("write_file"));
+
+        let root = make_temp_project_dir("chat-todo");
+        let reply = r#"<tool_call name="write_file" path="should-not-exist.txt">blocked</tool_call>
+<tool_call name="todo_add">Plan today's work</tool_call>"#;
+        let results = parse_and_execute_byok_tool_calls(reply, &root, true);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].added_todos, vec!["Plan today's work"]);
+        assert!(!root.join("should-not-exist.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn formats_valid_ndjson_user_message_line() {
         let line = format_stream_json_user_message("Hello \"world\"\nLine 2");
         assert!(line.ends_with('\n'));
@@ -4594,7 +4619,7 @@ Let me create a file, read it, run a command, and log a todo:
 Add PTY resize test</tool_call>
 "#;
 
-        let results = parse_and_execute_byok_tool_calls(reply, &root);
+        let results = parse_and_execute_byok_tool_calls(reply, &root, false);
         assert_eq!(results.len(), 6);
 
         assert_eq!(results[0].tool_name, "write_file");

@@ -35,6 +35,10 @@
 
 Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
 
+## In Development: `v1.1.10`
+
+The next update includes terminal rendering, model selection, and PTY improvements. Downloads below remain the released `v1.1.9` packages.
+
 ## What's New in `v1.1.9`
 
 CLI session continuity in Threads, dsh-TUI terminal input/rendering improvements, right-side AI chat fixes, close confirmation for unsaved tabs or running agents, searchable active shortcuts, and inline diff review notes with batch AI submission. See the [v1.1.9 release notes](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.9) for details and verified packages.

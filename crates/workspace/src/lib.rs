@@ -16282,9 +16282,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             if finished {
                                 // Execute any `<tool_call>` blocks OFF the UI thread (`cx.background_executor`) so
                                 // `run_cmd` NEVER freezes the GPUI window!
-                                let has_cu_calls = byok_accumulated_reply.contains("<tool_call")
-                                    && (byok_accumulated_reply.contains("computer_") || !in_chat);
-                                if !byok_accumulated_reply.is_empty() && has_cu_calls {
+                                if byok_accumulated_reply.contains("<tool_call") {
                                     let proj_root = if in_chat {
                                         ws.active_chat_thread
                                             .chat_workspace_dir
@@ -16294,28 +16292,29 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         PathBuf::from(&ws.project_path)
                                     };
                                     let reply_for_tools = byok_accumulated_reply.clone();
+                                    let todo_project = ws.project_path.clone();
                                     let only_cu = in_chat;
                                     let bg_tools = cx.background_executor().clone();
                                     cx.spawn(async move |this_t, cx_t| {
                                         let tool_results = bg_tools
                                             .spawn(async move {
-                                                let all = persistent_agent::parse_and_execute_byok_tool_calls(
+                                                persistent_agent::parse_and_execute_byok_tool_calls(
                                                     &reply_for_tools,
                                                     &proj_root,
-                                                );
-                                                if only_cu {
-                                                    all.into_iter()
-                                                        .filter(|r| r.tool_name.starts_with("computer_"))
-                                                        .collect()
-                                                } else {
-                                                    all
-                                                }
+                                                    only_cu,
+                                                )
                                             })
                                             .await;
                                         let _ = this_t.update(cx_t, |ws, cx_t| {
                                             for (ti, tr) in tool_results.into_iter().enumerate() {
                                                 for td in tr.added_todos {
-                                                    ws.add_shared_todo(&td, None);
+                                                    if ws.project_path == todo_project {
+                                                        ws.add_shared_todo(&td, None);
+                                                    } else if let Err(error) = agent_skills::todos::add_todo(
+                                                        Path::new(&todo_project), &td,
+                                                    ) {
+                                                        ws.todo_error = format!("Todos: {error:#}");
+                                                    }
                                                 }
                                                 ws.output_channels.push(
                                                     "BYOK Tool",
