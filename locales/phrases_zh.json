@@ -1,4 +1,11 @@
 {
+  "Clear completed": "清除已完成",
+  "Shared with all agents through .nakroth/todos.md": "通过 .nakroth/todos.md 与所有智能体共享",
+  "Agents can read and update .nakroth/todos.md. Add a task, send it to the selected agent, or insert it into the active terminal.": "智能体可以读取和更新 .nakroth/todos.md。添加任务，发送给所选智能体，或插入活动终端。",
+  "Send to agent": "发送给智能体",
+  "Insert in terminal": "插入终端",
+  "Open the agent terminal before inserting a task.": "请先打开智能体终端，再插入任务。",
+
   "Keyboard shortcuts": "键盘快捷键",
   "Search active shortcuts": "搜索已启用的快捷键",
   "No matching active shortcuts": "没有匹配的已启用快捷键",

@@ -68,11 +68,44 @@ pub struct CrashGuard {
     pub crashed_last_time: bool,
 }
 
+#[cfg(target_os = "windows")]
+fn pid_is_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+        let _ = CloseHandle(handle);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pid_is_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 impl CrashGuard {
     pub fn startup(data_dir: &Path) -> Result<Self> {
         let lock_file = data_dir.join("running.lock");
         let crash_log = data_dir.join("logs").join("crash-latest.log");
-        let crashed_last_time = lock_file.exists();
+        // A live lock owner is another running instance, not a crash. Only a lock whose
+        // process is gone (or is unreadable) marks the previous session as crashed.
+        let crashed_last_time = match fs::read_to_string(&lock_file) {
+            Ok(contents) => contents
+                .trim()
+                .strip_prefix("pid=")
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+                .map(|pid| !pid_is_alive(pid))
+                .unwrap_or(true),
+            Err(_) => lock_file.exists(),
+        };
         if let Some(parent) = lock_file.parent() {
             fs::create_dir_all(parent)?;
         }

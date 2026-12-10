@@ -243,7 +243,7 @@ pub fn render_companion_bar_interactive(
                                     cx.notify();
                                     return;
                                 }
-                                // Preserve user's draft input while dispatching `/compact` directly (necoder parity)
+                                // Preserve user's draft input while dispatching `/compact` directly (Nakroth behavior)
                                 let saved_draft = this.current_thread().draft_input.clone();
                                 this.current_thread_mut().draft_input = "/compact".to_string();
                                 this.send_ai_prompt(cx);
@@ -970,11 +970,11 @@ pub(crate) fn render_rich_assistant_markdown(
             root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
             continue;
         }
-        if let Some((alt, src)) = crate::necoder_parity::parse_chat_image_line(trimmed) {
+        if let Some((alt, src)) = crate::workspace_ui_helpers::parse_chat_image_line(trimmed) {
             root = flush_md_table(root, &mut table_rows, &mut seed, ai_sz, ws, cx);
             root = flush_md_para(root, &mut para_buf, &mut seed, ai_sz, ws, cx);
             if let Some(local_path) =
-                crate::necoder_parity::resolve_chat_image_path(&src, &ws.project_path)
+                crate::workspace_ui_helpers::resolve_chat_image_path(&src, &ws.project_path)
             {
                 let click_path = local_path.clone();
                 let click_cap = if alt.is_empty() {
@@ -1482,6 +1482,7 @@ fn render_compact_tool_row(
     is_error: bool,
     summary: &str,
     full_output: &str,
+    diff_hunks: Option<&[acp_client::ToolDiffHunk]>,
     expanded: bool,
     indented: bool,
     ws: &NakrothRootWindow,
@@ -1491,11 +1492,20 @@ fn render_compact_tool_row(
     let palette = ws.project_palette();
     let meta = tool_card_visuals(tool_name, target_path.is_some(), completed, is_error, t, &palette);
     let mono_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
-    let added_lines = full_output
+    let diff_text: Option<String> = diff_hunks
+        .map(|hs| {
+            hs.iter()
+                .map(|h| h.unified_patch.as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .filter(|s| !s.trim().is_empty());
+    let diff_source = diff_text.as_deref().unwrap_or(full_output);
+    let added_lines = diff_source
         .lines()
         .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
         .count();
-    let removed_lines = full_output
+    let removed_lines = diff_source
         .lines()
         .filter(|l| l.starts_with('-') && !l.starts_with("---"))
         .count();
@@ -1506,7 +1516,7 @@ fn render_compact_tool_row(
     };
     let expandable = !full_output.trim().is_empty() || (is_error && !summary.trim().is_empty());
 
-    let screenshot_path = crate::necoder_parity::extract_computer_use_image_path(
+    let screenshot_path = crate::workspace_ui_helpers::extract_computer_use_image_path(
         tool_name,
         summary,
         full_output,
@@ -1609,7 +1619,7 @@ fn render_compact_tool_row(
         );
     }
 
-    // Flat, compact necoder-style tool row (no heavy stacked card boxes while running or done)
+    // Compact tool row without stacked cards while running or done
     let mut row_wrap = v_flex()
         .w_full()
         .min_w_0()
@@ -1720,8 +1730,55 @@ fn render_compact_tool_row(
         );
     }
 
-    if expanded && !full_output.trim().is_empty() {
-        let copy_out = full_output.to_string();
+    if let Some(diff) = diff_text.as_deref().filter(|d| !expanded && !d.trim().is_empty()) {
+        let mut preview = v_flex()
+            .ml(px(12.0))
+            .pl(px(6.0))
+            .py(px(2.0))
+            .w_full()
+            .min_w_0()
+            .rounded(px(4.0))
+            .bg(t.bg_void)
+            .border_l_2()
+            .border_color(Rgba { a: 0.5, ..t.accent_emerald })
+            .gap(px(0.5));
+        let lines: Vec<&str> = diff.lines().collect();
+        for ln in lines.iter().take(14) {
+            let line_col = if ln.starts_with('+') && !ln.starts_with("+++") {
+                t.accent_emerald
+            } else if ln.starts_with('-') && !ln.starts_with("---") {
+                t.accent_danger
+            } else if ln.starts_with("@@") {
+                t.accent_secondary
+            } else {
+                t.text_muted
+            };
+            preview = preview.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family(mono_font.clone())
+                    .text_size(px(10.0))
+                    .line_height(px(13.5))
+                    .text_color(line_col)
+                    .child((*ln).to_string()),
+            );
+        }
+        if lines.len() > 14 {
+            preview = preview.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(t.text_muted)
+                    .child(format!("… {} more lines (click to expand)", lines.len() - 14)),
+            );
+        }
+        row_wrap = row_wrap.child(preview);
+    }
+
+    if expanded && !diff_source.trim().is_empty() {
+        let copy_out = diff_source.to_string();
         let mut out_box = v_flex()
             .id(gpui::ElementId::Name(format!("tool-out-{idx}").into()))
             .mt(px(2.0))
@@ -1776,7 +1833,7 @@ fn render_compact_tool_row(
                             .child(i18n::tr("Copy")),
                     ),
             );
-        for ln in full_output.lines().take(160) {
+        for ln in diff_source.lines().take(160) {
             let line_col = if ln.starts_with('+') && !ln.starts_with("+++") {
                 t.accent_emerald
             } else if ln.starts_with('-') && !ln.starts_with("---") {
@@ -1994,12 +2051,12 @@ pub fn render_transcript_body(
                     let find_q = ws.chat_find_query.trim().to_ascii_lowercase();
                     let find_hit = ws.chat_find_open && !find_q.is_empty() && text.to_ascii_lowercase().contains(&find_q);
                     let user_sz = ws.settings.chat_user_font_size.clamp(9.0, 28.0);
-                    let foldable = crate::necoder_parity::user_prompt_is_foldable(text);
+                    let foldable = crate::workspace_ui_helpers::user_prompt_is_foldable(text);
                     let is_expanded = !foldable || ws.expanded_user_bubbles.contains(&idx);
                     let (shown_text, total_lines) = if is_expanded {
                         (text.clone(), text.lines().count().max(1))
                     } else {
-                        crate::necoder_parity::user_prompt_preview(text)
+                        crate::workspace_ui_helpers::user_prompt_preview(text)
                     };
                     let copy_user_txt = text.clone();
                     let reg_id = region_seq;
@@ -2157,7 +2214,7 @@ pub fn render_transcript_body(
                                 ),
                         );
 
-                    feed = feed.child(crate::necoder_parity::RecordedBounds::new(
+                    feed = feed.child(crate::workspace_ui_helpers::RecordedBounds::new(
                         bubble_inner,
                         reg_bounds,
                     ));
@@ -2487,7 +2544,7 @@ pub fn render_transcript_body(
                                     ),
                             )
                         });
-                    feed = feed.child(crate::necoder_parity::RecordedBounds::new(
+                    feed = feed.child(crate::workspace_ui_helpers::RecordedBounds::new(
                         ai_wrap,
                         reg_bounds,
                     ));
@@ -2586,6 +2643,7 @@ pub fn render_transcript_body(
                                     is_error,
                                     summary,
                                     full_output,
+                                    diff_hunks,
                                     expanded,
                                     ..
                                 } = &cur_thread.blocks[sub_idx]
@@ -2599,6 +2657,7 @@ pub fn render_transcript_body(
                                         *is_error,
                                         summary,
                                         full_output,
+                                        diff_hunks.as_deref(),
                                         *expanded,
                                         true,
                                         ws,
@@ -2618,6 +2677,7 @@ pub fn render_transcript_body(
                                 is_error,
                                 summary,
                                 full_output,
+                                diff_hunks,
                                 expanded,
                                 ..
                             } = &cur_thread.blocks[sub_idx]
@@ -2631,6 +2691,7 @@ pub fn render_transcript_body(
                                     *is_error,
                                     summary,
                                     full_output,
+                                    diff_hunks.as_deref(),
                                     *expanded,
                                     false,
                                     ws,
@@ -2894,7 +2955,7 @@ pub fn render_transcript_body(
     }
     container
         .child(
-            crate::necoder_parity::RecordedBounds::new(
+            crate::workspace_ui_helpers::RecordedBounds::new(
                 div()
                     .id("ai-transcript-scroll")
                     .size_full()

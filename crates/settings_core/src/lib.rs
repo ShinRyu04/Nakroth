@@ -198,7 +198,7 @@ pub struct NakrothSettings {
     /// v1.1.4 (#8): Per-workspace default agent, model ID & reasoning effort memory.
     #[serde(default)]
     pub per_project_agent_prefs: std::collections::BTreeMap<String, ProjectAgentPref>,
-    /// v1.1.8 necoder parity: manual `/compact` by default (off unless user explicitly enables Auto /compact).
+    /// v1.1.8 Nakroth behavior: manual `/compact` by default (off unless user explicitly enables Auto /compact).
     #[serde(default)]
     pub auto_compact_enabled: bool,
     /// v1.1.4 (#10): Auto-compact context window percentage threshold (default 80%).

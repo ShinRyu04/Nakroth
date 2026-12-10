@@ -54,6 +54,8 @@ pub enum TranscriptBlock {
         summary: String,
         full_output: String,
         expanded: bool,
+        #[serde(default)]
+        diff_hunks: Option<Vec<acp_client::ToolDiffHunk>>,
     },
     PermissionRequest {
         request_id: String,
@@ -457,9 +459,10 @@ impl AgentThread {
                 call_id,
                 tool_name,
                 title,
+                raw_input,
                 target_path,
-                ..
             } => {
+                let diff_hunks = diff_hunks_from_tool_args(&tool_name, &raw_input);
                 self.turn_tool_calls = self.turn_tool_calls.saturating_add(1);
                 animator.set_state(AgentActivityState::ExecutingTool);
                 let elapsed_think = self
@@ -513,6 +516,7 @@ impl AgentThread {
                     summary: "Running...".into(),
                     full_output: String::new(),
                     expanded: false,
+                    diff_hunks,
                 });
             }
             AcpStreamEvent::ToolCallCompleted {
@@ -520,7 +524,7 @@ impl AgentThread {
                 is_error,
                 summary,
                 full_output,
-                ..
+                diff_hunks,
             } => {
                 let mut found = false;
                 for b in self.blocks.iter_mut().rev() {
@@ -530,6 +534,7 @@ impl AgentThread {
                         is_error: err,
                         summary: sum,
                         full_output: out,
+                        diff_hunks: card_diff,
                         ..
                     } = b
                     {
@@ -538,6 +543,9 @@ impl AgentThread {
                             *err = is_error;
                             *sum = summary.clone();
                             *out = full_output.clone();
+                            if diff_hunks.is_some() {
+                                *card_diff = diff_hunks.clone();
+                            }
                             found = true;
                             break;
                         }
@@ -554,6 +562,7 @@ impl AgentThread {
                         summary,
                         full_output,
                         expanded: false,
+                        diff_hunks,
                     });
                 }
             }
@@ -734,6 +743,7 @@ pub fn render_right_ai_panel(
                 completed,
                 is_error,
                 summary,
+                diff_hunks,
                 ..
             } => {
                 let dot_col = if !completed {
@@ -760,6 +770,34 @@ pub fn render_right_ai_panel(
                                 .child(format!("⎿  {summary}")),
                         ),
                 );
+                if let Some(hunks) = diff_hunks.as_ref() {
+                    let mut diff_col = v_flex().gap(px(1.0)).pl(px(14.0));
+                    let mut shown = 0usize;
+                    for hunk in hunks {
+                        for ln in hunk.unified_patch.lines() {
+                            if shown >= 40 {
+                                break;
+                            }
+                            shown += 1;
+                            let col = if ln.starts_with('+') && !ln.starts_with("+++") {
+                                theme.accent_emerald
+                            } else if ln.starts_with('-') && !ln.starts_with("---") {
+                                theme.accent_danger
+                            } else if ln.starts_with("@@") {
+                                theme.accent_secondary
+                            } else {
+                                theme.text_secondary
+                            };
+                            diff_col = diff_col.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(col)
+                                    .child(ln.to_string()),
+                            );
+                        }
+                    }
+                    transcript = transcript.child(diff_col);
+                }
             }
             TranscriptBlock::CompactDivider {
                 before_tokens,
@@ -987,4 +1025,104 @@ mod tests {
         assert!(md.contains("## Assistant"));
         assert!(md.contains("Rust ownership prevents data races."));
     }
+}
+
+/// Builds displayable `ToolDiffHunk`s from an edit/write tool's raw input when the
+/// provider (ACP/Claude/Codex/OpenCode) does not emit a structured diff of its own.
+fn diff_hunks_from_tool_args(
+    tool_name: &str,
+    raw: &serde_json::Value,
+) -> Option<Vec<acp_client::ToolDiffHunk>> {
+    let lower = tool_name.to_ascii_lowercase();
+    let is_edit = lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("replace")
+        || lower.contains("multiedit");
+    if !is_edit {
+        return None;
+    }
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| raw.get(*k))
+            .and_then(|v| v.as_str())
+    };
+    let file = get(&["file_path", "path", "file", "filename", "target_file"])
+        .unwrap_or("<file>")
+        .to_string();
+    if let Some(patch) = raw.get("patch").and_then(|v| v.as_str()) {
+        if !patch.trim().is_empty() {
+            let added = patch
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .count();
+            let removed = patch
+                .lines()
+                .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                .count();
+            return Some(vec![acp_client::ToolDiffHunk {
+                file: std::path::PathBuf::from(&file),
+                added,
+                removed,
+                unified_patch: patch.to_string(),
+            }]);
+        }
+    }
+    let build = |old: Option<&str>, new: Option<&str>| -> Option<acp_client::ToolDiffHunk> {
+        let new = new?;
+        let old = old.unwrap_or("");
+        let mut patch = String::new();
+        for ln in old.lines() {
+            patch.push('-');
+            patch.push_str(ln);
+            patch.push('\n');
+        }
+        for ln in new.lines() {
+            patch.push('+');
+            patch.push_str(ln);
+            patch.push('\n');
+        }
+        if patch.is_empty() {
+            return None;
+        }
+        Some(acp_client::ToolDiffHunk {
+            file: std::path::PathBuf::from(&file),
+            added: patch.lines().filter(|l| l.starts_with('+')).count(),
+            removed: patch.lines().filter(|l| l.starts_with('-')).count(),
+            unified_patch: patch,
+        })
+    };
+    if let Some(hunk) = build(
+        get(&["old_string", "old_str", "old_text", "original", "before"]),
+        get(&[
+            "new_string",
+            "new_str",
+            "new_text",
+            "replacement",
+            "content",
+            "after",
+        ]),
+    ) {
+        return Some(vec![hunk]);
+    }
+    if let Some(edits) = raw.get("edits").and_then(|v| v.as_array()) {
+        let mut hunks = Vec::new();
+        for ed in edits {
+            let old = ed
+                .get("old_string")
+                .or_else(|| ed.get("old_str"))
+                .and_then(|v| v.as_str());
+            let new = ed
+                .get("new_string")
+                .or_else(|| ed.get("new_str"))
+                .and_then(|v| v.as_str());
+            if let Some(h) = build(old, new) {
+                hunks.push(h);
+            }
+        }
+        if !hunks.is_empty() {
+            return Some(hunks);
+        }
+    }
+    None
 }

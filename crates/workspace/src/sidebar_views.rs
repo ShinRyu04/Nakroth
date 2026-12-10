@@ -2474,11 +2474,11 @@ fn render_todo_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.todo_board.items.clear();
+                                    this.clear_completed_todos();
                                     cx.notify();
                                 }),
                             )
-                            .child(i18n::tr("Clear")),
+                            .child(i18n::tr("Clear completed")),
                     )
                     .child(
                         h_flex()
@@ -2508,7 +2508,12 @@ fn render_todo_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>)
             ),
     );
 
-    let mut body = v_flex().flex_1().w_full().p(px(12.0)).gap(px(8.0)).overflow_hidden();
+    let mut body = v_flex().id("shared-todo-list").flex_1().w_full().min_h_0().p(px(12.0)).gap(px(8.0)).overflow_y_scroll();
+    if !ws.todo_error.is_empty() {
+        body = body.child(div().text_size(px(12.0)).text_color(t.accent_danger).child(ws.todo_error.clone()));
+    }
+    body = body.child(div().text_size(px(11.0)).text_color(t.text_muted)
+        .child(i18n::tr("Shared with all agents through .nakroth/todos.md")));
 
     if total > 0 {
         let pct = ((done as f32 / total as f32) * 100.0).clamp(0.0, 100.0);
@@ -2578,18 +2583,14 @@ fn render_todo_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>)
                     div()
                         .text_size(px(11.5))
                         .text_color(t.text_muted)
-                        .child(i18n::tr("When your AI agent creates or updates todos during work (TodoWrite), live tasks & progress appear here automatically.")),
+                        .child(i18n::tr("Agents can read and update .nakroth/todos.md. Add a task, send it to the selected agent, or insert it into the active terminal.")),
                 ),
         );
     } else {
-        for item in ws.todo_board.items.iter().take(24) {
+        for item in &ws.todo_board.items {
             let id_c = item.id.clone();
-            let next_st = match item.status {
-                TodoStatus::Pending => TodoStatus::InProgress,
-                TodoStatus::InProgress => TodoStatus::Completed,
-                TodoStatus::Completed => TodoStatus::Pending,
-                TodoStatus::Blocked => TodoStatus::InProgress,
-            };
+            let send_id = item.id.clone();
+            let terminal_id = item.id.clone();
             let (glyph, col_badge, st_txt) = match item.status {
                 TodoStatus::Pending => ("○", t.text_muted, "Pending"),
                 TodoStatus::InProgress => ("◉", t.accent_secondary, "Working"),
@@ -2610,7 +2611,7 @@ fn render_todo_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
-                            this.todo_board.set_status(&id_c, next_st);
+                            this.toggle_shared_todo(&id_c);
                             cx.notify();
                         }),
                     )
@@ -2632,8 +2633,21 @@ fn render_todo_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>)
                                     })
                                     .child(item.title.clone()),
                             )
-                            .child(div().text_size(px(10.0)).text_color(col_badge).child(st_txt)),
-                    ),
+                            .child(div().text_size(px(10.0)).text_color(col_badge).child(i18n::tr(st_txt))),
+                    )
+                    .child(h_flex().gap(px(10.0))
+                        .child(div().text_size(px(11.0)).text_color(palette.primary).cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.prepare_todo_prompt(&send_id, false, cx);
+                                cx.notify();
+                            })).child(i18n::tr("Send to agent")))
+                        .child(div().text_size(px(11.0)).text_color(t.text_secondary).cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.prepare_todo_prompt(&terminal_id, true, cx);
+                                cx.notify();
+                            })).child(i18n::tr("Insert in terminal")))),
             );
         }
     }

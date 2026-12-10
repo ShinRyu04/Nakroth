@@ -209,7 +209,7 @@ fn main() -> Result<()> {
         let path_clone = initial_path.clone();
         let diff_clone = diff_pair.clone();
         let mut ipc_server_opt = ipc_server;
-        let _ = cx.open_window(
+        let window_result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(560.0))),
@@ -299,6 +299,9 @@ fn main() -> Result<()> {
                 root
             },
         );
+        if let Err(error) = window_result {
+            tracing::error!(%error, "Failed to open Nakroth window");
+        }
         cx.activate(true);
     });
 

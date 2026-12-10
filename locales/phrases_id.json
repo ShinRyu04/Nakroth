@@ -1,4 +1,11 @@
 {
+  "Clear completed": "Hapus yang selesai",
+  "Shared with all agents through .nakroth/todos.md": "Dibagikan ke semua agent melalui .nakroth/todos.md",
+  "Agents can read and update .nakroth/todos.md. Add a task, send it to the selected agent, or insert it into the active terminal.": "Agent dapat membaca dan memperbarui .nakroth/todos.md. Tambahkan tugas, kirim ke agent terpilih, atau sisipkan ke terminal aktif.",
+  "Send to agent": "Kirim ke agent",
+  "Insert in terminal": "Sisipkan ke terminal",
+  "Open the agent terminal before inserting a task.": "Buka terminal agent sebelum menyisipkan tugas.",
+
   "Keyboard shortcuts": "Pintasan keyboard",
   "Search active shortcuts": "Cari pintasan aktif",
   "No matching active shortcuts": "Tidak ada pintasan aktif yang cocok",

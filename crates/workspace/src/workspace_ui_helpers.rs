@@ -1,4 +1,5 @@
-//! Patterns and core components ported/adapted from `iKora128/necoder` for Nakroth v1.1.8:
+//! Shared workspace UI helpers for Nakroth.
+//! Portions adapted from iKora128/necoder (AGPL-3.0); retain source attribution.
 //! - `RecordedBounds`: transparent GPUI `Element` recording actual painted `Bounds<Pixels>`
 //! - `ChatTranscriptSelection`: cross-block drag-select & `Ctrl+C` copy across User/Thinking/AI blocks
 //! - `user_prompt_is_foldable` / `user_prompt_preview`: auto-fold long user messages
@@ -15,7 +16,7 @@ use gpui::{
     LayoutId, Pixels, Point, Window,
 };
 
-/// Transparent GPUI element wrapper (adapted from `iKora128/necoder` `agent_panel.rs`)
+/// Transparent GPUI element wrapper for recording painted bounds.
 /// that records the exact painted `Bounds<Pixels>` of its child during `paint()`.
 /// Because it passes the child's `LayoutId` straight through, layout and wrapping are untouched.
 pub struct RecordedBounds {
@@ -376,7 +377,7 @@ impl ChatTranscriptSelection {
     }
 }
 
-/// Auto-fold threshold matching `iKora128/necoder`'s `user_entry_foldable`.
+/// Auto-fold threshold for long user prompts.
 pub fn user_prompt_is_foldable(text: &str) -> bool {
     let lines = text.lines().count();
     lines > 6 || text.chars().count() > 420

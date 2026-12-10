@@ -1727,7 +1727,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 input_tokens: val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
                 output_tokens: val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
                 cache_read_tokens: val.get("cache_read_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                context_window_max: val.get("context_window_max").and_then(|v| v.as_u64()).unwrap_or(200_000),
+                context_window_max: extract_context_window_from_json(&val),
                 is_cumulative_turn_total: false,
             });
         }

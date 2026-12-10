@@ -283,13 +283,15 @@ impl NakrothRootWindow {
         } else {
             self.project_path.clone()
         };
+        let prompt = format!("{}\n\n{prompt}", agent_skills::todos::instructions(Path::new(&self.project_path)));
         let final_prompt = if let Some(cu) = computer_use::build_agent_computer_use_prompt_prefix() {
             format!("{cu}{prompt}")
         } else {
             prompt
         };
         let active_model = self.raw_model_id_for_active_thread();
-        let mut extra_env: Vec<(String, String)> = Vec::new();
+        let mut extra_env: Vec<(String, String)> = vec![("NAKROTH_TODOS_PATH".into(),
+            agent_skills::todos::todos_path(Path::new(&self.project_path)).to_string_lossy().into_owned())];
         if let Some(cid) = self.settings.agent_connections.get(&key_lower) {
             if let Some(conn) = self.settings.saved_connections.iter().find(|c| c.id == *cid) {
                 let api_k = self.secret_box.get(&conn.id).map(|s| s.to_string()).unwrap_or_default();
@@ -663,8 +665,10 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
         if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
             t.side_pane = Some(FleetSidePane::Terminal);
         }
-        if let Some(mut old) = self.fleet_task_ptys.remove(task_id) {
-            old.close();
+        if self.fleet_task_ptys.contains_key(task_id) {
+            self.fleet_active_terminal_task_id = Some(task_id.to_string());
+            self.input_target = InputTarget::TerminalInput;
+            return;
         }
         if !wt_path.is_dir() {
             let msg = format!(
@@ -680,13 +684,14 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
         let (cols, rows) = self.compute_terminal_grid_size();
         let profile = self.terminal_shell_profile.clone();
         let cwd_str = wt_path.to_string_lossy().into_owned();
-        match crate::pty_terminal::InteractivePtySession::spawn_with_scrollback(
+        match crate::pty_terminal::InteractivePtySession::spawn_with_todo_root(
             &profile,
             &cwd_str,
             cols,
             rows,
             None,
             self.settings.terminal_scrollback,
+            &self.project_path,
         ) {
             Ok(sess) => {
                 self.terminal_lines

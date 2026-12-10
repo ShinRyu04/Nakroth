@@ -311,7 +311,7 @@ pub fn is_sqlite_locked_error(line: &str) -> bool {
 }
 
 const MAX_BYOK_READ_BYTES: usize = 64 * 1024;
-const MAX_BYOK_CMD_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_BYOK_CMD_OUTPUT_BYTES: usize = 256 * 1024;
 
 // ============================================================================
 // 1. Cached CLI Path Resolver
@@ -4114,6 +4114,195 @@ fn execute_byok_write_file(call: &ParsedToolCall, project_root: &Path) -> ByokTo
     }
 }
 
+fn execute_byok_edit_file(call: &ParsedToolCall, project_root: &Path) -> ByokToolResult {
+    let raw_path = call
+        .attrs
+        .get("path")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let old_text = call
+        .attrs
+        .get("old_text")
+        .or_else(|| call.attrs.get("old_string"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let new_text = call
+        .attrs
+        .get("new_text")
+        .or_else(|| call.attrs.get("new_string"))
+        .map(String::as_str)
+        .unwrap_or(call.body.as_str());
+    if raw_path.is_empty() || old_text.is_empty() {
+        return ByokToolResult {
+            tool_name: "edit_file".to_string(),
+            summary: "Failed edit_file: missing path/old_text".to_string(),
+            output: "error: edit_file requires path=\"...\" and old_text=\"...\"".to_string(),
+            added_todos: Vec::new(),
+        };
+    }
+    match resolve_contained_path(project_root, raw_path, false) {
+        Ok(resolved) => match std::fs::read_to_string(&resolved) {
+            Ok(current) if current.contains(old_text) => {
+                let updated = current.replacen(old_text, new_text, 1);
+                match std::fs::write(&resolved, &updated) {
+                    Ok(()) => {
+                        let mut diff = String::new();
+                        for l in old_text.lines().take(20) {
+                            diff.push_str(&format!("- {l}\n"));
+                        }
+                        for l in new_text.lines().take(20) {
+                            diff.push_str(&format!("+ {l}\n"));
+                        }
+                        ByokToolResult {
+                            tool_name: "edit_file".to_string(),
+                            summary: format!("Edited {raw_path}"),
+                            output: diff,
+                            added_todos: Vec::new(),
+                        }
+                    }
+                    Err(err) => ByokToolResult {
+                        tool_name: "edit_file".to_string(),
+                        summary: format!("Failed to write {raw_path}"),
+                        output: format!("error: {err}"),
+                        added_todos: Vec::new(),
+                    },
+                }
+            }
+            Ok(_) => ByokToolResult {
+                tool_name: "edit_file".to_string(),
+                summary: format!("old_text not found in {raw_path}"),
+                output: "error: old_text did not match file contents".to_string(),
+                added_todos: Vec::new(),
+            },
+            Err(err) => ByokToolResult {
+                tool_name: "edit_file".to_string(),
+                summary: format!("Failed to read {raw_path}"),
+                output: format!("error: {err}"),
+                added_todos: Vec::new(),
+            },
+        },
+        Err(err) => ByokToolResult {
+            tool_name: "edit_file".to_string(),
+            summary: format!("Blocked edit_file for {raw_path}"),
+            output: format!("error: {err}"),
+            added_todos: Vec::new(),
+        },
+    }
+}
+
+fn execute_byok_list_dir(call: &ParsedToolCall, project_root: &Path) -> ByokToolResult {
+    let raw_path = call
+        .attrs
+        .get("path")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
+    match resolve_contained_path(project_root, raw_path, false) {
+        Ok(resolved) => match std::fs::read_dir(&resolved) {
+            Ok(rd) => {
+                let mut entries: Vec<String> = rd
+                    .flatten()
+                    .map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if e.path().is_dir() {
+                            format!("{name}/")
+                        } else {
+                            name
+                        }
+                    })
+                    .collect();
+                entries.sort();
+                let total = entries.len();
+                let out: Vec<String> = entries.into_iter().take(500).collect();
+                ByokToolResult {
+                    tool_name: "list_dir".to_string(),
+                    summary: format!("Listed {raw_path} ({total} entries)"),
+                    output: out.join("\n"),
+                    added_todos: Vec::new(),
+                }
+            }
+            Err(err) => ByokToolResult {
+                tool_name: "list_dir".to_string(),
+                summary: format!("Failed to list {raw_path}"),
+                output: format!("error: {err}"),
+                added_todos: Vec::new(),
+            },
+        },
+        Err(err) => ByokToolResult {
+            tool_name: "list_dir".to_string(),
+            summary: format!("Blocked list_dir for {raw_path}"),
+            output: format!("error: {err}"),
+            added_todos: Vec::new(),
+        },
+    }
+}
+
+fn execute_byok_grep_search(call: &ParsedToolCall, project_root: &Path) -> ByokToolResult {
+    let query = call
+        .attrs
+        .get("query")
+        .or_else(|| call.attrs.get("pattern"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(call.body.trim())
+        .to_string();
+    if query.is_empty() {
+        return ByokToolResult {
+            tool_name: "grep_search".to_string(),
+            summary: "grep_search needs a query".to_string(),
+            output: "error: empty query".to_string(),
+            added_todos: Vec::new(),
+        };
+    }
+    let needle = query.to_lowercase();
+    let skip = [".git", "target", "node_modules", "dist", "build", ".next"];
+    let mut stack = vec![project_root.to_path_buf()];
+    let mut files = 0usize;
+    let mut matches: Vec<String> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        if files >= 2000 || matches.len() >= 200 {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if skip.contains(&name.as_str()) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > 1_048_576 {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            files += 1;
+            let rel = path.strip_prefix(project_root).unwrap_or(&path);
+            for (i, line) in text.lines().enumerate() {
+                if line.to_lowercase().contains(&needle) {
+                    matches.push(format!("{}:{}: {}", rel.display(), i + 1, line.trim()));
+                    if matches.len() >= 200 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let summary = format!("{} matches for `{query}`", matches.len());
+    ByokToolResult {
+        tool_name: "grep_search".to_string(),
+        summary,
+        output: matches.join("\n"),
+        added_todos: Vec::new(),
+    }
+}
+
 fn execute_byok_run_cmd(call: &ParsedToolCall, project_root: &Path) -> ByokToolResult {
     let command_text = call.body.trim();
     if command_text.is_empty() {
@@ -4287,9 +4476,21 @@ pub fn parse_and_execute_byok_tool_calls(
     let mut results = Vec::with_capacity(calls.len());
 
     for call in calls {
-        let res = match call.name.as_str() {
+        let tool = match call.name.as_str() {
+            "read" | "view_file" => "read_file",
+            "write" | "create_file" => "write_file",
+            "edit" | "multiedit" | "str_replace" | "apply_patch" | "replace" => "edit_file",
+            "grep" | "search" | "rg" => "grep_search",
+            "list" | "ls" | "list_directory" | "list_files" => "list_dir",
+            "shell" | "bash" | "execute" | "terminal" | "run_command" => "run_cmd",
+            other => other,
+        };
+        let res = match tool {
             "read_file" => execute_byok_read_file(&call, project_root),
             "write_file" => execute_byok_write_file(&call, project_root),
+            "edit_file" => execute_byok_edit_file(&call, project_root),
+            "grep_search" => execute_byok_grep_search(&call, project_root),
+            "list_dir" => execute_byok_list_dir(&call, project_root),
             "run_cmd" => execute_byok_run_cmd(&call, project_root),
             "todo_add" | "todo_write" | "todowrite" | "update_steps" => execute_byok_todo_add(&call),
             "computer_screenshot"

@@ -3710,7 +3710,6 @@ fn render_fleet_terminal_pane(
     let palette = ws.project_palette();
     let focused = ws.input_target == InputTarget::TerminalInput;
     let panel_bg = Rgba { a: 1.0, ..t.bg_panel };
-    let void_bg = Rgba { a: 1.0, ..t.bg_void };
     let branch_lbl = focused_task
         .map(|tk| tk.branch_name.clone())
         .unwrap_or_else(|| live_branch.to_string());
@@ -3718,6 +3717,7 @@ fn render_fleet_terminal_pane(
         .map(|tk| tk.worktree_path.display().to_string())
         .unwrap_or_else(|| ws.project_path.clone());
     let focused_tid = focused_task.map(|tk| tk.id.clone());
+    let clicked_tid = focused_tid.clone();
 
     let subheader = h_flex()
         .h(px(32.0))
@@ -3753,15 +3753,36 @@ fn render_fleet_terminal_pane(
         .w_full()
         .p(px(10.0))
         .gap(px(2.0))
-        .bg(void_bg)
+        .bg(Rgba { a: 1.0, ..t.bg_elevated })
         .font_family(ws.settings.terminal_font_family.clone())
         .cursor_text()
         .overflow_hidden()
+        .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
+            cx.stop_propagation();
+            let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
+            let target = focused_tid.as_ref()
+                .and_then(|tid| this.fleet_task_ptys.get_mut(tid))
+                .or_else(|| this.interactive_pty.as_mut());
+            if let Some(pty) = target {
+                if pty.is_alternate_screen() {
+                    if dy != 0.0 {
+                        if let Some(seq) = pty.wheel_sequence(dy > 0.0, 1, 1) {
+                            let _ = pty.write_input(&seq);
+                        }
+                    }
+                } else {
+                    let cur = pty.scrollback();
+                    if dy > 0.0 { pty.set_scrollback(cur.saturating_add(4)); }
+                    else if dy < 0.0 { pty.set_scrollback(cur.saturating_sub(4)); }
+                }
+            }
+            cx.notify();
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, _win, cx| {
                 this.input_target = InputTarget::TerminalInput;
-                if let Some(tid) = &focused_tid {
+                if let Some(tid) = &clicked_tid {
                     this.open_fleet_task_terminal(tid);
                 } else {
                     this.ensure_primary_terminal_ready();
@@ -3770,7 +3791,7 @@ fn render_fleet_terminal_pane(
             }),
         );
 
-    if let Some(pty) = &ws.interactive_pty {
+    if let Some(pty) = focused_task.and_then(|tk| ws.fleet_task_ptys.get(&tk.id)).or(ws.interactive_pty.as_ref()) {
         let rows = pty.plain_rows();
         let last_non_empty = rows
             .iter()

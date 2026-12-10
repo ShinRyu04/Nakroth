@@ -12,11 +12,12 @@ pub mod ide_runtime;
 pub mod mascot_soundboard;
 pub mod modes_views;
 pub mod native_dialogs;
-pub mod necoder_parity;
+pub mod workspace_ui_helpers;
 pub mod panels;
 pub mod persistent_agent;
 pub mod ports;
 pub mod pty_terminal;
+pub mod todo_bridge;
 pub mod rail_view;
 pub mod session_ipc;
 pub mod settings_agents;
@@ -568,6 +569,10 @@ pub struct NakrothRootWindow {
 
     pub todo_board: AutonomousTodoBoard,
     pub todo_draft: String,
+    pub todo_error: String,
+    pub todo_project: String,
+    pub todo_thread_roots: std::collections::HashMap<String, String>,
+    pub todo_poll_at: std::time::Instant,
     pub loaded_skills: Vec<LoadedSkill>,
 
     pub open_tabs: Vec<OpenTab>,
@@ -997,10 +1002,10 @@ pub struct NakrothRootWindow {
     pub explorer_clipboard_path: Option<PathBuf>,
     pub keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard,
     pub expanded_tool_groups: std::collections::HashSet<String>,
-    /// v1.1.8 necoder parity: expanded long UserBubble indices, cross-block chat drag-select,
+    /// v1.1.8 Nakroth behavior: expanded long UserBubble indices, cross-block chat drag-select,
     /// composer auto-scroll handle, exact painted terminal bounds, and terminal search navigation.
     pub expanded_user_bubbles: std::collections::HashSet<usize>,
-    pub chat_selection: necoder_parity::ChatTranscriptSelection,
+    pub chat_selection: workspace_ui_helpers::ChatTranscriptSelection,
     pub composer_input_scroll_handle: gpui::ScrollHandle,
     pub primary_term_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub split_term_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -1526,6 +1531,10 @@ impl NakrothRootWindow {
             discovered_tests,
             todo_board,
             todo_draft: String::new(),
+            todo_error: String::new(),
+            todo_project: String::new(),
+            todo_thread_roots: std::collections::HashMap::new(),
+            todo_poll_at: std::time::Instant::now(),
             loaded_skills,
             open_tabs: Vec::new(),
             active_tab_idx: None,
@@ -1944,7 +1953,7 @@ impl NakrothRootWindow {
             keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard::default(),
             expanded_tool_groups: std::collections::HashSet::new(),
             expanded_user_bubbles: std::collections::HashSet::new(),
-            chat_selection: necoder_parity::ChatTranscriptSelection::new(),
+            chat_selection: workspace_ui_helpers::ChatTranscriptSelection::new(),
             composer_input_scroll_handle: gpui::ScrollHandle::new(),
             primary_term_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             split_term_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -6177,16 +6186,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             || toast_changed
     }
 
-    /// Adaptive ticker interval: 33ms (~30 FPS) when animating/streaming, 65ms when mascot/BG
-    /// active, 125ms when idle, and 260ms when window is unfocused (near-zero background load).
+    /// Poll visible terminals every 16ms; other animations use 33/65ms, idle uses 125ms.
+    /// Unfocused windows retain the lower-frequency background ticker.
     pub fn next_tick_interval_ms(&self) -> u64 {
         if !self.window_is_focused {
             return if self.mascot_agent_running { 120 } else { 260 };
         }
         let has_scene = self.backdrop.effective_kind() != AnimatedSceneKind::StaticNone;
-        let has_pty = self.docks.bottom_visible
-            && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some());
-        if has_scene || self.mascot_agent_running || has_pty {
+        let has_pty = (self.docks.bottom_visible
+            && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some()))
+            || (self.mode == WorkspaceMode::Fleet
+                && self.fleet_active_terminal_task_id.as_ref()
+                    .is_some_and(|id| self.fleet_task_ptys.contains_key(id)));
+        if has_pty {
+            16
+        } else if has_scene || self.mascot_agent_running {
             33
         } else if self.custom_bg_frames.len() > 1
             || (self.docks.right_visible
@@ -6290,7 +6304,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn poll_live_workers_and_relays(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.refresh_shared_todos(false);
 
         // 1. Persistent Claude Stream-JSON Worker (0ms cold-boot follow-up turns!)
         let mut claude_events = Vec::new();
@@ -6313,16 +6327,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             self.ai_active_tool_hint = title.chars().take(60).collect();
                         }
                         if let AcpStreamEvent::TodoListUpdated { ref items } = ev {
-                            self.todo_board.items.clear();
-                            for it in items {
-                                let st = match it.status.to_ascii_lowercase().as_str() {
-                                    "completed" | "done" => agent_skills::TodoStatus::Completed,
-                                    "in_progress" | "running" | "active" => agent_skills::TodoStatus::InProgress,
-                                    "blocked" => agent_skills::TodoStatus::Blocked,
-                                    _ => agent_skills::TodoStatus::Pending,
-                                };
-                                let tid = self.todo_board.add(&it.content, None);
-                                self.todo_board.set_status(&tid, st);
+                            if let Some(root) = self.todo_thread_roots.get(&target_tid).cloned() {
+                                self.import_agent_todos(&root, &format!("claude:{target_tid}"), items);
                             }
                         }
                         if let AcpStreamEvent::TokenUsageUpdated {
@@ -8954,6 +8960,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         summary: summary.clone(),
                         full_output: summary,
                         expanded: false,
+                        diff_hunks: None,
                     });
                 }
             }
@@ -9506,27 +9513,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn plan_today_todos(&mut self) {
         self.refresh_git_state();
-        if self.git_changes.is_empty() {
-            self.todo_board.add("Review roadmap & pick next feature", None);
-        } else {
-            for g in self.git_changes.iter().take(4) {
-                self.todo_board
-                    .add(&format!("Review & verify changes in {}", g.path), None);
+        let tasks: Vec<String> = self.git_changes.iter().take(4)
+            .map(|g| format!("Review & verify changes in {}", g.path)).collect();
+        for task in tasks {
+            if !self.todo_board.items.iter().any(|item| item.title == task) {
+                self.add_shared_todo(task, None);
             }
         }
-        let todos_path = PathBuf::from(&self.project_path)
-            .join(".nakroth")
-            .join("todos.md");
-        if let Some(parent) = todos_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let md: String = self
-            .todo_board
-            .items
-            .iter()
-            .map(|it| format!("- [ ] {}\n", it.title))
-            .collect();
-        let _ = std::fs::write(&todos_path, format!("# Today's Plan ({})\n\n{md}", self.project_name));
         self.play_mascot_chime(ChimeEvent::SkillOrCompact);
     }
 
@@ -11124,6 +11117,52 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     .push(format!("ConPTY unavailable ({e}), falling back to piped shell"));
             }
         }
+    }
+
+    /// Runs the dsh-TUI **interactive** TUI inside the embedded ConPTY terminal with the chosen
+    /// kernel (`dsh`, `claude`, `codex`). The TUI is a full-screen alternate-screen app: feeding it
+    /// through the headless `run --output-format stream-json` automation path (which only supports
+    /// the DSH kernel) breaks its layout, so it must own a real PTY with the correct cols/rows.
+    pub fn launch_dsh_tui_in_terminal(&mut self, backend: &str) {
+        let backend = match backend {
+            "claude" | "codex" | "dsh" => backend,
+            _ => "dsh",
+        };
+        let cmd = format!("dsh-tui --backend {backend}");
+        // On Windows the npm-installed `dsh-tui` shim is a `.cmd` batch file, which
+        // CreateProcess (used by ConPTY) cannot execute directly — go through cmd.exe.
+        #[cfg(target_os = "windows")]
+        let profile = format!("cmd /C {cmd}");
+        #[cfg(not(target_os = "windows"))]
+        let profile = cmd;
+        // dsh-TUI is a full-screen launcher; the docked panel is too short for its launchpad.
+        // Maximize before spawning so the PTY grid matches the full-height terminal.
+        self.terminal_maximized = true;
+        self.start_interactive_pty_shell(&profile, None);
+        self.terminal_lines
+            .push(format!("--- dsh-TUI kernel: {backend} ---"));
+    }
+
+    /// True when an interactive terminal session is alive. Gates keystroke-injection
+    /// controls so they never fire into a dead pane or a plain shell prompt.
+    pub fn dsh_tui_model_action_available(&self) -> bool {
+        self.interactive_pty
+            .as_ref()
+            .is_some_and(|pty| pty.is_running() && pty.launch_command.contains("dsh-tui"))
+    }
+
+    /// Opens the embedded dsh-tui's native `/model` catalog in the live interactive
+    /// terminal. dsh-tui owns the per-backend model list (DSH / Claude / Codex), so we
+    /// inject the documented keystroke instead of duplicating its catalog or argv.
+    pub fn open_dsh_tui_model_picker(&mut self) {
+        if !self.dsh_tui_model_action_available() {
+            return;
+        }
+        if let Some(pty) = self.interactive_pty.as_mut() {
+            let _ = pty.write_input("/model\r");
+        }
+        self.terminal_split_focused = false;
+        self.input_target = InputTarget::TerminalInput;
     }
 
     pub fn is_terminal_shells_rail_visible(&self) -> bool {
@@ -13121,10 +13160,10 @@ fn encode_base64(bytes: &[u8]) -> String {
                     return;
                 }
                 slash_commands::SlashCommandOutcome::AddTodo(todo_txt) => {
-                    let id = self.todo_board.add(todo_txt.trim(), None);
+                    let id = self.add_shared_todo(todo_txt.trim(), None);
                     let ev = AcpStreamEvent::MessageDelta {
                         message_id: format!("todo-{}", self.current_thread().blocks.len()),
-                        text_delta: format!("Added Todo `{id}`: {}", todo_txt.trim()),
+                        text_delta: if id.is_empty() { self.todo_error.clone() } else { format!("Added Todo `{id}`: {}", todo_txt.trim()) },
                     };
                     if in_chat {
                         self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
@@ -13262,11 +13301,11 @@ fn encode_base64(bytes: &[u8]) -> String {
         }
 
         if let Some(todo_text) = text.strip_prefix("/todo ") {
-            let id = self.todo_board.add(todo_text.trim(), None);
+            let id = self.add_shared_todo(todo_text.trim(), None);
             let msg_id = format!("m-{}", self.current_thread().blocks.len());
             let ev = AcpStreamEvent::MessageDelta {
                 message_id: msg_id,
-                text_delta: format!("Added Todo `{id}`: {}", todo_text.trim()),
+                text_delta: if id.is_empty() { self.todo_error.clone() } else { format!("Added Todo `{id}`: {}", todo_text.trim()) },
             };
             if in_chat {
                 self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
@@ -13551,6 +13590,7 @@ fn encode_base64(bytes: &[u8]) -> String {
             }
         }
 
+        injected_blocks.insert(0, agent_skills::todos::instructions(std::path::Path::new(&self.project_path)));
         if let Some(cu_prefix) = computer_use::build_agent_computer_use_prompt_prefix() {
             injected_blocks.insert(0, cu_prefix);
         }
@@ -13619,6 +13659,37 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 );
                 let resume_sid = self.current_thread().resume_session_id_for_current_provider();
                 let effort_now = self.effort_level.clone();
+                // dsh-TUI is a full-screen alternate-screen TUI, not a stream-json CLI: run it
+                // interactively inside the embedded PTY and forward the kernel chosen in the
+                // model/backend picker (`backend:dsh|claude|codex`) or the effort chip.
+                if bin_name == "dsh-tui" {
+                    let backend = raw_model
+                        .as_deref()
+                        .and_then(|m| m.strip_prefix("backend:"))
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| matches!(s.as_str(), "dsh" | "claude" | "codex"))
+                        .or_else(|| {
+                            let e = effort_now.to_ascii_lowercase();
+                            matches!(e.as_str(), "dsh" | "claude" | "codex").then_some(e)
+                        })
+                        .unwrap_or_else(|| "dsh".to_string());
+                    self.launch_dsh_tui_in_terminal(&backend);
+                    let ev = AcpStreamEvent::MessageDelta {
+                        message_id: format!("dsh-tui-{}", self.current_thread().blocks.len()),
+                        text_delta: format!(
+                            "dsh-TUI (kernel: `{backend}`) diluncurkan di panel Terminal. Interaksi langsung di sana — chat ini tetap untuk agen lain."
+                        ),
+                    };
+                    if in_chat {
+                        self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
+                        self.active_chat_thread.mark_read();
+                    } else {
+                        self.active_thread.apply_event(ev, &mut self.mascot_animator);
+                        self.active_thread.mark_read();
+                    }
+                    self.sync_current_thread_to_pool();
+                    return;
+                }
                 let active_conn_env: Option<(String, String)> = {
                     let canon_k = acp_client::sync::agent_key_for_provider(&cur_provider);
                     let bound_id = match cur_provider {
@@ -13655,6 +13726,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 self.sync_current_thread_to_pool();
 
                 let cur_thread_id = self.current_thread().id.clone();
+                self.todo_thread_roots.insert(cur_thread_id.clone(), self.project_path.clone());
                 let resume_sid_key = resume_sid.clone().unwrap_or_default();
                 let disable_claudeai_connectors = if in_chat {
                     !self.settings.chat_connectors_enabled
@@ -14387,6 +14459,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     }
                 });
 
+                let todo_origin_root = self.project_path.clone();
+                let todo_source = format!("{}:{}", bin_name, cur_thread_id);
                 cx.spawn(async move |this, cx| {
                     let started = std::time::Instant::now();
                     let mut finished = false;
@@ -14424,17 +14498,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             ws.ai_active_tool_hint = title.chars().take(60).collect();
                                         }
                                         if let AcpStreamEvent::TodoListUpdated { ref items } = ev {
-                                            ws.todo_board.items.clear();
-                                            for it in items {
-                                                let st = match it.status.to_ascii_lowercase().as_str() {
-                                                    "completed" | "done" => agent_skills::TodoStatus::Completed,
-                                                    "in_progress" | "running" | "active" => agent_skills::TodoStatus::InProgress,
-                                                    "blocked" => agent_skills::TodoStatus::Blocked,
-                                                    _ => agent_skills::TodoStatus::Pending,
-                                                };
-                                                let tid = ws.todo_board.add(&it.content, None);
-                                                ws.todo_board.set_status(&tid, st);
-                                            }
+                                            ws.import_agent_todos(&todo_origin_root, &todo_source, items);
                                         }
                                         if let AcpStreamEvent::TokenUsageUpdated {
                                             input_tokens,
@@ -14769,6 +14833,83 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     // Helper: execute a local coding OR Computer Use tool safely inside `bg_cwd`
                     // Enforces AgentPermissionPolicy + path containment + Chat Mode isolation!
                     let run_local_tool = |name: &str, args: &serde_json::Value| -> (String, String, Option<PathBuf>, bool, Option<PathBuf>) {
+                        // Accept opencode/Claude-style aliases so models that advertise `read`,
+                        // `edit`, `grep`, `shell`, `execute` don't fail with "Unknown tool".
+                        let name = match name {
+                            "read" | "view_file" | "read_file_preview" => "read_file",
+                            "write" | "create_file" => "write_file",
+                            "edit" | "multiedit" | "str_replace" | "apply_patch" | "replace" => "edit_file",
+                            "grep" | "search" | "ripgrep" | "rg" => "grep_search",
+                            "glob" | "list" | "ls" | "list_files" | "list_directory" => "list_dir",
+                            "shell" | "bash" | "execute" | "run" | "terminal" | "run_cmd" => "run_command",
+                            other => other,
+                        };
+                        if matches!(name, "todo_write" | "todo_add" | "update_steps" | "update_plan" | "todowrite") {
+                            let root = bg_cwd.clone();
+                            let mut pairs: Vec<(String, bool)> = Vec::new();
+                            let arr = args
+                                .get("todos")
+                                .or_else(|| args.get("items"))
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            for it in &arr {
+                                let content = it
+                                    .get("content")
+                                    .or_else(|| it.get("text"))
+                                    .or_else(|| it.get("description"))
+                                    .or_else(|| it.get("task"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if content.is_empty() {
+                                    continue;
+                                }
+                                let done = it
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| matches!(s.to_ascii_lowercase().as_str(), "completed" | "done" | "complete"))
+                                    .or_else(|| it.get("completed").and_then(|v| v.as_bool()))
+                                    .unwrap_or(false);
+                                pairs.push((content.to_string(), done));
+                            }
+                            if pairs.is_empty() {
+                                let single = args
+                                    .get("content")
+                                    .or_else(|| args.get("text"))
+                                    .or_else(|| args.get("task"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if !single.is_empty() {
+                                    for line in single.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                                        pairs.push((line.to_string(), false));
+                                    }
+                                }
+                            }
+                            if pairs.is_empty() {
+                                return ("todo_write: nothing to add".into(), "error: empty todo list".into(), None, true, None);
+                            }
+                            return match agent_skills::todos::sync_agent_items_scoped(&root, "agent", &pairs) {
+                                Ok(()) => {
+                                    let done = pairs.iter().filter(|(_, d)| *d).count();
+                                    (
+                                        format!("Updated shared todos ({} items, {} done)", pairs.len(), done),
+                                        pairs.iter().map(|(c, d)| format!("[{}] {c}", if *d { 'x' } else { ' ' })).collect::<Vec<_>>().join("\n"),
+                                        Some(agent_skills::todos::todos_path(&root)),
+                                        false,
+                                        None,
+                                    )
+                                }
+                                Err(e) => (
+                                    format!("todo_write failed: {e}"),
+                                    format!("{e}"),
+                                    None,
+                                    true,
+                                    None,
+                                ),
+                            };
+                        }
                         if name == "mcp_list_tools" {
                             let target = args.get("server").and_then(|v| v.as_str()).unwrap_or("");
                             let mut lines = Vec::new();
@@ -14883,6 +15024,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let summary = format!("Read {} lines from {raw_p}", lines.len());
                                         (summary, lines.join("\n"), Some(full), false, None)
                                     }
+                                    Err(_) if full.file_name().and_then(|n| n.to_str()) == Some("todos.md")
+                                        && full.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some(".nakroth") => (
+                                        format!("Shared task board {raw_p} is empty"),
+                                        "No existing todos (file does not exist yet). Use the todo_write tool with the full checklist instead of reading or writing this file directly.".into(),
+                                        Some(full),
+                                        false,
+                                        None,
+                                    ),
                                     Err(e) => (format!("Error reading {raw_p}"), format!("{e}"), Some(full), true, None),
                                 }
                             }
@@ -15028,7 +15177,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             comb.push_str(&se);
                                         }
                                         let ok = o.status.success();
-                                        let clipped: String = comb.chars().take(4000).collect();
+                                        // Keep the full stream for transcript/tool cards; the UI
+                                        // already virtualizes its own expanded view height.
+                                        let clipped: String = comb.chars().take(200_000).collect();
                                         (
                                             format!("$ {cmd_str} (exit {:?})", o.status.code()),
                                             clipped,
@@ -15125,6 +15276,30 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         "name": "run_command",
                                         "description": "Run a shell command inside the workspace directory.",
                                         "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }
+                                    }
+                                }),
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": "todo_write",
+                                        "description": "Add or update items on the shared task board (.nakroth/todos.md) shown in the UI sidebar. Use this tool instead of reading or editing .nakroth/todos.md directly; it creates the file if missing. Send the checklist with statuses.",
+                                        "parameters": {
+                                            "type": "object",
+                                            "properties": {
+                                                "todos": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "content": { "type": "string" },
+                                                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                                                        },
+                                                        "required": ["content", "status"]
+                                                    }
+                                                }
+                                            },
+                                            "required": ["todos"]
+                                        }
                                     }
                                 }),
                             ]
@@ -16140,7 +16315,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let _ = this_t.update(cx_t, |ws, cx_t| {
                                             for (ti, tr) in tool_results.into_iter().enumerate() {
                                                 for td in tr.added_todos {
-                                                    ws.todo_board.add(&td, None);
+                                                    ws.add_shared_todo(&td, None);
                                                 }
                                                 ws.output_channels.push(
                                                     "BYOK Tool",
@@ -17114,11 +17289,18 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     &mut self.interactive_pty
                 };
                 if let Some(pty) = target_pty {
-                    let cur = pty.scrollback();
-                    if key == "pageup" {
-                        pty.set_scrollback(cur.saturating_add(10));
+                    if pty.is_alternate_screen() {
+                        // Full-screen TUIs own their own scrollback: forward the key instead
+                        // of swallowing it (set_scrollback is a no-op in alt-screen).
+                        let seq = if key == "pageup" { "\x1b[5~" } else { "\x1b[6~" };
+                        let _ = pty.write_input(seq);
                     } else {
-                        pty.set_scrollback(cur.saturating_sub(10));
+                        let cur = pty.scrollback();
+                        if key == "pageup" {
+                            pty.set_scrollback(cur.saturating_add(10));
+                        } else {
+                            pty.set_scrollback(cur.saturating_sub(10));
+                        }
                     }
                 }
                 cx.notify();
@@ -17135,13 +17317,23 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             } else {
                 self.interactive_pty.as_ref().map(|p| p.application_cursor()).unwrap_or(false)
             };
-            let raw_seq = pty_terminal::encode_terminal_keystroke(
+            let keyboard_flags = if fleet_pty_active {
+                self.fleet_active_terminal_task_id.as_ref()
+                    .and_then(|tid| self.fleet_task_ptys.get(tid))
+                    .map(|p| p.keyboard_flags()).unwrap_or(0)
+            } else if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                self.split_interactive_pty.as_ref().map(|p| p.keyboard_flags()).unwrap_or(0)
+            } else {
+                self.interactive_pty.as_ref().map(|p| p.keyboard_flags()).unwrap_or(0)
+            };
+            let raw_seq = pty_terminal::encode_terminal_keystroke_with_mode(
                 key,
                 ks.key_char.as_deref(),
                 ctrl,
                 shift,
                 alt,
                 app_cursor,
+                keyboard_flags,
             );
             if let Some(seq) = raw_seq {
                 if fleet_pty_active {
@@ -17638,7 +17830,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             return;
                         }
                     }
-                    // v1.1.8 necoder parity: if user drag-selected chat transcript blocks, Ctrl+C copies them!
+                    // v1.1.8 Nakroth behavior: if user drag-selected chat transcript blocks, Ctrl+C copies them!
                     if self.input_target != InputTarget::Editor {
                         if let Some(chat_sel) = self.chat_selection.selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(chat_sel));
@@ -18919,7 +19111,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 } else if key == "enter" {
                     let txt = std::mem::take(&mut self.todo_draft);
                     if !txt.trim().is_empty() {
-                        self.todo_board.add(txt.trim(), None);
+                        self.add_shared_todo(txt.trim(), None);
                     }
                 } else if let Some(ch) = typed_str {
                     self.todo_draft.push_str(ch);
@@ -21000,11 +21192,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nakroth-crash-{nanos}"));
         let g1 = CrashGuard::startup(&dir).unwrap();
         assert!(!g1.crashed_last_time);
-        let mut g2 = CrashGuard::startup(&dir).unwrap();
-        assert!(g2.crashed_last_time);
-        g2.dismiss_crash_banner();
+        // A lock owned by a live process (another instance) is not a crash.
+        let g2 = CrashGuard::startup(&dir).unwrap();
         assert!(!g2.crashed_last_time);
-        g2.clean_shutdown().unwrap();
+        // A lock left by a dead process is a crash.
+        std::fs::write(dir.join("running.lock"), "pid=4294967295").unwrap();
+        let mut g3 = CrashGuard::startup(&dir).unwrap();
+        assert!(g3.crashed_last_time);
+        g3.dismiss_crash_banner();
+        assert!(!g3.crashed_last_time);
+        g3.clean_shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(SettingsTab::all_8().len(), 8);

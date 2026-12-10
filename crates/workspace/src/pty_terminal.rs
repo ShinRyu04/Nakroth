@@ -124,7 +124,6 @@ pub fn strip_ansi_codes(input: &str) -> String {
 
 /// Detects whether a byte buffer ends in an incomplete ANSI ESC/CSI/OSC sequence
 /// so streaming reads can carry those trailing bytes into the next chunk.
-#[cfg(test)]
 fn split_incomplete_ansi_tail(buf: &[u8]) -> (&[u8], &[u8]) {
     let search_start = buf.len().saturating_sub(64);
     let Some(rel_esc) = buf[search_start..].iter().rposition(|&b| b == 0x1B) else {
@@ -423,6 +422,100 @@ fn ansi_256_to_rgb(idx: u8) -> (u8, u8, u8) {
     (gray, gray, gray)
 }
 
+/// Tracks the kitty keyboard mode requested by the program running inside the PTY.
+/// Only disambiguation is advertised; other kitty flags are not implemented here.
+#[derive(Default)]
+struct KittyKeyboardState {
+    modes: Vec<u8>,
+    escape: bool,
+    csi: Vec<u8>,
+}
+
+impl KittyKeyboardState {
+    fn flags(&self) -> u8 {
+        self.modes.last().copied().unwrap_or(0)
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Option<String> {
+        let mut reply = String::new();
+        for &byte in chunk {
+            if !self.csi.is_empty() {
+                if byte == 0x1b {
+                    self.csi.clear();
+                    self.escape = true;
+                    continue;
+                }
+                if self.csi.len() >= 32 {
+                    self.csi.clear();
+                    continue;
+                }
+                self.csi.push(byte);
+                if (0x40..=0x7e).contains(&byte) {
+                    let body = &self.csi[2..self.csi.len() - 1];
+                    if byte == b'u' {
+                        if body == b"?" {
+                            reply.push_str(&format!("\x1b[?{}u", self.flags()));
+                        } else if let Some(value) = body.strip_prefix(b">") {
+                            if let Ok(value) = std::str::from_utf8(value).unwrap_or("").parse::<u8>() {
+                                if self.modes.len() < 32 {
+                                    self.modes.push(value & 1);
+                                }
+                            }
+                        } else if let Some(value) = body.strip_prefix(b"<") {
+                            let count = if value.is_empty() {
+                                Some(1)
+                            } else {
+                                std::str::from_utf8(value).ok().and_then(|n| n.parse::<usize>().ok())
+                            };
+                            if let Some(count) = count {
+                                self.modes.truncate(self.modes.len().saturating_sub(count));
+                            }
+                        }
+                    }
+                    self.csi.clear();
+                }
+            } else if self.escape {
+                self.escape = false;
+                if byte == b'[' {
+                    self.csi.extend_from_slice(b"\x1b[");
+                } else if byte == b'c' {
+                    self.modes.clear();
+                } else if byte == 0x1b {
+                    self.escape = true;
+                }
+            } else if byte == 0x1b {
+                self.escape = true;
+            }
+        }
+        (!reply.is_empty()).then_some(reply)
+    }
+}
+
+/// Send SGR wheel reports when requested; otherwise scroll alternate-screen TUIs with arrow keys.
+fn sgr_wheel_sequence(screen: &vt100::Screen, up: bool, col: usize, row: usize) -> Option<String> {
+    use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+    if screen.mouse_protocol_mode() != MouseProtocolMode::None {
+        if screen.mouse_protocol_encoding() == MouseProtocolEncoding::Sgr {
+            return Some(encode_sgr_mouse(if up { 64 } else { 65 }, col, row, true));
+        }
+        // Legacy X10/X11 mouse report (`CSI M Cb Cx Cy`, bytes offset by 32) for apps
+        // that enable 1000/1002 tracking without SGR (1006) — otherwise wheel is dead.
+        let cb = (if up { 64u16 } else { 65u16 }) as u8 + 32;
+        let cx = col.clamp(1, 223) as u8 + 32;
+        let cy = row.clamp(1, 223) as u8 + 32;
+        return Some(String::from_utf8_lossy(&[0x1b, b'[', b'M', cb, cx, cy]).into_owned());
+    }
+    if screen.alternate_screen() {
+        return Some(match (screen.application_cursor(), up) {
+            (true, true) => "\x1bOA",
+            (true, false) => "\x1bOB",
+            (false, true) => "\x1b[A",
+            (false, false) => "\x1b[B",
+        }.to_string());
+    }
+    None
+}
+
 /// Interactive ConPTY (Windows) / PTY (Unix) terminal session backed by `portable-pty`
 /// and a real `vt100` ANSI 256/TrueColor screen grid emulator (supports TUI apps like
 /// `claude`, `omp`, `opencode`, `vim`, `lazygit`, `htop`).
@@ -432,6 +525,7 @@ pub struct InteractivePtySession {
     child: Box<dyn Child + Send + Sync>,
     rx_raw: mpsc::Receiver<Vec<u8>>,
     parser: vt100::Parser,
+    keyboard: KittyKeyboardState,
     cols: u16,
     rows: u16,
     scrollback_limit: usize,
@@ -441,13 +535,15 @@ pub struct InteractivePtySession {
     pub osc_cwd: Option<String>,
     /// Latest OSC 52 clipboard payload emitted by TUI apps (neovim, tmux, opencode, etc.).
     pending_osc52_clipboard: Option<String>,
-    /// Holds 1..3 incomplete trailing UTF-8 bytes across PTY read boundaries so box-drawing/Unicode never corrupts.
+    /// Retains incomplete trailing UTF-8 and ANSI sequences across PTY reads.
     pending_utf8: Vec<u8>,
     /// DEC Synchronized Output Mode (`CSI ? 2026 h` .. `CSI ? 2026 l`) anti-tearing state.
     sync_update_active: bool,
     sync_started_at: Option<Instant>,
     /// Last complete atomic frame snapshot returned during an in-progress synchronized TUI redraw.
     stable_frame_cache: Vec<TerminalStyledRow>,
+    /// Original shell profile/command line the session was spawned with (e.g. `cmd /C dsh-tui --backend claude`).
+    pub launch_command: String,
 }
 
 impl InteractivePtySession {
@@ -469,6 +565,18 @@ impl InteractivePtySession {
         initial_cmd: Option<&str>,
         scrollback_len: usize,
     ) -> Result<Self> {
+        Self::spawn_with_todo_root(shell_profile, cwd, cols, rows, initial_cmd, scrollback_len, cwd)
+    }
+
+    pub fn spawn_with_todo_root(
+        shell_profile: &str,
+        cwd: &str,
+        cols: u16,
+        rows: u16,
+        initial_cmd: Option<&str>,
+        scrollback_len: usize,
+        todo_root: &str,
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let rows = rows.max(6);
         let cols = cols.max(40);
@@ -486,12 +594,17 @@ impl InteractivePtySession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Nakroth");
-        cmd.env("FORCE_COLOR", "1");
+        // dsh-TUI's documented opt-out: embedded VT hosts cannot send ConPTY INPUT_RECORD keys.
+        cmd.env("DSH_TUI_DISABLE_WIN32_INPUT_MODE", "1");
+        cmd.env("FORCE_COLOR", "3");
         cmd.env("CLICOLOR", "1");
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("LANG", "en_US.UTF-8");
 
         let cwd_trimmed = cwd.trim();
+        if !todo_root.trim().is_empty() {
+            cmd.env("NAKROTH_TODOS_PATH", agent_skills::todos::todos_path(Path::new(todo_root)).as_os_str());
+        }
         if !cwd_trimmed.is_empty() && Path::new(cwd_trimmed).is_dir() {
             cmd.cwd(cwd_trimmed);
             if !is_ssh {
@@ -555,6 +668,7 @@ impl InteractivePtySession {
             child,
             rx_raw,
             parser: vt100::Parser::new(rows, cols, clamped_sb),
+            keyboard: KittyKeyboardState::default(),
             cols,
             rows,
             scrollback_limit: clamped_sb,
@@ -567,6 +681,7 @@ impl InteractivePtySession {
             sync_update_active: false,
             sync_started_at: None,
             stable_frame_cache: Vec::new(),
+            launch_command: shell_profile.to_string(),
         })
     }
 
@@ -602,6 +717,20 @@ impl InteractivePtySession {
         self.parser.screen().application_cursor()
     }
 
+    pub fn keyboard_flags(&self) -> u8 {
+        self.keyboard.flags()
+    }
+
+    pub fn sgr_mouse_active(&self) -> bool {
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+        self.parser.screen().mouse_protocol_mode() != MouseProtocolMode::None
+            && self.parser.screen().mouse_protocol_encoding() == MouseProtocolEncoding::Sgr
+    }
+
+    pub fn wheel_sequence(&self, up: bool, col: usize, row: usize) -> Option<String> {
+        sgr_wheel_sequence(self.parser.screen(), up, col, row)
+    }
+
     /// Sends `Ctrl+C` (`\x03`) interrupt to the active PTY foreground process.
     pub fn send_ctrl_c(&mut self) {
         let _ = self.write_input("\x03");
@@ -617,9 +746,9 @@ impl InteractivePtySession {
         self.cols = cols;
         self.rows = rows;
         // Guard against vt100 0.15.2 grid.rs:125 integer-underflow panic when resizing while scrolled back.
-        self.parser.set_scrollback(0);
+        self.parser.screen_mut().set_scrollback(0);
         self.scrollback_offset = 0;
-        self.parser.set_size(rows, cols);
+        self.parser.screen_mut().set_size(rows, cols);
         if let Some(master) = self.master.as_ref() {
             let _ = master.resize(PtySize {
                 rows,
@@ -632,11 +761,11 @@ impl InteractivePtySession {
 
     pub fn set_scrollback(&mut self, offset: usize) {
         if self.parser.screen().alternate_screen() {
-            self.parser.set_scrollback(0);
+            self.parser.screen_mut().set_scrollback(0);
             self.scrollback_offset = 0;
             return;
         }
-        self.parser.set_scrollback(offset);
+        self.parser.screen_mut().set_scrollback(offset);
         self.scrollback_offset = self.parser.screen().scrollback();
     }
 
@@ -660,10 +789,14 @@ impl InteractivePtySession {
     /// `ESC[>c`, `ESC[?u`, `OSC 11;?`) so modern TUIs (`omp`, `claude`, `opencode`, `vim`)
     /// never hang or print broken capability fallback output inside ConPTY.
     fn respond_to_terminal_queries(&mut self, chunk: &[u8]) {
-        if !chunk.contains(&0x1B) {
+        let keyboard_reply = self.keyboard.feed(chunk);
+        if !chunk.contains(&0x1B) && keyboard_reply.is_none() {
             return;
         }
         let mut reply = Vec::new();
+        if let Some(response) = keyboard_reply {
+            reply.extend_from_slice(response.as_bytes());
+        }
         // DSR cursor position query: ESC [ 6 n
         if chunk.windows(4).any(|w| w == b"\x1b[6n") {
             let (r, c) = self.parser.screen().cursor_position();
@@ -680,10 +813,6 @@ impl InteractivePtySession {
         // DA2 secondary device attributes: ESC [ > c or ESC [ > 0 c
         if chunk.windows(4).any(|w| w == b"\x1b[>c") || chunk.windows(5).any(|w| w == b"\x1b[>0c") {
             reply.extend_from_slice(b"\x1b[>0;276;0c");
-        }
-        // Kitty keyboard protocol query: ESC [ ? u -> report flags=0 (standard ANSI keys)
-        if chunk.windows(4).any(|w| w == b"\x1b[?u") {
-            reply.extend_from_slice(b"\x1b[?0u");
         }
         // OSC 11 background color query: ESC ] 11 ; ?
         if chunk.windows(6).any(|w| w == b"\x1b]11;?") {
@@ -734,10 +863,47 @@ impl InteractivePtySession {
         (bytes, &[])
     }
 
+    fn process_frame_bytes(&mut self, ready: &[u8]) {
+        let (title, cwd) = crate::v113_features::parse_osc_title_and_cwd(ready);
+        if let Some(t) = title {
+            self.osc_title = Some(t);
+        }
+        if let Some(c) = cwd {
+            self.osc_cwd = Some(c);
+        }
+        if let Some(clip) = crate::workspace_ui_helpers::parse_osc52_clipboard(ready) {
+            self.pending_osc52_clipboard = Some(clip);
+        }
+        // vt100 0.15.2 does not implement CSI 3 J (Erase Saved Lines / clear scrollback).
+        // Modern inline TUIs like `omp` emit `\x1b[3J` + `\x1b[2J` on startup/redraw; without
+        // clearing scrollback here, old banners/logs persist above the live frame (double logo!).
+        let has_csi_3j = ready.windows(4).rposition(|w| w == b"\x1b[3J");
+        if let Some(pos_3j) = has_csi_3j {
+            let was_alt = self.parser.screen().alternate_screen();
+            let mut fresh = vt100::Parser::new(self.rows, self.cols, self.scrollback_limit);
+            if was_alt {
+                fresh.process(b"\x1b[?1049h");
+            }
+            let after = &ready[pos_3j + 4..];
+            if !after.is_empty() {
+                fresh.process(after);
+            }
+            self.parser = fresh;
+            self.scrollback_offset = 0;
+        } else {
+            // Plain `CSI 2 J` (clear visible screen) must NOT reset the user's scrollback
+            // position: streaming agent TUIs redraw constantly, and snapping to the bottom
+            // on every redraw makes scroll-up impossible while an agent is running.
+            self.parser.process(ready);
+        }
+        self.respond_to_terminal_queries(ready);
+    }
+
     /// Feeds all newly received PTY byte chunks into the VT100 parser and returns whether a visual
     /// frame update is ready (honoring DEC Synchronized Output `CSI ? 2026 h/l` to prevent tearing).
     pub fn poll_bytes(&mut self) -> bool {
         let mut any = false;
+        let mut completed_frame = false;
         let mut coalesced = Vec::new();
         if !self.pending_utf8.is_empty() {
             coalesced.append(&mut self.pending_utf8);
@@ -757,73 +923,36 @@ impl InteractivePtySession {
                 self.pending_utf8 = coalesced;
             }
         } else {
-            let (ready, tail) = Self::split_incomplete_utf8_tail(&coalesced);
-            if !tail.is_empty() {
-                self.pending_utf8.extend_from_slice(tail);
-            }
+            let (utf8_ready, utf8_tail) = Self::split_incomplete_utf8_tail(&coalesced);
+            let (ready, ansi_tail) = split_incomplete_ansi_tail(utf8_ready);
+            self.pending_utf8.extend_from_slice(ansi_tail);
+            self.pending_utf8.extend_from_slice(utf8_tail);
             if !ready.is_empty() {
-                // Track DEC Synchronized Output Mode (`\x1b[?2026h` begin / `\x1b[?2026l` end)
-                let last_begin = ready.windows(8).rposition(|w| w == b"\x1b[?2026h");
-                let last_end = ready.windows(8).rposition(|w| w == b"\x1b[?2026l");
-                match (last_begin, last_end) {
-                    (Some(b), Some(e)) if b > e => {
+                // Apply boundaries in stream order: END(N), BEGIN(N+1) must retain N.
+                let mut offset = 0;
+                while let Some(relative) = ready[offset..].windows(8).position(|w|
+                    w == b"\x1b[?2026h" || w == b"\x1b[?2026l") {
+                    let boundary = offset + relative;
+                    if boundary > offset {
+                        self.process_frame_bytes(&ready[offset..boundary]);
+                    }
+                    if ready[boundary + 7] == b'h' {
                         if !self.sync_update_active {
                             self.stable_frame_cache = self.build_grid_rows_now();
                             self.sync_started_at = Some(Instant::now());
                         }
                         self.sync_update_active = true;
-                    }
-                    (Some(_), None) => {
-                        if !self.sync_update_active {
-                            self.stable_frame_cache = self.build_grid_rows_now();
-                            self.sync_started_at = Some(Instant::now());
-                        }
-                        self.sync_update_active = true;
-                    }
-                    (_, Some(_)) => {
+                    } else {
                         self.sync_update_active = false;
                         self.sync_started_at = None;
                         self.stable_frame_cache.clear();
+                        completed_frame = true;
                     }
-                    (None, None) => {}
+                    offset = boundary + 8;
                 }
-
-                let (title, cwd) = crate::v113_features::parse_osc_title_and_cwd(ready);
-                if let Some(t) = title {
-                    self.osc_title = Some(t);
+                if offset < ready.len() {
+                    self.process_frame_bytes(&ready[offset..]);
                 }
-                if let Some(c) = cwd {
-                    self.osc_cwd = Some(c);
-                }
-                if let Some(clip) = crate::necoder_parity::parse_osc52_clipboard(ready) {
-                    self.pending_osc52_clipboard = Some(clip);
-                }
-                // vt100 0.15.2 does not implement CSI 3 J (Erase Saved Lines / clear scrollback).
-                // Modern inline TUIs like `omp` emit `\x1b[3J` + `\x1b[2J` on startup/redraw; without
-                // clearing scrollback here, old banners/logs persist above the live frame (double logo!).
-                let has_csi_3j = ready.windows(4).rposition(|w| w == b"\x1b[3J");
-                let has_full_clear = has_csi_3j.is_some()
-                    || ready.windows(4).any(|w| w == b"\x1b[2J")
-                    || ready.windows(6).any(|w| w == b"\x1b[H\x1b[J");
-                if let Some(pos_3j) = has_csi_3j {
-                    let was_alt = self.parser.screen().alternate_screen();
-                    let mut fresh = vt100::Parser::new(self.rows, self.cols, self.scrollback_limit);
-                    if was_alt {
-                        fresh.process(b"\x1b[?1049h");
-                    }
-                    let after = &ready[pos_3j + 4..];
-                    if !after.is_empty() {
-                        fresh.process(after);
-                    }
-                    self.parser = fresh;
-                    self.scrollback_offset = 0;
-                } else {
-                    self.parser.process(ready);
-                    if has_full_clear {
-                        self.scrollback_offset = 0;
-                    }
-                }
-                self.respond_to_terminal_queries(ready);
             }
 
             // Re-clamp vt100 scrollback after every output chunk (e.g. ESC[3J clear or alt-screen switch)
@@ -833,7 +962,7 @@ impl InteractivePtySession {
             } else {
                 self.scrollback_offset
             };
-            self.parser.set_scrollback(target);
+            self.parser.screen_mut().set_scrollback(target);
             self.scrollback_offset = self.parser.screen().scrollback();
         }
         // Failsafe timeout (55ms) so an app that emits ?2026h without ?2026l never stalls paint
@@ -854,7 +983,7 @@ impl InteractivePtySession {
                 self.running.store(false, Ordering::SeqCst);
             }
         }
-        any && !self.sync_update_active
+        completed_frame || (any && !self.sync_update_active)
     }
 
     pub fn plain_rows(&self) -> Vec<String> {
@@ -901,7 +1030,7 @@ impl InteractivePtySession {
         } else {
             self.scrollback_offset
         };
-        self.parser.set_scrollback(target);
+        self.parser.screen_mut().set_scrollback(target);
         self.scrollback_offset = self.parser.screen().scrollback();
         if self.running.load(Ordering::SeqCst) {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -1113,6 +1242,27 @@ impl Drop for InteractivePtySession {
     }
 }
 
+/// Encode a key using the terminal's negotiated kitty keyboard disambiguation mode.
+pub fn encode_terminal_keystroke_with_mode(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    app_cursor: bool,
+    keyboard_flags: u8,
+) -> Option<String> {
+    if matches!(key, "enter" | "return") && keyboard_flags & 1 != 0 {
+        let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+        return Some(if modifier > 1 {
+            format!("\x1b[13;{modifier}u")
+        } else {
+            "\r".into()
+        });
+    }
+    encode_terminal_keystroke(key, key_char, ctrl, shift, alt, app_cursor)
+}
+
 /// Encodes a GPUI keyboard event into canonical VT100 / xterm escape sequences.
 /// Supports `DECCKM` (`application_cursor`), xterm modifier codes (`Shift`=2, `Alt`=3, `Ctrl`=5,
 /// `Ctrl+Shift`=6, `Ctrl+Alt`=7, etc.), `Home`/`End`/`PageUp`/`PageDown`, `F1..F12`,
@@ -1210,7 +1360,7 @@ pub fn encode_terminal_keystroke(
     }
 
     match k {
-        "enter" | "return" => Some(if alt { "\x1b\r" } else { "\r" }.to_string()),
+        "enter" | "return" => Some(if shift || alt { "\x1b\r" } else { "\r" }.to_string()),
         "backspace" => Some(if alt { "\x1b\x7f" } else { "\x7f" }.to_string()),
         "tab" => Some(if shift { "\x1b[Z" } else { "\t" }.to_string()),
         "escape" => Some("\x1b".to_string()),
@@ -1218,11 +1368,12 @@ pub fn encode_terminal_keystroke(
         "control" | "shift" | "alt" | "platform" | "meta" | "capslock" | "numlock"
         | "scrolllock" => None,
         _ => {
-            let typed = crate::v112_features::resolve_typed_char(k, key_char, shift)?;
+            // GPUI's committed character already reflects layout and Caps Lock.
+            let typed = key_char.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))?;
             if alt {
                 Some(format!("\x1b{typed}"))
             } else {
-                Some(typed)
+                Some(typed.to_string())
             }
         }
     }
@@ -1231,6 +1382,69 @@ pub fn encode_terminal_keystroke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct FinishedChild;
+    impl portable_pty::ChildKiller for FinishedChild {
+        fn kill(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> { Box::new(Self) }
+    }
+    impl portable_pty::Child for FinishedChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> { Ok(Some(portable_pty::ExitStatus::with_exit_code(0))) }
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> { Ok(portable_pty::ExitStatus::with_exit_code(0)) }
+        fn process_id(&self) -> Option<u32> { None }
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> { None }
+    }
+
+    fn frame_session() -> (InteractivePtySession, mpsc::Sender<Vec<u8>>) {
+        let (tx, rx_raw) = mpsc::channel();
+        (InteractivePtySession {
+            master: None, writer: None, child: Box::new(FinishedChild), rx_raw,
+            parser: vt100::Parser::new(6, 40, 200), keyboard: KittyKeyboardState::default(),
+            cols: 40, rows: 6, scrollback_limit: 200, scrollback_offset: 0,
+            running: Arc::new(AtomicBool::new(false)), osc_title: None, osc_cwd: None,
+            pending_osc52_clipboard: None, pending_utf8: Vec::new(),
+            sync_update_active: false, sync_started_at: None, stable_frame_cache: Vec::new(),
+            launch_command: String::new(),
+        }, tx)
+    }
+
+    #[test]
+    fn synchronized_frame_markers_survive_every_read_split() {
+        for split in 1..8 {
+            let (mut session, tx) = frame_session();
+            tx.send(b"old".to_vec()).unwrap();
+            session.poll_bytes();
+            let old = format!("{:?}", session.render_grid_rows(false));
+            tx.send(b"\x1b[?2026h"[..split].to_vec()).unwrap();
+            session.poll_bytes();
+            let mut rest = b"\x1b[?2026h"[split..].to_vec();
+            rest.extend_from_slice(b"\rnew");
+            tx.send(rest).unwrap();
+            assert!(!session.poll_bytes(), "partial frame exposed at split {split}");
+            assert_eq!(format!("{:?}", session.render_grid_rows(false)), old);
+            tx.send(b"\x1b[?2026l"[..split].to_vec()).unwrap();
+            session.poll_bytes();
+            tx.send(b"\x1b[?2026l"[split..].to_vec()).unwrap();
+            assert!(session.poll_bytes());
+            assert!(!session.sync_update_active);
+            assert!(session.visible_text().starts_with("new"));
+        }
+    }
+
+    #[test]
+    fn synchronized_frame_preserves_latest_complete_frame_between_batches() {
+        let (mut session, tx) = frame_session();
+        tx.send(b"old\x1b[?2026h\rnew".to_vec()).unwrap();
+        session.poll_bytes();
+        tx.send(b"\x1b[?2026l\x1b[?2026h\rnext".to_vec()).unwrap();
+        assert!(session.poll_bytes(), "completed frame must trigger paint even while next is pending");
+        assert!(session.sync_update_active);
+        let stable = format!("{:?}", session.render_grid_rows(false));
+        assert!(stable.contains("new"), "latest complete frame missing: {stable}");
+        assert!(!stable.contains("next"));
+    }
 
     #[test]
     fn strips_csi_osc_and_control_ansi_sequences() {
@@ -1310,16 +1524,86 @@ mod tests {
         for i in 0..20 {
             parser.process(format!("old-banner-line-{i}\r\n").as_bytes());
         }
-        parser.set_scrollback(10);
+        parser.screen_mut().set_scrollback(10);
         assert!(parser.screen().scrollback() > 0);
         let chunk = b"stale\x1b[3J\x1b[Hfresh-omp-frame";
         let pos_3j = chunk.windows(4).rposition(|w| w == b"\x1b[3J").unwrap();
         let mut fresh = vt100::Parser::new(6, 40, 200);
         fresh.process(&chunk[pos_3j + 4..]);
-        fresh.set_scrollback(10);
+        fresh.screen_mut().set_scrollback(10);
         assert_eq!(fresh.screen().scrollback(), 0);
         assert!(fresh.screen().contents().contains("fresh-omp-frame"));
         assert!(!fresh.screen().contents().contains("old-banner"));
+    }
+
+    #[test]
+    fn scrollback_beyond_visible_rows_renders_without_panic() {
+        let mut parser = vt100::Parser::new(6, 40, 200);
+        for i in 0..20 {
+            parser.process(format!("line-{i}\r\n").as_bytes());
+        }
+        parser.screen_mut().set_scrollback(12);
+        assert_eq!(parser.screen().scrollback(), 12);
+        assert!(parser.screen().cell(0, 0).is_some());
+        assert!(!parser.screen().contents().is_empty());
+    }
+
+    #[test]
+    fn modified_enter_keeps_cli_newline_distinct_from_submit() {
+        assert_eq!(encode_terminal_keystroke("enter", None, false, false, false, false).as_deref(), Some("\r"));
+        assert_eq!(encode_terminal_keystroke("enter", None, false, true, false, false).as_deref(), Some("\x1b\r"));
+        assert_eq!(encode_terminal_keystroke("enter", None, false, false, true, false).as_deref(), Some("\x1b\r"));
+    }
+
+    #[test]
+    fn kitty_keyboard_enter_modifiers_follow_negotiated_mode() {
+        let mut mode = KittyKeyboardState::default();
+        assert_eq!(mode.feed(b"\x1b[?u"), Some("\x1b[?0u".to_string()));
+        assert_eq!(mode.feed(b"\x1b[>1u"), None);
+        assert_eq!(mode.feed(b"\x1b[?u"), Some("\x1b[?1u".to_string()));
+        assert_eq!(encode_terminal_keystroke_with_mode("enter", None, true, false, false, false, mode.flags()).as_deref(), Some("\x1b[13;5u"));
+        assert_eq!(encode_terminal_keystroke_with_mode("enter", None, false, true, false, false, mode.flags()).as_deref(), Some("\x1b[13;2u"));
+        assert_eq!(encode_terminal_keystroke_with_mode("enter", None, false, false, false, false, mode.flags()).as_deref(), Some("\r"));
+        assert_eq!(mode.feed(b"\x1b[<u"), None);
+        assert_eq!(encode_terminal_keystroke_with_mode("enter", None, true, false, false, false, mode.flags()).as_deref(), Some("\r"));
+    }
+
+    #[test]
+    fn kitty_keyboard_escape_sequences_split_across_reads() {
+        let mut mode = KittyKeyboardState::default();
+        assert_eq!(mode.feed(b"\x1b[>"), None);
+        assert_eq!(mode.feed(b"1u\x1b[?"), None);
+        assert_eq!(mode.feed(b"u"), Some("\x1b[?1u".to_string()));
+        assert_eq!(mode.feed(b"\x1b[<1u"), None);
+        assert_eq!(encode_terminal_keystroke_with_mode("enter", None, true, false, false, false, mode.flags()).as_deref(), Some("\r"));
+    }
+
+    #[test]
+    fn kitty_keyboard_reset_clears_negotiated_mode() {
+        let mut mode = KittyKeyboardState::default();
+        mode.feed(b"\x1b[>1u");
+        assert_eq!(mode.flags(), 1);
+        mode.feed(b"\x1bc");
+        assert_eq!(mode.flags(), 0);
+    }
+
+    #[test]
+    fn wheel_events_require_sgr_mouse_mode_and_use_pointer_cell() {
+        let mut parser = vt100::Parser::new(24, 80, 200);
+        parser.process(b"\x1b[?1049h");
+        assert_eq!(sgr_wheel_sequence(parser.screen(), true, 21, 7).as_deref(), Some("\x1b[A"));
+        assert_eq!(sgr_wheel_sequence(parser.screen(), false, 21, 7).as_deref(), Some("\x1b[B"));
+        parser.process(b"\x1b[?1h");
+        assert_eq!(sgr_wheel_sequence(parser.screen(), true, 21, 7).as_deref(), Some("\x1bOA"));
+        parser.process(b"\x1b[?1l");
+        parser.process(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(sgr_wheel_sequence(parser.screen(), true, 21, 7).as_deref(), Some("\x1b[<64;21;7M"));
+        assert_eq!(sgr_wheel_sequence(parser.screen(), false, 3, 2).as_deref(), Some("\x1b[<65;3;2M"));
+        parser.process(b"\x1b[?1006l");
+        // 1000 tracking is still on, so fall back to a legacy X10 wheel report (not arrows).
+        assert_eq!(sgr_wheel_sequence(parser.screen(), true, 21, 7).as_deref(), Some("\x1b[M`5'"));
+        parser.process(b"\x1b[?1000l\x1b[?1049l");
+        assert_eq!(sgr_wheel_sequence(parser.screen(), true, 21, 7), None);
     }
 
     #[test]

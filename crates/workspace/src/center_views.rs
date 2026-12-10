@@ -4927,7 +4927,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
             let char_ratio = crate::v112_features::mono_font_char_ratio(&term_font);
             let char_w = (term_sz * char_ratio).max(6.8);
             let cursor_style = ws.settings.terminal_cursor_style.to_ascii_lowercase();
-            let custom_term_bg = resolve_terminal_bg_tint(&ws.settings.terminal_bg_color, t.bg_void);
+            let custom_term_bg = resolve_terminal_bg_tint(&ws.settings.terminal_bg_color, t.bg_elevated);
             let term_wallpaper = ws.terminal_bg_image_cache.clone();
             let has_wallpaper = term_wallpaper.is_some();
             let term_wallpaper_opacity = ws.settings.terminal_bg_opacity.clamp(0.08, 0.85);
@@ -4951,8 +4951,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     } else {
                         Rgba { a: 0.0, ..custom_term_bg }
                     }
-                } else if alt_bg {
-                    gpui::rgba(0x0b0b0eff)
                 } else {
                     custom_term_bg
                 };
@@ -4963,6 +4961,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     ws.primary_term_bounds.clone()
                 };
                 let term_bounds_move = term_bounds.clone();
+                let term_bounds_scroll = term_bounds.clone();
                 let term_cols = pty_opt.map(|p| p.grid_cols()).unwrap_or(120);
                 let term_rows_count = pty_opt.map(|p| p.plain_rows().len()).unwrap_or(24);
                 let mut pane = v_flex()
@@ -4978,6 +4977,8 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     .gap(px(0.0))
                     .overflow_hidden()
                     .cursor_text()
+                    .font_family(term_font.clone())
+                    .text_size(px(term_sz))
                     .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
                         cx.stop_propagation();
                         let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
@@ -4988,11 +4989,22 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         };
                         if let Some(pty) = target_pty {
                             if pty.is_alternate_screen() {
-                                // Send SGR 1006 mouse wheel to full-screen TUIs (opencode, vim, lazygit, claude)
-                                if dy > 0.0 {
-                                    let _ = pty.write_input("\x1b[<64;10;10M");
-                                } else if dy < 0.0 {
-                                    let _ = pty.write_input("\x1b[<65;10;10M");
+                                let (row, col) = crate::workspace_ui_helpers::terminal_point_to_cell(
+                                    ev.position,
+                                    term_bounds_scroll.get(),
+                                    0.0,
+                                    0.0,
+                                    10.0,
+                                    6.0,
+                                    char_w,
+                                    row_h,
+                                    term_rows_count,
+                                    term_cols as usize,
+                                );
+                                if dy != 0.0 {
+                                    if let Some(seq) = pty.wheel_sequence(dy > 0.0, col + 1, row + 1) {
+                                        let _ = pty.write_input(&seq);
+                                    }
                                 }
                             } else {
                                 let cur = pty.scrollback();
@@ -5026,7 +5038,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 cx.notify();
                                 return;
                             }
-                            let (r, c) = crate::necoder_parity::terminal_point_to_cell(
+                            let (r, c) = crate::workspace_ui_helpers::terminal_point_to_cell(
                                 ev.position,
                                 term_bounds_move.get(),
                                 0.0,
@@ -5172,18 +5184,33 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         0.0
                     };
                     let grid_rows_len = grid_rows.len().max(1);
-                    let to_rgba = |rgb: (u8, u8, u8)| -> Rgba {
-                        Rgba {
-                            r: rgb.0 as f32 / 255.0,
-                            g: rgb.1 as f32 / 255.0,
-                            b: rgb.2 as f32 / 255.0,
-                            a: 1.0,
-                        }
+                    let grid_rows = std::sync::Arc::new(grid_rows);
+                    let paint_rows = grid_rows.clone();
+                    let paint_config = TerminalPaintConfig {
+                        cell_width: char_w,
+                        line_height: row_h,
+                        font_size: term_sz,
+                        foreground: t.text_primary,
+                        background: canvas_bg,
+                        cursor: Rgba { a: 0.92, ..t.text_primary },
+                        cursor_outline: t.text_secondary,
+                        cursor_style: cursor_style.clone(),
+                        focused: pane_focused,
+                        wallpaper: has_wallpaper,
+                        alternate_screen: alt_bg,
+                        search_hits,
+                        active_search_row,
+                        selection: sel_bounds,
+                        search_color: t.accent_secondary,
+                        active_color: palette.primary,
                     };
-                    let default_fg = t.text_primary;
-                    let default_bg = canvas_bg;
-                    let cursor_accent = Rgba { a: 0.92, ..t.text_primary };
-                    for (row_idx, row) in grid_rows.into_iter().enumerate() {
+                    pane = pane.child(gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            paint_terminal_grid(&paint_rows, bounds, &paint_config, window, cx);
+                        },
+                    ).absolute().top(px(6.0)).left(px(10.0)).right(px(10.0)).bottom(px(6.0)));
+                    for (row_idx, _) in grid_rows.iter().enumerate() {
                         let plain_line = plain_rows.get(row_idx).cloned().unwrap_or_default();
                         let plain_for_click = plain_line.clone();
                         let row_link = if !alt_bg {
@@ -5196,17 +5223,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 || plain_line.contains("ERROR")
                                 || plain_line.contains("panicked at")
                                 || plain_line.contains("Traceback"));
-                        let is_search_hit = search_hits.contains(&row_idx);
-                        let is_active_search_hit = active_search_row == Some(row_idx);
-                        let row_col_sel: Option<(usize, usize)> = sel_bounds.and_then(|((r0, c0), (r1, c1))| {
-                            if row_idx < r0 || row_idx > r1 {
-                                return None;
-                            }
-                            let line_len = plain_line.chars().count().max(1);
-                            let lo = if row_idx == r0 { c0 } else { 0 };
-                            let hi = if row_idx == r1 { c1.min(line_len) } else { line_len };
-                            Some((lo, hi.max(lo)))
-                        });
                         let tb_down = term_bounds.clone();
                         let tb_move = term_bounds.clone();
 
@@ -5216,23 +5232,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             .w_full()
                             .h(px(row_h))
                             .items_center()
-                            .when(row_col_sel.is_none() && is_active_search_hit, |d| {
-                                d.bg(Rgba { a: 0.36, ..palette.primary })
-                            })
-                            .when(row_col_sel.is_none() && !is_active_search_hit && is_search_hit, |d| {
-                                d.bg(Rgba { a: 0.18, ..t.accent_secondary })
-                            })
-                            .when_some(row_col_sel, |d, (clo, chi)| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .left(px(clo as f32 * char_w))
-                                        .w(px(((chi.saturating_sub(clo) + 1) as f32) * char_w))
-                                        .bg(Rgba { a: 0.28, ..palette.primary }),
-                                )
-                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 {
@@ -5240,7 +5239,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
                                         this.input_target = InputTarget::TerminalInput;
                                         this.terminal_split_focused = is_split;
-                                        let (_, col) = crate::necoder_parity::terminal_point_to_cell(
+                                        let (_, col) = crate::workspace_ui_helpers::terminal_point_to_cell(
                                             ev.position,
                                             tb_down.get(),
                                             pane_left_est,
@@ -5252,7 +5251,12 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             grid_rows_len,
                                             term_cols.max(1),
                                         );
-                                        if alt_bg && !ev.modifiers.shift {
+                                        let sgr_mouse_active = if is_split {
+                                            this.split_interactive_pty.as_ref()
+                                        } else {
+                                            this.interactive_pty.as_ref()
+                                        }.is_some_and(|pty| pty.sgr_mouse_active());
+                                        if alt_bg && sgr_mouse_active && !ev.modifiers.shift {
                                             // SGR 1006 Mouse Forwarding to TUI apps (vim, btop, lazygit, omp)
                                             // Hold Shift + drag to force local text selection inside TUI apps!
                                             let target_pty = if is_split {
@@ -5352,7 +5356,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                         cx.notify();
                                         return;
                                     }
-                                    let (_, col) = crate::necoder_parity::terminal_point_to_cell(
+                                    let (_, col) = crate::workspace_ui_helpers::terminal_point_to_cell(
                                         ev.position,
                                         tb_move.get(),
                                         pane_left_est,
@@ -5404,346 +5408,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     }
                                 }),
                             );
-                        if row.spans.is_empty() {
-                            line_div = line_div.child(
-                                div()
-                                    .font_family(term_font.clone())
-                                    .text_size(px(term_sz))
-                                    .line_height(px(row_h))
-                                    .child(" "),
-                            );
-                        } else {
-                            // Pro-Grade Monospace Grid Renderer:
-                            // 1) Full-height cell background quads at exact `col * char_w` (zero horizontal seams in TUI boxes!)
-                            // 2) In alt-screen TUI mode (opencode/claude/omp/vim/btop), column-anchored visible chunks prevent
-                            //    any Unicode block/Nerd Font glyph from ever drifting later columns out of alignment!
-                            // 3) In normal shell mode, single-StyledText with exact Win32-verified monospace font.
-                            let mut bg_quads: Vec<(usize, u16, Rgba)> = Vec::new();
-                            let mut cursor_col_pos: Option<usize> = None;
-
-                            // Pre-resolve every span's column, fg, bg, and cursor role
-                            struct ResolvedSpan {
-                                col_start: usize,
-                                text: String,
-                                fg: Rgba,
-                                bold: bool,
-                                italic: bool,
-                                underline: bool,
-                            }
-                            let mut resolved_spans: Vec<ResolvedSpan> = Vec::with_capacity(row.spans.len());
-                            let mut col_acc: usize = 0;
-
-                            for span in row.spans {
-                                let (mut fg, mut bg_opt) = if span.inverse {
-                                    let fg_c = span.bg_rgb.map(to_rgba).unwrap_or(default_bg);
-                                    let bg_c = span.fg_rgb.map(to_rgba).unwrap_or(default_fg);
-                                    (fg_c, Some(bg_c))
-                                } else {
-                                    let raw_bg = span.bg_rgb.and_then(|rgb| {
-                                        if has_wallpaper {
-                                            if !alt_bg && rgb.0 <= 26 && rgb.1 <= 26 && rgb.2 <= 29 {
-                                                return None;
-                                            }
-                                            if alt_bg && rgb.0 <= 14 && rgb.1 <= 14 && rgb.2 <= 16 {
-                                                return None;
-                                            }
-                                        }
-                                        Some(to_rgba(rgb))
-                                    });
-                                    (span.fg_rgb.map(to_rgba).unwrap_or(default_fg), raw_bg)
-                                };
-                                if span.dim {
-                                    fg = Rgba { a: fg.a * 0.58, ..fg };
-                                }
-                                let is_block_cur = span.is_cursor
-                                    && pane_focused
-                                    && !matches!(cursor_style.as_str(), "bar" | "line" | "underline");
-                                if is_block_cur {
-                                    bg_opt = Some(cursor_accent);
-                                    fg = default_bg;
-                                } else if span.is_cursor {
-                                    cursor_col_pos = Some(col_acc);
-                                }
-
-                                if let Some(bg) = bg_opt {
-                                    if let Some(last_bg) = bg_quads.last_mut() {
-                                        if last_bg.0 + last_bg.1 as usize == col_acc && last_bg.2 == bg {
-                                            last_bg.1 = last_bg.1.saturating_add(span.col_count);
-                                        } else {
-                                            bg_quads.push((col_acc, span.col_count, bg));
-                                        }
-                                    } else {
-                                        bg_quads.push((col_acc, span.col_count, bg));
-                                    }
-                                }
-
-                                resolved_spans.push(ResolvedSpan {
-                                    col_start: col_acc,
-                                    text: span.text,
-                                    fg,
-                                    bold: span.bold,
-                                    italic: span.italic,
-                                    underline: span.underline || row_link.is_some(),
-                                });
-                                col_acc += span.col_count as usize;
-                            }
-
-                            // 1. Paint full-height background quads with 0.5px vertical bleed (zero DPI hairline gaps!)
-                            for (bcol, bcnt, bclr) in bg_quads {
-                                if bcnt > 0 {
-                                    line_div = line_div.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(-0.5))
-                                            .h(px(row_h + 1.0))
-                                            .left(px(bcol as f32 * char_w))
-                                            .w(px((bcnt as f32 * char_w).ceil()))
-                                            .bg(bclr),
-                                    );
-                                }
-                            }
-
-                            // 1b. Paint pixel-exact Unicode Block Elements (`▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟` etc.) as geometric GPUI quads
-                            //     so TUI pixel art (`dsh-tui`, etc.) renders razor-sharp with ZERO font ascent/descent seams!
-                            let mut has_block_glyphs = false;
-                            for sp in &resolved_spans {
-                                let mut col_cursor = sp.col_start;
-                                for ch in sp.text.chars() {
-                                    let cp = ch as u32;
-                                    if (0x2580..=0x259F).contains(&cp) {
-                                        has_block_glyphs = true;
-                                        line_div = paint_terminal_block_glyph(
-                                            line_div,
-                                            ch,
-                                            col_cursor,
-                                            char_w,
-                                            row_h,
-                                            sp.fg,
-                                        );
-                                    }
-                                    col_cursor += terminal_char_display_width(ch);
-                                }
-                            }
-                            let _ = has_block_glyphs;
-
-                            // 2. Paint monospace text layer (skipping block elements already painted as crisp quads)
-                            if alt_bg {
-                                // Column-anchored TUI chunks: split on blank/space-only gaps so every UI widget,
-                                // border, badge, and ASCII art segment snaps to its exact `col * char_w` pixel grid!
-                                let mut chunk_col: Option<usize> = None;
-                                let mut chunk_text = String::new();
-                                let mut chunk_hl: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
-
-                                let flush_chunk = |line: Div,
-                                                   c_col: &mut Option<usize>,
-                                                   c_txt: &mut String,
-                                                   c_hl: &mut Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>|
-                                 -> Div {
-                                    let Some(start_col) = c_col.take() else {
-                                        c_txt.clear();
-                                        c_hl.clear();
-                                        return line;
-                                    };
-                                    if c_txt.trim().is_empty() {
-                                        c_txt.clear();
-                                        c_hl.clear();
-                                        return line;
-                                    }
-                                    let txt = std::mem::take(c_txt);
-                                    let hl = std::mem::take(c_hl);
-                                    let st = if hl.is_empty() {
-                                        gpui::StyledText::new(txt)
-                                    } else {
-                                        gpui::StyledText::new(txt).with_highlights(hl)
-                                    };
-                                    line.child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .bottom_0()
-                                            .left(px(start_col as f32 * char_w))
-                                            .h(px(row_h))
-                                            .font_family(term_font.clone())
-                                            .text_size(px(term_sz))
-                                            .line_height(px(row_h))
-                                            .whitespace_nowrap()
-                                            .text_color(default_fg)
-                                            .child(st),
-                                    )
-                                };
-
-                                for sp in resolved_spans {
-                                    // Split span on any >=2 spaces OR any block-element glyph (already quad-painted)
-                                    // so every TUI widget, badge, and text segment snaps to its exact `col * char_w` grid!
-                                    let bytes = sp.text.as_bytes();
-                                    let mut pos = 0usize;
-                                    let mut col_off = 0usize;
-                                    while pos < bytes.len() {
-                                        if let Some(ch) = sp.text[pos..].chars().next() {
-                                            if (0x2580..=0x259F).contains(&(ch as u32)) {
-                                                line_div = flush_chunk(line_div, &mut chunk_col, &mut chunk_text, &mut chunk_hl);
-                                                pos += ch.len_utf8();
-                                                col_off += terminal_char_display_width(ch);
-                                                continue;
-                                            }
-                                        }
-                                        // Count contiguous ASCII spaces at `pos`
-                                        let mut sp_len = 0usize;
-                                        while pos + sp_len < bytes.len() && bytes[pos + sp_len] == b' ' {
-                                            sp_len += 1;
-                                        }
-                                        if sp_len >= 2 {
-                                            line_div = flush_chunk(line_div, &mut chunk_col, &mut chunk_text, &mut chunk_hl);
-                                            pos += sp_len;
-                                            col_off += sp_len;
-                                            continue;
-                                        }
-                                        // Advance until next >=2 space run, block element, or end of span
-                                        let seg_start = pos;
-                                        let seg_col = sp.col_start + col_off;
-                                        let mut seg_cols = 0usize;
-                                        while pos < bytes.len() {
-                                            if bytes[pos] == b' ' && pos + 1 < bytes.len() && bytes[pos + 1] == b' ' {
-                                                break;
-                                            }
-                                            if let Some(ch) = sp.text[pos..].chars().next() {
-                                                if (0x2580..=0x259F).contains(&(ch as u32)) {
-                                                    break;
-                                                }
-                                                pos += ch.len_utf8();
-                                                seg_cols += terminal_char_display_width(ch);
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        let seg = &sp.text[seg_start..pos];
-                                        col_off += seg_cols;
-                                        if seg.is_empty() {
-                                            continue;
-                                        }
-                                        if chunk_col.is_none() {
-                                            chunk_col = Some(seg_col);
-                                        }
-                                        let start = chunk_text.len();
-                                        chunk_text.push_str(seg);
-                                        let end = chunk_text.len();
-                                        if start < end {
-                                            let mut hl = gpui::HighlightStyle {
-                                                color: Some(sp.fg.into()),
-                                                ..Default::default()
-                                            };
-                                            if sp.bold {
-                                                hl.font_weight = Some(gpui::FontWeight::BOLD);
-                                            }
-                                            if sp.italic {
-                                                hl.font_style = Some(gpui::FontStyle::Italic);
-                                            }
-                                            if sp.underline {
-                                                hl.underline = Some(gpui::UnderlineStyle {
-                                                    thickness: px(1.0),
-                                                    color: Some(sp.fg.into()),
-                                                    wavy: false,
-                                                });
-                                            }
-                                            chunk_hl.push((start..end, hl));
-                                        }
-                                    }
-                                }
-                                line_div = flush_chunk(line_div, &mut chunk_col, &mut chunk_text, &mut chunk_hl);
-                            } else {
-                                // Normal shell mode: single StyledText row with exact verified monospace font
-                                let mut row_text = String::with_capacity(128);
-                                let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> =
-                                    Vec::with_capacity(resolved_spans.len());
-                                for sp in resolved_spans {
-                                    let start = row_text.len();
-                                    for ch in sp.text.chars() {
-                                        if (0x2580..=0x259F).contains(&(ch as u32)) {
-                                            row_text.push(' ');
-                                        } else {
-                                            row_text.push(ch);
-                                        }
-                                    }
-                                    let end = row_text.len();
-                                    if start < end {
-                                        let mut hl = gpui::HighlightStyle {
-                                            color: Some(sp.fg.into()),
-                                            ..Default::default()
-                                        };
-                                        if sp.bold {
-                                            hl.font_weight = Some(gpui::FontWeight::BOLD);
-                                        }
-                                        if sp.italic {
-                                            hl.font_style = Some(gpui::FontStyle::Italic);
-                                        }
-                                        if sp.underline {
-                                            hl.underline = Some(gpui::UnderlineStyle {
-                                                thickness: px(1.0),
-                                                color: Some(sp.fg.into()),
-                                                wavy: false,
-                                            });
-                                        }
-                                        highlights.push((start..end, hl));
-                                    }
-                                }
-                                if row_text.is_empty() {
-                                    row_text.push(' ');
-                                }
-                                let styled_row = if highlights.is_empty() {
-                                    gpui::StyledText::new(row_text)
-                                } else {
-                                    gpui::StyledText::new(row_text).with_highlights(highlights)
-                                };
-                                line_div = line_div.child(
-                                    div()
-                                        .relative()
-                                        .flex_shrink_0()
-                                        .h(px(row_h))
-                                        .font_family(term_font.clone())
-                                        .text_size(px(term_sz))
-                                        .line_height(px(row_h))
-                                        .whitespace_nowrap()
-                                        .text_color(default_fg)
-                                        .child(styled_row),
-                                );
-                            }
-
-                            // 3. Crisp line / underline / unfocused-box cursor overlay aligned to exact cell column
-                            if let Some(ccol) = cursor_col_pos {
-                                let cur_x = px(ccol as f32 * char_w);
-                                if !pane_focused {
-                                    line_div = line_div.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(1.0))
-                                            .bottom(px(1.0))
-                                            .left(cur_x)
-                                            .w(px(char_w))
-                                            .border_1()
-                                            .border_color(Rgba { a: 0.55, ..t.text_secondary }),
-                                    );
-                                } else if matches!(cursor_style.as_str(), "bar" | "line") {
-                                    line_div = line_div.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(1.0))
-                                            .bottom(px(1.0))
-                                            .left(cur_x)
-                                            .w(px(2.0))
-                                            .bg(cursor_accent),
-                                    );
-                                } else if cursor_style == "underline" {
-                                    line_div = line_div.child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(1.0))
-                                            .left(cur_x)
-                                            .w(px(char_w))
-                                            .h(px(2.0))
-                                            .bg(cursor_accent),
-                                    );
-                                }
-                            }
                             if let Some(link_tgt) = row_link {
                                 let tgt_click = link_tgt.clone();
                                 line_div = line_div.child(
@@ -5813,7 +5477,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                         .child(i18n::tr("Fix with AI")),
                                 );
                             }
-                        }
                         pane = pane.child(line_div);
                     }
                     if ws.terminal_search_open && !is_split {
@@ -6038,7 +5701,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     .min_w_0()
                     .min_h_0()
                     .h_full()
-                    .child(crate::necoder_parity::RecordedBounds::new(pane, term_bounds))
+                    .child(crate::workspace_ui_helpers::RecordedBounds::new(pane, term_bounds))
             };
 
             // Nakroth-style CLI quick-launcher bar inside terminal (1-click launch claude/omp/opencode/agy/codex or restart shell)
@@ -6080,6 +5743,39 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 .child(cli_chip("opencode", "opencode", cx))
                 .child(cli_chip("agy", "agy", cx))
                 .child(cli_chip("codex", "codex", cx))
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(t.bg_elevated)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .cursor_pointer()
+                        .map(|d| {
+                            if ws.dsh_tui_model_action_available() {
+                                d.hover(|s| s.border_color(palette.primary))
+                            } else {
+                                d
+                            }
+                        })
+                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
+                        .text_size(px(10.5))
+                        .text_color(if ws.dsh_tui_model_action_available() {
+                            t.text_secondary
+                        } else {
+                            t.text_muted
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.open_dsh_tui_model_picker();
+                                cx.notify();
+                            }),
+                        )
+                        .child(i18n::tr("Choose model…")),
+                )
                 .child(
                     div()
                         .ml_auto()
@@ -7027,88 +6723,290 @@ fn terminal_char_display_width(ch: char) -> usize {
     1
 }
 
-/// Paints Unicode Block Elements (`U+2580..=U+259F`: `▀▄█▌▐░▒▓▖▗▘▙▚▛▜▝▞▟` etc.) as
-/// pixel-exact geometric GPUI quads so TUI pixel art (`dsh-tui`, etc.) renders razor-sharp.
-fn paint_terminal_block_glyph(
-    mut line: Div,
-    ch: char,
+fn terminal_geometry(ch: char) -> bool {
+    matches!(ch, '▀'..='▟' | '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '╭' | '╮' | '╰' | '╯')
+}
+
+struct TerminalPaintConfig {
+    cell_width: f32,
+    line_height: f32,
+    font_size: f32,
+    foreground: Rgba,
+    background: Rgba,
+    cursor: Rgba,
+    cursor_outline: Rgba,
+    cursor_style: String,
+    focused: bool,
+    wallpaper: bool,
+    alternate_screen: bool,
+    search_hits: std::collections::HashSet<usize>,
+    active_search_row: Option<usize>,
+    selection: Option<((usize, usize), (usize, usize))>,
+    search_color: Rgba,
+    active_color: Rgba,
+}
+
+fn terminal_cell_bounds(
+    (origin_x, origin_y): (f32, f32),
+    (cell_width, line_height): (f32, f32),
     col: usize,
-    char_w: f32,
-    row_h: f32,
-    fg: Rgba,
-) -> Div {
-    let x = col as f32 * char_w;
-    let w = char_w.ceil().max(1.0);
-    let h = row_h + 0.5;
-    let half_w = (char_w * 0.5).ceil().max(1.0);
-    let half_h = (row_h * 0.5).ceil().max(1.0);
-    let add_rect = |l: Div, rx: f32, ry: f32, rw: f32, rh: f32, clr: Rgba| -> Div {
-        l.child(
-            div()
-                .absolute()
-                .left(px(rx))
-                .top(px(ry))
-                .w(px(rw))
-                .h(px(rh))
-                .bg(clr),
-        )
+    row: usize,
+    columns: usize,
+    lines: usize,
+    scale: f32,
+) -> [i32; 4] {
+    [
+        terminal_edge(origin_x, col, cell_width, scale),
+        terminal_edge(origin_y, row, line_height, scale),
+        terminal_edge(origin_x, col + columns, cell_width, scale),
+        terminal_edge(origin_y, row + lines, line_height, scale),
+    ]
+}
+
+fn paint_terminal_grid(
+    rows: &[crate::pty_terminal::TerminalStyledRow],
+    bounds: gpui::Bounds<gpui::Pixels>,
+    config: &TerminalPaintConfig,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    let scale = window.scale_factor();
+    let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let cell = (config.cell_width, config.line_height);
+    let rgb = |(r, g, b): (u8, u8, u8)| Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: 1.0,
     };
-    match ch {
-        '▀' => line = add_rect(line, x, 0.0, w, half_h, fg),
-        '▄' => line = add_rect(line, x, row_h * 0.5, w, half_h, fg),
-        '█' => line = add_rect(line, x, -0.25, w, h, fg),
-        '▌' => line = add_rect(line, x, -0.25, half_w, h, fg),
-        '▐' => line = add_rect(line, x + char_w * 0.5, -0.25, half_w, h, fg),
-        '░' => line = add_rect(line, x, -0.25, w, h, Rgba { a: fg.a * 0.25, ..fg }),
-        '▒' => line = add_rect(line, x, -0.25, w, h, Rgba { a: fg.a * 0.50, ..fg }),
-        '▓' => line = add_rect(line, x, -0.25, w, h, Rgba { a: fg.a * 0.75, ..fg }),
-        '▁' | '▂' | '▃' | '▅' | '▆' | '▇' => {
-            let frac = match ch {
-                '▁' => 0.125,
-                '▂' => 0.25,
-                '▃' => 0.375,
-                '▅' => 0.625,
-                '▆' => 0.75,
-                _ => 0.875,
+    let font = window.text_style().font();
+    for (row, line) in rows.iter().enumerate() {
+        let mut column = 0usize;
+        for span in &line.spans {
+            let width = span.col_count as usize;
+            if width == 0 { continue; }
+            let rect = terminal_cell_bounds(origin, cell, column, row, width, 1, scale);
+            let background = if span.inverse {
+                Some(span.fg_rgb.map(rgb).unwrap_or(config.foreground))
+            } else {
+                span.bg_rgb.and_then(|color| {
+                    if config.wallpaper {
+                        let cutoff = if config.alternate_screen { (14, 14, 16) } else { (26, 26, 29) };
+                        if color.0 <= cutoff.0 && color.1 <= cutoff.1 && color.2 <= cutoff.2 {
+                            return None;
+                        }
+                    }
+                    Some(rgb(color))
+                })
             };
-            let bh = (row_h * frac).ceil().max(1.0);
-            line = add_rect(line, x, row_h - bh, w, bh + 0.25, fg);
+            if let Some(background) = background {
+                paint_terminal_rect(window, scale, rect, background);
+            }
+            column += width;
         }
-        '▔' => line = add_rect(line, x, 0.0, w, (row_h * 0.125).ceil().max(1.0), fg),
-        '▏' | '▎' | '▍' | '▋' | '▊' | '▉' => {
-            let frac = match ch {
-                '▏' => 0.125,
-                '▎' => 0.25,
-                '▍' => 0.375,
-                '▋' => 0.625,
-                '▊' => 0.75,
-                _ => 0.875,
-            };
-            line = add_rect(line, x, -0.25, (char_w * frac).ceil().max(1.0), h, fg);
-        }
-        '▕' => {
-            let bw = (char_w * 0.125).ceil().max(1.0);
-            line = add_rect(line, x + char_w - bw, -0.25, bw, h, fg);
-        }
-        '▖' | '▗' | '▘' | '▙' | '▚' | '▛' | '▜' | '▝' | '▞' | '▟' => {
-            let (tl, tr, bl, br) = match ch {
-                '▘' => (true, false, false, false),
-                '▝' => (false, true, false, false),
-                '▖' => (false, false, true, false),
-                '▗' => (false, false, false, true),
-                '▚' => (true, false, false, true),
-                '▞' => (false, true, true, false),
-                '▛' => (true, true, true, false),
-                '▜' => (true, true, false, true),
-                '▙' => (true, false, true, true),
-                _ => (false, true, true, true),
-            };
-            if tl { line = add_rect(line, x, 0.0, half_w, half_h, fg); }
-            if tr { line = add_rect(line, x + char_w * 0.5, 0.0, half_w, half_h, fg); }
-            if bl { line = add_rect(line, x, row_h * 0.5, half_w, half_h, fg); }
-            if br { line = add_rect(line, x + char_w * 0.5, row_h * 0.5, half_w, half_h, fg); }
-        }
-        _ => {}
     }
-    line
+    for (row, line) in rows.iter().enumerate() {
+        let columns = line.spans.iter().map(|s| s.col_count as usize).sum::<usize>().max(1);
+        let selection = config.selection.and_then(|((r0, c0), (r1, c1))| {
+            if row < r0 || row > r1 { return None; }
+            let lo = if row == r0 { c0 } else { 0 };
+            let hi = if row == r1 { c1.min(columns) } else { columns };
+            Some((lo, hi.max(lo)))
+        });
+        let highlight = if let Some((lo, hi)) = selection {
+            Some((lo, hi - lo + 1, Rgba { a: 0.28, ..config.active_color }))
+        } else if config.active_search_row == Some(row) {
+            Some((0, columns, Rgba { a: 0.36, ..config.active_color }))
+        } else if config.search_hits.contains(&row) {
+            Some((0, columns, Rgba { a: 0.18, ..config.search_color }))
+        } else { None };
+        if let Some((lo, width, color)) = highlight {
+            paint_terminal_rect(window, scale, terminal_cell_bounds(origin, cell, lo, row, width, 1, scale), color);
+        }
+    }
+    for (row, line) in rows.iter().enumerate() {
+        let mut column = 0usize;
+        for span in &line.spans {
+            let width = span.col_count as usize;
+            if width == 0 { continue; }
+            let rect = terminal_cell_bounds(origin, cell, column, row, width, 1, scale);
+            let block_cursor = span.is_cursor && config.focused && !matches!(config.cursor_style.as_str(), "bar" | "line" | "underline");
+            if block_cursor { paint_terminal_rect(window, scale, rect, config.cursor); }
+            let mut foreground = if block_cursor {
+                config.background
+            } else if span.inverse {
+                span.bg_rgb.map(rgb).unwrap_or(config.background)
+            } else {
+                span.fg_rgb.map(rgb).unwrap_or(config.foreground)
+            };
+            if span.dim { foreground.a *= 0.58; }
+            let mut text_font = font.clone();
+            if span.bold { text_font.weight = gpui::FontWeight::BOLD; }
+            if span.italic { text_font.style = gpui::FontStyle::Italic; }
+            let mut col = column;
+            let mut glyph = String::new();
+            let mut glyph_col = column;
+            let mut glyph_width = 0usize;
+            let flush_glyph = |glyph: &mut String, glyph_col: usize, glyph_width: usize, window: &mut gpui::Window, cx: &mut gpui::App| {
+                if glyph_width == 0 || glyph.is_empty() {
+                    glyph.clear();
+                    return;
+                }
+                let text = std::mem::take(glyph);
+                let char_rect = terminal_cell_bounds(origin, cell, glyph_col, row, glyph_width, 1, scale);
+                if let Some(ch) = text.chars().next().filter(|_| text.chars().count() == 1) {
+                    if terminal_geometry(ch) {
+                        if matches!(ch, '╭' | '╮' | '╰' | '╯') {
+                            paint_terminal_curve(window, scale, char_rect, ch, foreground);
+                        } else {
+                            terminal_glyph_rects(char_rect, ch, |rect, alpha| {
+                                paint_terminal_rect(window, scale, rect, Rgba { a: foreground.a * alpha, ..foreground });
+                            });
+                        }
+                        return;
+                    }
+                }
+                if text.trim().is_empty() {
+                    return;
+                }
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font: text_font.clone(),
+                    color: foreground.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    gpui::SharedString::from(text), px(config.font_size), &[run],
+                    Some(px(config.cell_width * glyph_width as f32)),
+                );
+                let _ = shaped.paint(
+                    gpui::point(px(char_rect[0] as f32 / scale), px(char_rect[1] as f32 / scale)),
+                    px(config.line_height), window, cx,
+                );
+            };
+            for ch in span.text.chars() {
+                let char_width = terminal_char_display_width(ch);
+                if char_width == 0 {
+                    glyph.push(ch);
+                    continue;
+                }
+                flush_glyph(&mut glyph, glyph_col, glyph_width, window, cx);
+                glyph.push(ch);
+                glyph_col = col;
+                glyph_width = char_width;
+                col += char_width;
+            }
+            flush_glyph(&mut glyph, glyph_col, glyph_width, window, cx);
+            if span.underline {
+                paint_terminal_rect(window, scale, [rect[0], rect[3] - 2, rect[2], rect[3] - 1], foreground);
+            }
+            if span.is_cursor && !block_cursor {
+                let color = if config.focused { config.cursor } else { Rgba { a: 0.55, ..config.cursor_outline } };
+                if !config.focused {
+                    for edge in [[rect[0], rect[1], rect[2], rect[1] + 1], [rect[0], rect[3] - 1, rect[2], rect[3]], [rect[0], rect[1], rect[0] + 1, rect[3]], [rect[2] - 1, rect[1], rect[2], rect[3]]] {
+                        paint_terminal_rect(window, scale, edge, color);
+                    }
+                } else if matches!(config.cursor_style.as_str(), "bar" | "line") {
+                    paint_terminal_rect(window, scale, [rect[0], rect[1], rect[0] + 2, rect[3]], color);
+                } else if config.cursor_style == "underline" {
+                    paint_terminal_rect(window, scale, [rect[0], rect[3] - 2, rect[2], rect[3]], color);
+                }
+            }
+            column += width;
+        }
+    }
+}
+fn terminal_edge(origin: f32, col: usize, step: f32, scale: f32) -> i32 {
+    ((origin + col as f32 * step) * scale).round() as i32
+}
+
+fn paint_terminal_rect(window: &mut gpui::Window, scale: f32, [l,t,r,b]: [i32; 4], color: Rgba) {
+    if l < r && t < b {
+        let p = |n: i32| px(n as f32 / scale);
+        window.paint_quad(gpui::fill(gpui::Bounds::new(gpui::point(p(l), p(t)), gpui::size(p(r-l), p(b-t))), color));
+    }
+}
+
+fn terminal_glyph_rects([l,t,r,b]: [i32; 4], ch: char, mut rect: impl FnMut([i32; 4], f32)) {
+    let x = |n: i32| l + ((r-l)*n + 4)/8;
+    let y = |n: i32| t + ((b-t)*n + 4)/8;
+    let (mx, my) = (x(4), y(4));
+    match ch {
+        '▀' => rect([l,t,r,my], 1.0),
+        '▁'..='█' => rect([l,y('█' as i32 - ch as i32),r,b], 1.0),
+        '▉'..='▏' => rect([l,t,x('▐' as i32 - ch as i32),b], 1.0),
+        '▐' => rect([mx,t,r,b], 1.0),
+        '░'..='▓' => rect([l,t,r,b], (ch as i32 - '▐' as i32) as f32 * 0.25),
+        '▔' => rect([l,t,r,y(1)], 1.0),
+        '▕' => rect([x(7),t,r,b], 1.0),
+        '▖'..='▟' => {
+            let mask = [4,8,1,13,9,7,11,2,6,14][ch as usize - '▖' as usize];
+            for (bit, quadrant) in [(1,[l,t,mx,my]), (2,[mx,t,r,my]), (4,[l,my,mx,b]), (8,[mx,my,r,b])] {
+                if mask & bit != 0 { rect(quadrant, 1.0); }
+            }
+        }
+        _ => {
+            let left = matches!(ch, '─' | '┐' | '┘' | '┤' | '┬' | '┴' | '┼');
+            let right = matches!(ch, '─' | '┌' | '└' | '├' | '┬' | '┴' | '┼');
+            let up = matches!(ch, '│' | '└' | '┘' | '├' | '┤' | '┴' | '┼');
+            let down = matches!(ch, '│' | '┌' | '┐' | '├' | '┤' | '┬' | '┼');
+            rect([if left { l } else { mx }, my, if right { r } else { mx+1 }, my+1], 1.0);
+            if up { rect([mx,t,mx+1,my], 1.0); }
+            if down { rect([mx,my+1,mx+1,b], 1.0); }
+        }
+    }
+}
+
+fn paint_terminal_curve(window: &mut gpui::Window, scale: f32, [l,t,r,b]: [i32; 4], ch: char, color: Rgba) {
+    let mx = (l + (r-l+1)/2) as f32 + 0.5;
+    let my = (t + (b-t+1)/2) as f32 + 0.5;
+    let end_x = if matches!(ch, '╭' | '╰') { r } else { l } as f32;
+    let end_y = if matches!(ch, '╭' | '╮') { b } else { t } as f32;
+    let dx = end_x - mx;
+    let dy = end_y - my;
+    let radius = dx.abs().min(dy.abs());
+    let p = |x, y| gpui::point(px(x / scale), px(y / scale));
+    let mut path = gpui::PathBuilder::stroke(px(1.0 / scale));
+    path.move_to(p(end_x, my));
+    path.line_to(p(mx + dx.signum()*radius, my));
+    path.curve_to(p(mx, my + dy.signum()*radius), p(mx, my));
+    path.line_to(p(mx, end_y));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+#[test]
+fn fractional_dpi_block_scanlines_tile_without_gaps_or_overdraw() {
+    let edge = |col| terminal_edge(13.25, col, 8.35, 1.25);
+    let (top, bottom) = (terminal_edge(3.5, 0, 18.5, 1.25), terminal_edge(3.5, 1, 18.5, 1.25));
+    let width = (edge(24)-edge(0)) as usize;
+    for glyphs in ["█", "▀▄", "▌▐", "▚▞"] {
+        let mut coverage = vec![0u8; width * (bottom-top) as usize];
+        for col in 0..24 {
+            for ch in glyphs.chars() {
+                terminal_glyph_rects([edge(col),top,edge(col+1),bottom], ch, |[l,t,r,b], _| {
+                    for y in t..b {
+                        for x in l..r {
+                            coverage[(y-top) as usize * width + (x-edge(0)) as usize] += 1;
+                        }
+                    }
+                });
+            }
+        }
+        assert!(coverage.iter().all(|&n| n == 1), "{glyphs}");
+    }
+}
+
+#[test]
+fn adjacent_terminal_grid_cells_share_device_pixel_edges() {
+    let origin = (13.25, 3.5);
+    let cell = (8.35, 18.5);
+    let first = terminal_cell_bounds(origin, cell, 0, 0, 1, 1, 1.25);
+    let next_row = terminal_cell_bounds(origin, cell, 0, 1, 1, 1, 1.25);
+    let next_column = terminal_cell_bounds(origin, cell, 1, 0, 1, 1, 1.25);
+    assert_eq!(first[3], next_row[1]);
+    assert_eq!(first[2], next_column[0]);
 }
