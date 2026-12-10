@@ -2,7 +2,7 @@
 
 # Nakroth
 
-**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.8`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
+**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.10`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
 
 **Abyssal AI Command IDE & Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI. Open source under GNU AGPL-3.0.**
 
@@ -35,9 +35,14 @@
 
 Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
 
-## In Development: `v1.1.10`
+## What's New in `v1.1.10`
 
-The next update includes terminal rendering, model selection, and PTY improvements. Downloads below remain the released `v1.1.9` packages.
+- **Fleet task continuity:** Follow-ups include the task conversation. Interrupted workers need review after restart, Conflict Radar checks the committed task branch before integration, and late events from stopped runs cannot change a newer worker's status. The Fleet layout stays the same.
+- **Shared project todos:** Agents and BYOK chat can update `.nakroth/todos.md`; pending, in-progress, blocked, and completed states persist across refreshes. Chats running in isolated directories still write to the project board.
+- **Terminal and dsh-TUI:** A single-canvas grid reduces seams between cells. Synchronized frames, scrollback, modified Enter, and TUI wheel input work more reliably. The live dsh-TUI session exposes its own **Choose model…** action.
+- **Chat and reliability:** Edit tool cards show inline diff previews. The crash guard checks whether the process holding the running lock is still alive.
+
+See the [v1.1.10 release notes](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.10) for details and all seven platform packages.
 
 ## What's New in `v1.1.9`
 
@@ -130,7 +135,7 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 ---
 
-## Download & Install (`v1.1.8`)
+## Download & Install (`v1.1.10`)
 
 ### One-Line Quick Install
 - **Windows (PowerShell)**:
@@ -146,12 +151,12 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 | Platform | Package | Install / Run |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | `Nakroth-Setup-1.1.9-x64.exe` | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
-| **Windows Portable (x64)** | `Nakroth-Windows-x64-Portable.zip` | Extract anywhere and run `nakroth.exe` |
-| **Linux — Ubuntu / Debian** | `nakroth_1.1.9_amd64.deb` | `sudo apt install ./nakroth_1.1.9_amd64.deb` |
-| **Linux — Fedora / openSUSE / RHEL** | `nakroth-1.1.9-1.x86_64.rpm` | `sudo dnf install ./nakroth-1.1.9-1.x86_64.rpm` |
-| **Linux — Universal** | `Nakroth-1.1.9-x86_64.AppImage` | `chmod +x Nakroth-1.1.9-x86_64.AppImage && ./Nakroth-1.1.9-x86_64.AppImage` |
-| **macOS (Apple Silicon M1–M4)** | `Nakroth-1.1.9-arm64.dmg` / `.pkg` | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
+| **Windows 10/11 (x64)** | [Nakroth-Setup-1.1.10-x64.exe](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-Setup-1.1.10-x64.exe) | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
+| **Windows Portable (x64)** | [Nakroth-Windows-x64-Portable.zip](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-Windows-x64-Portable.zip) | Extract anywhere and run `nakroth.exe` |
+| **Linux — Ubuntu / Debian** | [nakroth_1.1.10_amd64.deb](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/nakroth_1.1.10_amd64.deb) | `sudo apt install ./nakroth_1.1.10_amd64.deb` |
+| **Linux — Fedora / openSUSE / RHEL** | [nakroth-1.1.10-1.x86_64.rpm](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/nakroth-1.1.10-1.x86_64.rpm) | `sudo dnf install ./nakroth-1.1.10-1.x86_64.rpm` |
+| **Linux — Universal** | [Nakroth-1.1.10-x86_64.AppImage](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-1.1.10-x86_64.AppImage) | `chmod +x Nakroth-1.1.10-x86_64.AppImage && ./Nakroth-1.1.10-x86_64.AppImage` |
+| **macOS (Apple Silicon M1–M4)** | [Nakroth-1.1.10-arm64.dmg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-1.1.10-arm64.dmg) / [Nakroth-1.1.10-arm64.pkg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-1.1.10-arm64.pkg) | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
 
 Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every release.
 
@@ -184,7 +189,11 @@ On Linux, install Vulkan/Wayland/X11 build libraries first — see [CONTRIBUTING
 
 ## Bahasa Indonesia
 
-**Nakroth `v1.1.8`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
+**Nakroth `v1.1.10`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
+
+Rilis ini memperbaiki kelanjutan tugas Fleet setelah restart, menyimpan status Todo bersama di proyek, merapikan tampilan dan input terminal, serta menambah pratinjau diff di chat. [Catatan rilis v1.1.10](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.10) memuat rincian lengkapnya.
+
+Fitur dari rilis sebelumnya:
 
 - **AI Chat Copy, Drag-Select, Tipografi Bersih & Kartu Tool Ringkas**: Drag-select lintas pesan (`Ctrl+C` / `Esc`), tombol Copy 1-klik di setiap bubble User/AI, font `12px` dengan jarak baris `1.5x`, auto-fold prompt panjang, pratinjau gambar inline + lightbox zoom, kartu tool 1-baris (`10.5px`) + thumbnail PNG Computer Use, dan auto-scroll composer AI.
 - **Terminal Seleksi Akurat, OSC 52 & Navigasi `Ctrl+F`**: Hit-test sel presisi tinggi, drag lintas baris, copy cerdas `Ctrl+C` / klik kanan, override `Shift+drag` di aplikasi TUI, sinkronisasi clipboard OSC 52, serta navigasi hasil `Ctrl+F` (`Enter` / `Shift+Enter`).
@@ -196,7 +205,11 @@ On Linux, install Vulkan/Wayland/X11 build libraries first — see [CONTRIBUTING
 
 ## 中文 (Mandarin)
 
-**Nakroth `v1.1.8`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
+**Nakroth `v1.1.10`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
+
+本次更新改善了舰队任务在重启后的续接与合并检查、项目共享待办状态、终端绘制和输入，并在聊天中显示编辑差异预览。详情见 [v1.1.10 发布说明](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.10)。
+
+此前版本的功能：
 
 - **AI 对话自由复制、跨块拖选与紧凑工具卡片**：支持跨消息拖拽选择 (`Ctrl+C` / `Esc`)、用户与 AI 气泡一键复制、清晰 `12px` 排版与长提示自动折叠、内联图片预览与放大查看、单行 `10.5px` 工具调用卡片 + Computer Use 缩略图，以及输入框自动跟随滚动。
 - **高精度终端选择、OSC 52 与 `Ctrl+F` 导航**：基于真实绘制边界的单元格命中检测、跨行拖选、智能 `Ctrl+C` / 右键复制、TUI 内 `Shift+drag` 覆盖、OSC 52 剪贴板同步与 `Ctrl+F` 匹配项跳转。
