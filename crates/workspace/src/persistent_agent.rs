@@ -3376,6 +3376,8 @@ pub struct FleetWorkerRunner {
     tx: mpsc::Sender<FleetWorkerEvent>,
     rx: mpsc::Receiver<FleetWorkerEvent>,
     workers: HashMap<String, (Arc<Mutex<Option<Child>>>, Option<ProcessTreeGuard>)>,
+    active_runs: HashMap<String, String>,
+    next_run_id: u64,
 }
 
 impl FleetWorkerRunner {
@@ -3385,6 +3387,8 @@ impl FleetWorkerRunner {
             tx,
             rx,
             workers: HashMap::new(),
+            active_runs: HashMap::new(),
+            next_run_id: 0,
         }
     }
 
@@ -3411,9 +3415,11 @@ impl FleetWorkerRunner {
         model: Option<&str>,
         extra_env: &[(String, String)],
     ) {
-        if self.workers.contains_key(&task_id) {
-            self.kill_worker(&task_id);
-        }
+        self.kill_worker(&task_id);
+        self.next_run_id = self.next_run_id.wrapping_add(1);
+        let original_task_id = task_id;
+        let task_id = format!("{}::run-{}", original_task_id, self.next_run_id);
+        self.active_runs.insert(original_task_id.clone(), task_id.clone());
 
         let mut cmd = build_cli_command(&bin_path);
         for (k, v) in extra_env {
@@ -3536,7 +3542,7 @@ impl FleetWorkerRunner {
         let stderr = child.stderr.take();
         let child_handle = Arc::new(Mutex::new(Some(child)));
         self.workers
-            .insert(task_id.clone(), (Arc::clone(&child_handle), tree_guard));
+            .insert(original_task_id, (Arc::clone(&child_handle), tree_guard));
 
         let tx_out = self.tx.clone();
         let id_out = task_id.clone();
@@ -3600,9 +3606,22 @@ impl FleetWorkerRunner {
 
     pub fn poll(&mut self) -> Vec<FleetWorkerEvent> {
         let mut events = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            if let FleetWorkerEvent::Finished { ref task_id, .. } = ev {
-                self.workers.remove(task_id);
+        while let Ok(mut ev) = self.rx.try_recv() {
+            let (task_id, finished) = match &mut ev {
+                FleetWorkerEvent::OutputLine { task_id, .. } => (task_id, false),
+                FleetWorkerEvent::Finished { task_id, .. } => (task_id, true),
+            };
+            let Some((original_id, _)) = task_id.rsplit_once("::run-") else {
+                continue;
+            };
+            if self.active_runs.get(original_id).map(String::as_str) != Some(task_id.as_str()) {
+                continue;
+            }
+            let original_id = original_id.to_string();
+            *task_id = original_id.clone();
+            if finished {
+                self.active_runs.remove(&original_id);
+                self.workers.remove(&original_id);
             }
             events.push(ev);
         }
@@ -3620,9 +3639,11 @@ impl FleetWorkerRunner {
         cwd: String,
         prompt: String,
     ) {
-        if self.workers.contains_key(&task_id) {
-            self.kill_worker(&task_id);
-        }
+        self.kill_worker(&task_id);
+        self.next_run_id = self.next_run_id.wrapping_add(1);
+        let original_task_id = task_id;
+        let task_id = format!("{}::run-{}", original_task_id, self.next_run_id);
+        self.active_runs.insert(original_task_id, task_id.clone());
         let tx = self.tx.clone();
         thread::spawn(move || {
             let base = base_url.trim().trim_end_matches('/');
@@ -3756,6 +3777,7 @@ impl FleetWorkerRunner {
     }
 
     pub fn kill_worker(&mut self, task_id: &str) {
+        self.active_runs.remove(task_id);
         if let Some((handle, tree_guard)) = self.workers.remove(task_id) {
             drop(tree_guard);
             if let Ok(mut guard) = handle.lock() {
@@ -3780,6 +3802,31 @@ impl Drop for FleetWorkerRunner {
         for id in ids {
             self.kill_worker(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod fleet_runner_tests {
+    use super::{FleetWorkerEvent, FleetWorkerRunner};
+
+    #[test]
+    fn ignores_events_from_replaced_or_stopped_runs() {
+        let mut runner = FleetWorkerRunner::new();
+        runner.active_runs.insert("task".into(), "task::run-2".into());
+        runner.tx.send(FleetWorkerEvent::Finished {
+            task_id: "task::run-1".into(), exit_code: -1,
+        }).unwrap();
+        runner.tx.send(FleetWorkerEvent::OutputLine {
+            task_id: "task::run-2".into(), line: "current".into(),
+        }).unwrap();
+        assert_eq!(runner.poll(), vec![FleetWorkerEvent::OutputLine {
+            task_id: "task".into(), line: "current".into(),
+        }]);
+        runner.kill_worker("task");
+        runner.tx.send(FleetWorkerEvent::Finished {
+            task_id: "task::run-2".into(), exit_code: 0,
+        }).unwrap();
+        assert!(runner.poll().is_empty());
     }
 }
 

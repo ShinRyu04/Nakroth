@@ -1186,6 +1186,10 @@ Here is the parallel plan:
         std::fs::write(wt1.worktree_path.join("feature_a.txt"), "hello\nworld\n").unwrap();
         let diff = git_ops::worktree_diff_summary(&wt1.worktree_path, "main");
         assert_eq!(diff.lines_added, 2);
+        let dirty_integration = git_ops::safe_integrate_task(&repo, "main", &wt1.branch_name, "Feature Alpha", Some(&wt1.worktree_path));
+        assert!(dirty_integration.unwrap_err().contains("uncommitted"));
+        assert!(wt1.worktree_path.join("feature_a.txt").is_file());
+        assert_eq!(git_ops::worktree_diff_summary(&wt1.worktree_path, "main").lines_added, 2);
         assert!(git_ops::commit_worktree_changes_if_dirty(&wt1.worktree_path, "add feature_a").unwrap());
         assert_eq!(
             git_ops::check_conflict_radar(&repo, "main", &wt1.branch_name),

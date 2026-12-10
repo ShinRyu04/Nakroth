@@ -52,6 +52,32 @@ User directive:\n{user_goal}"
     )
 }
 
+fn recovered_task_phase(phase: TaskPhase) -> TaskPhase {
+    match phase {
+        TaskPhase::Working | TaskPhase::Integrating => TaskPhase::Blocked,
+        TaskPhase::MergeReady => TaskPhase::ReviewReady,
+        other => other,
+    }
+}
+
+fn task_followup_prompt(task: &fleet_core::FleetTaskNode, message: &str) -> String {
+    let mut history = Vec::new();
+    let mut remaining = 12_000usize;
+    for entry in task.chat_log.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let text = entry.text.chars().take(remaining).collect::<String>();
+        remaining = remaining.saturating_sub(text.chars().count());
+        history.push(format!("{}: {}", entry.role, text));
+    }
+    history.reverse();
+    format!(
+        "[Fleet Task `{}` · branch `{}` · worktree `{}`]\nPrevious task conversation:\n{}\n\nFollow-up instruction from user:\n{}\nCommit your task changes on this branch before requesting review; do not commit unrelated changes.",
+        task.title, task.branch_name, task.worktree_path.display(), history.join("\n"), message
+    )
+}
+
 impl NakrothRootWindow {
     /// Persists the complete Fleet state & proposals into the SQLite ledger (`fleet_task_spaces` + `fleet_captain_proposals`).
     pub fn persist_fleet_ledger(&self) {
@@ -88,11 +114,16 @@ impl NakrothRootWindow {
                 if !self.git_branch.is_empty() {
                     restored.integration_branch = self.git_branch.clone();
                 }
-                // Any task that was `Working` or `Integrating` before a restart cannot still have a live child process.
+                // A restarted process has no live worker or valid prior merge review.
                 for t in &mut restored.tasks {
-                    if matches!(t.phase, TaskPhase::Working | TaskPhase::Integrating) {
-                        t.phase = TaskPhase::ReviewReady;
-                        t.status = fleet_core::WorkerStatus::Done;
+                    let old_phase = t.phase;
+                    t.phase = recovered_task_phase(old_phase);
+                    if t.phase == TaskPhase::Blocked && t.phase != old_phase {
+                        t.status = fleet_core::WorkerStatus::Waiting;
+                        t.error_message = Some("Worker interrupted by restart — resume to continue.".into());
+                    }
+                    if old_phase == TaskPhase::MergeReady {
+                        t.radar = RadarStatus::Unchecked;
                     }
                 }
                 self.fleet = restored;
@@ -213,6 +244,7 @@ impl NakrothRootWindow {
             prompt.trim().to_string()
         };
 
+        let effective_prompt = format!("{effective_prompt}\n\nCommit your task changes on this branch before requesting review; do not commit unrelated changes.");
         if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
             t.prompt = effective_prompt.clone();
             t.agent_key = agent_key.to_string();
@@ -442,23 +474,11 @@ impl NakrothRootWindow {
             return;
         };
 
-        // If the task worktree has uncommitted edits, commit them on the task branch first
-        // ONLY if requested or keep merge-tree checking committed changes; note: committing on the
-        // isolated task branch never touches main, and ensures merge-tree inspects real agent edits!
-        if wt_path != repo_root && wt_path.is_dir() {
-            if let Err(err) = git_ops::commit_worktree_changes_if_dirty(
-                &wt_path,
-                &format!("fleet({task_branch}): snapshot for radar"),
-            ) {
-                self.fleet.push_task_chat(
-                    task_id,
-                    "system",
-                    format!("Snapshot commit skipped before Conflict Radar: {err}"),
-                );
-            }
-        }
-
-        let res = git_ops::check_conflict_radar(&repo_root, &integration_branch, &task_branch);
+        let res = match git_ops::task_worktree_has_uncommitted_changes(&wt_path) {
+            Ok(false) => git_ops::check_conflict_radar(&repo_root, &integration_branch, &task_branch),
+            Ok(true) => git_ops::RadarResult::Unavailable("Task worktree has uncommitted changes. Commit task changes before review.".into()),
+            Err(err) => git_ops::RadarResult::Unavailable(err),
+        };
         let (new_radar, summary_msg, promote_merge_ready) = match res {
             git_ops::RadarResult::Clean => (
                 RadarStatus::Clean,
@@ -523,6 +543,13 @@ impl NakrothRootWindow {
             return Err(format!("Task `{task_id}` not found"));
         };
 
+        if !matches!(self.fleet.tasks.iter().find(|t| t.id == task_id).map(|t| t.phase), Some(TaskPhase::ReviewReady | TaskPhase::MergeReady)) {
+            return Err("Task must finish work before integration.".into());
+        }
+        self.run_fleet_conflict_radar(task_id);
+        if !matches!(self.fleet.tasks.iter().find(|t| t.id == task_id), Some(t) if t.phase == TaskPhase::MergeReady && t.radar == RadarStatus::Clean) {
+            return Err("Conflict Radar has not cleared this task for integration.".into());
+        }
         self.fleet.set_task_phase(task_id, TaskPhase::Integrating);
         let outcome = git_ops::safe_integrate_task(
             &repo_root,
@@ -589,7 +616,11 @@ impl NakrothRootWindow {
         if msg.is_empty() {
             return;
         }
-        let Some((agent_key, wt_path, branch_name, title)) = self
+        if self.fleet.tasks.iter().any(|t| t.id == task_id && t.phase == TaskPhase::Working) {
+            self.fleet.push_task_chat(task_id, "system", "Wait for this worker to finish or pause it before sending a follow-up.".into());
+            return;
+        }
+        let Some((agent_key, wt_path, title, wrapped)) = self
             .fleet
             .tasks
             .iter()
@@ -602,8 +633,8 @@ impl NakrothRootWindow {
                         t.agent_key.clone()
                     },
                     t.worktree_path.clone(),
-                    t.branch_name.clone(),
                     t.title.clone(),
+                    task_followup_prompt(t, msg),
                 )
             })
         else {
@@ -611,10 +642,6 @@ impl NakrothRootWindow {
         };
 
         self.fleet.push_task_chat(task_id, "user", msg.to_string());
-        let wrapped = format!(
-            "[Fleet Task `{title}` · branch `{branch_name}` · worktree `{}`]\nFollow-up instruction from user:\n{msg}",
-            wt_path.display()
-        );
         self.launch_real_fleet_worker_in_worktree(
             task_id.to_string(),
             &agent_key,
@@ -646,7 +673,7 @@ impl NakrothRootWindow {
         self.fleet.set_task_phase(task_id, TaskPhase::ChangesRequested);
         let prompt = format!(
             "Conflict Radar reported merge conflicts against `{integration_branch}` in: {conflict_list}. \
-Rebase or merge `{integration_branch}` into this task branch cleanly, resolve all conflicts without losing functionality, and verify the build/tests pass."
+Rebase or merge `{integration_branch}` into this task branch cleanly, resolve all conflicts without losing functionality, verify the build/tests pass, and commit your task changes before review."
         );
         self.send_fleet_task_followup(task_id, &prompt);
     }
@@ -1049,5 +1076,31 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
                 &format!("Captain proposed {row_count} task(s) for `{goal}` — click Approve to spawn"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fleet_behavior_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_worker_needs_review_before_integration() {
+        assert_eq!(recovered_task_phase(TaskPhase::Working), TaskPhase::Blocked);
+        assert_eq!(recovered_task_phase(TaskPhase::Integrating), TaskPhase::Blocked);
+        assert_eq!(recovered_task_phase(TaskPhase::MergeReady), TaskPhase::ReviewReady);
+        assert_eq!(recovered_task_phase(TaskPhase::Integrated), TaskPhase::Integrated);
+    }
+
+    #[test]
+    fn followup_carries_prior_task_conversation() {
+        let mut fleet = fleet_core::FleetState::new("project", "main");
+        let id = fleet.spawn_task("Implement search", "task/search", PathBuf::from("search-wt"),
+            acp_client::AgentProviderKind::CodexCli, None);
+        fleet.push_task_chat(&id, "user", "Build search indexing".into());
+        fleet.push_task_chat(&id, "agent", "Indexed documents; query is unfinished".into());
+        let prompt = task_followup_prompt(&fleet.tasks[0], "Finish query");
+        assert!(prompt.contains("Build search indexing"));
+        assert!(prompt.contains("Indexed documents; query is unfinished"));
+        assert!(prompt.contains("Finish query"));
     }
 }

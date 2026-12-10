@@ -599,8 +599,20 @@ pub fn list_worktree_files_detailed(worktree_path: &Path, limit: usize) -> Vec<(
 /// 1. Refuses if `repo_root` is not currently on `integration_branch`.
 /// 2. Refuses if `integration_branch` has staged changes in the index.
 /// 3. Refuses if `integration_branch` has unstaged dirty files overlapping with `task_branch`.
-/// 4. Auto-commits dirty edits inside `task_worktree` (if provided) so agent edits actually land.
+/// 4. Rejects uncommitted task edits so the reviewed branch is exactly what gets merged.
 /// 5. Auto-runs `git merge --abort` on any merge failure so `main` is never left half-merged.
+pub fn task_worktree_has_uncommitted_changes(wt: &Path) -> Result<bool, String> {
+    if !wt.is_dir() {
+        return Err(format!("Task worktree is missing: {}", wt.display()));
+    }
+    let status = hidden_git(wt).args(["status", "--porcelain"]).output()
+        .map_err(|e| format!("Could not inspect task worktree: {e}"))?;
+    if !status.status.success() {
+        return Err("Could not inspect task worktree status".to_string());
+    }
+    Ok(!status.stdout.is_empty())
+}
+
 pub fn safe_integrate_task(
     repo_root: &Path,
     integration_branch: &str,
@@ -621,11 +633,10 @@ pub fn safe_integrate_task(
         ));
     }
 
-    // 2. Auto-commit uncommitted agent edits inside the isolated task worktree (never touches main!)
+    // Review and merge the same committed branch; leave worktree edits untouched.
     if let Some(wt) = task_worktree {
-        if wt != repo_root && wt.is_dir() {
-            let msg = format!("fleet({task_branch}): {task_title}");
-            let _ = commit_worktree_changes_if_dirty(wt, &msg)?;
+        if task_worktree_has_uncommitted_changes(wt)? {
+            return Err("Task worktree has uncommitted changes. Commit and review them before integrating.".to_string());
         }
     }
 
@@ -688,13 +699,13 @@ pub fn safe_integrate_task(
     }
 
     // 5. Run read-only Conflict Radar before touching integration branch
-    if let RadarResult::Conflicts(files) =
-        check_conflict_radar(repo_root, integration_branch, task_branch)
-    {
-        return Err(format!(
+    match check_conflict_radar(repo_root, integration_branch, task_branch) {
+        RadarResult::Clean => {}
+        RadarResult::Conflicts(files) => return Err(format!(
             "Conflict Radar detected conflicts in: {}. Ask the task agent to rebase/resolve first.",
             files.join(", ")
-        ));
+        )),
+        RadarResult::Unavailable(reason) => return Err(format!("Conflict Radar unavailable: {reason}")),
     }
 
     // 6. Execute `git merge --no-ff` with guaranteed `git merge --abort` on failure

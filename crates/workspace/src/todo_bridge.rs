@@ -13,6 +13,10 @@ fn status_after_agent_snapshot(refreshed: TodoStatus, incoming: &str) -> TodoSta
     }
 }
 
+pub(super) fn write_native_todos(root: &Path, items: &[(String, String)]) -> anyhow::Result<()> {
+    todos::sync_agent_statuses_scoped(root, "agent", items)
+}
+
 impl NakrothRootWindow {
     pub fn refresh_shared_todos(&mut self, force: bool) -> bool {
         if !force && self.todo_project == self.project_path
@@ -29,10 +33,7 @@ impl NakrothRootWindow {
                     let previous = if switched { None } else {
                         self.todo_board.items.iter().find(|item| item.title == row.text && item.description == row.section)
                     };
-                    let status = if row.done { TodoStatus::Completed } else {
-                        previous.filter(|item| matches!(item.status, TodoStatus::InProgress | TodoStatus::Blocked))
-                            .map(|item| item.status).unwrap_or(TodoStatus::Pending)
-                    };
+                    let status = row.status;
                     items.push(TodoBoardItem {
                         id: format!("line:{}", row.line), title: row.text,
                         description: row.section, status,
@@ -87,9 +88,9 @@ impl NakrothRootWindow {
 
     pub fn import_agent_todos(&mut self, root: &str, source: &str, items: &[acp_client::AgentTodoItem]) {
         let updates: Vec<_> = items.iter().filter(|item| !item.content.trim().is_empty())
-            .map(|item| (item.content.clone(), matches!(item.status.as_str(), "completed" | "done")))
+            .map(|item| (item.content.clone(), item.status.clone()))
             .collect();
-        if let Err(error) = todos::sync_agent_items_scoped(Path::new(root), source, &updates) {
+        if let Err(error) = todos::sync_agent_statuses_scoped(Path::new(root), source, &updates) {
             self.todo_error = format!("Todos: {error:#}");
             return;
         }
@@ -138,6 +139,19 @@ impl NakrothRootWindow {
 mod tests {
     use super::status_after_agent_snapshot;
     use agent_skills::{todos, TodoStatus};
+
+    #[test]
+    fn native_todos_write_to_project_even_with_isolated_execution_dir() {
+        let project = std::env::temp_dir().join(format!("nakroth-project-todos-{}", std::process::id()));
+        let isolated = project.join("isolated-chat");
+        std::fs::create_dir_all(&isolated).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(project.clone());
+        super::write_native_todos(&project, &[("first task".into(), "in_progress".into())]).unwrap();
+        assert_eq!(todos::read_todos(&project).unwrap()[0].status, TodoStatus::InProgress);
+        assert!(!todos::todos_path(&isolated).exists());
+    }
 
     #[test]
     fn stale_agent_snapshot_keeps_file_and_display_completed() {

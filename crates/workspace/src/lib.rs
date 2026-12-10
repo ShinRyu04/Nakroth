@@ -6821,6 +6821,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         for fev in self.fleet_worker_runner.poll() {
+            let event_task_id = match &fev {
+                persistent_agent::FleetWorkerEvent::OutputLine { task_id, .. }
+                | persistent_agent::FleetWorkerEvent::Finished { task_id, .. } => task_id,
+            };
+            if !self.fleet.tasks.iter().any(|t| t.id == *event_task_id && t.phase == fleet_core::TaskPhase::Working) {
+                continue;
+            }
             changed = true;
             match fev {
                 persistent_agent::FleetWorkerEvent::OutputLine { task_id, line } => {
@@ -14677,6 +14684,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 let bg_prompt = prompt_text.clone();
                 let bg_model = raw_model.clone();
                 let bg_conn = conn.clone();
+                let bg_todo_root = PathBuf::from(&self.project_path);
                 let bg_cwd = chat_isolated_cwd
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(&self.project_path));
@@ -14845,8 +14853,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             other => other,
                         };
                         if matches!(name, "todo_write" | "todo_add" | "update_steps" | "update_plan" | "todowrite") {
-                            let root = bg_cwd.clone();
-                            let mut pairs: Vec<(String, bool)> = Vec::new();
+                            let root = bg_todo_root.clone();
+                            let mut pairs: Vec<(String, String)> = Vec::new();
                             let arr = args
                                 .get("todos")
                                 .or_else(|| args.get("items"))
@@ -14865,13 +14873,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if content.is_empty() {
                                     continue;
                                 }
-                                let done = it
+                                let status = it
                                     .get("status")
                                     .and_then(|v| v.as_str())
-                                    .map(|s| matches!(s.to_ascii_lowercase().as_str(), "completed" | "done" | "complete"))
-                                    .or_else(|| it.get("completed").and_then(|v| v.as_bool()))
-                                    .unwrap_or(false);
-                                pairs.push((content.to_string(), done));
+                                    .map(str::to_ascii_lowercase)
+                                    .or_else(|| it.get("completed").and_then(|v| v.as_bool()).map(|done| if done { "completed" } else { "pending" }.to_string()))
+                                    .unwrap_or_else(|| "pending".into());
+                                pairs.push((content.to_string(), status));
                             }
                             if pairs.is_empty() {
                                 let single = args
@@ -14883,19 +14891,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     .trim();
                                 if !single.is_empty() {
                                     for line in single.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                                        pairs.push((line.to_string(), false));
+                                        pairs.push((line.to_string(), "pending".into()));
                                     }
                                 }
                             }
                             if pairs.is_empty() {
                                 return ("todo_write: nothing to add".into(), "error: empty todo list".into(), None, true, None);
                             }
-                            return match agent_skills::todos::sync_agent_items_scoped(&root, "agent", &pairs) {
+                            return match todo_bridge::write_native_todos(&root, &pairs) {
                                 Ok(()) => {
-                                    let done = pairs.iter().filter(|(_, d)| *d).count();
+                                    let done = pairs.iter().filter(|(_, status)| matches!(status.as_str(), "completed" | "done" | "complete")).count();
                                     (
                                         format!("Updated shared todos ({} items, {} done)", pairs.len(), done),
-                                        pairs.iter().map(|(c, d)| format!("[{}] {c}", if *d { 'x' } else { ' ' })).collect::<Vec<_>>().join("\n"),
+                                        pairs.iter().map(|(c, status)| format!("[{status}] {c}")).collect::<Vec<_>>().join("\n"),
                                         Some(agent_skills::todos::todos_path(&root)),
                                         false,
                                         None,

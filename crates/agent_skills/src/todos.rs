@@ -3,6 +3,7 @@
 // Parsing, checkbox toggling and section insertion retain the reference's
 // line-oriented design; storage uses local std::fs instead of its Host API.
 use anyhow::{Context, Result, ensure};
+use crate::TodoStatus;
 use std::{
     fs,
     io::ErrorKind,
@@ -15,6 +16,7 @@ pub struct TodoItem {
     pub line: usize,
     pub text: String,
     pub done: bool,
+    pub status: TodoStatus,
     pub section: Option<String>,
 }
 
@@ -58,10 +60,21 @@ pub fn parse_todos(text: &str) -> Vec<TodoItem> {
             "x" | "X" => true,
             _ => continue,
         };
+        let body = body.trim();
+        let (text, status) = if done {
+            (body, TodoStatus::Completed)
+        } else if let Some(text) = body.strip_suffix("<!-- nakroth:in_progress -->") {
+            (text.trim_end(), TodoStatus::InProgress)
+        } else if let Some(text) = body.strip_suffix("<!-- nakroth:blocked -->") {
+            (text.trim_end(), TodoStatus::Blocked)
+        } else {
+            (body, TodoStatus::Pending)
+        };
         items.push(TodoItem {
             line,
-            text: body.trim().to_string(),
+            text: text.to_string(),
             done,
+            status,
             section: section.clone(),
         });
     }
@@ -82,6 +95,10 @@ pub fn toggle_todo_line(text: &str, line: usize) -> Option<(String, bool)> {
         if item.done { " " } else { "x" },
         &target[end..]
     );
+    let new_line = if !item.done {
+        new_line.trim_end_matches(" <!-- nakroth:in_progress -->")
+            .trim_end_matches(" <!-- nakroth:blocked -->").to_string()
+    } else { new_line };
     lines[line] = &new_line;
     Some((lines.join("\n"), !item.done))
 }
@@ -320,6 +337,40 @@ pub fn sync_agent_items_scoped(root: &Path, source: &str, items: &[(String, bool
     Ok(())
 }
 
+pub fn sync_agent_statuses_scoped(root: &Path, source: &str, items: &[(String, String)]) -> Result<()> {
+    let pairs: Vec<_> = items.iter().map(|(title, status)| {
+        (title.clone(), matches!(status.as_str(), "completed" | "done" | "complete"))
+    }).collect();
+    for (_, status) in items {
+        ensure!(matches!(status.as_str(), "pending" | "in_progress" | "running" | "active" | "blocked" | "completed" | "done" | "complete"), "Unknown task status: {status}");
+    }
+    sync_agent_items_scoped(root, source, &pairs)?;
+    let section = format!("Agent: {}", source.replace(['\r', '\n'], " ").trim());
+    let original = read_text(root)?;
+    let mut lines: Vec<String> = original.lines().map(|line| line.trim_end_matches('\r').to_string()).collect();
+    for (title, status) in items {
+        let Some(row) = parse_todos(&lines.join("\n")).into_iter().find(|row| {
+            row.text == title.trim() && row.section.as_deref() == Some(section.as_str())
+        }) else { continue };
+        if row.done { continue; }
+        let marker = match status.as_str() {
+            "in_progress" | "running" | "active" => " <!-- nakroth:in_progress -->",
+            "blocked" => " <!-- nakroth:blocked -->",
+            _ => "",
+        };
+        let line = &mut lines[row.line];
+        for suffix in [" <!-- nakroth:in_progress -->", " <!-- nakroth:blocked -->"] {
+            if let Some(text) = line.strip_suffix(suffix) { *line = text.to_string(); break; }
+        }
+        line.push_str(marker);
+    }
+    let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut updated = lines.join(newline);
+    if original.ends_with('\n') { updated.push_str(newline); }
+    if updated != original { write_text(root, &updated)?; }
+    Ok(())
+}
+
 pub fn instructions(root: &Path) -> String {
     format!(
         "Shared task board: {}\nUse the todo_write tool with the full checklist to add or update tasks; it writes this board for you and works in read-only chat mode. Do not read or edit .nakroth/todos.md directly. Use status pending, in_progress, or completed. Preserve unrelated tasks, headings and prose; only mark items completed when the work is done.\n",
@@ -341,6 +392,7 @@ mod tests {
                 line: 1,
                 text: "done".into(),
                 done: true,
+                status: crate::TodoStatus::Completed,
                 section: Some("Today".into())
             }
         );
@@ -471,6 +523,22 @@ mod tests {
                 .unwrap()
                 .all(|entry| entry.unwrap().file_name() == "todos.md")
         );
+    }
+
+    #[test]
+    fn agent_status_survives_read_and_pending_transition() {
+        let root = TestRoot::new();
+        sync_agent_statuses_scoped(&root.0, "right-agent", &[("build task".into(), "in_progress".into())]).unwrap();
+        let running = read_todos(&root.0).unwrap();
+        assert_eq!(running[0].text, "build task");
+        assert_eq!(running[0].status, crate::TodoStatus::InProgress);
+        sync_agent_statuses_scoped(&root.0, "right-agent", &[("build task".into(), "pending".into())]).unwrap();
+        assert_eq!(read_todos(&root.0).unwrap()[0].status, crate::TodoStatus::Pending);
+        sync_agent_statuses_scoped(&root.0, "right-agent", &[("build task".into(), "blocked".into())]).unwrap();
+        assert_eq!(read_todos(&root.0).unwrap()[0].status, crate::TodoStatus::Blocked);
+        sync_agent_statuses_scoped(&root.0, "right-agent", &[("build task".into(), "completed".into())]).unwrap();
+        sync_agent_statuses_scoped(&root.0, "right-agent", &[("build task".into(), "pending".into())]).unwrap();
+        assert_eq!(read_todos(&root.0).unwrap()[0].status, crate::TodoStatus::Completed);
     }
 
     #[test]
