@@ -3753,6 +3753,10 @@ impl FleetWorkerRunner {
                     match child.wait_with_output() {
                         Ok(out) => {
                             let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+                            let api_error = serde_json::from_str::<serde_json::Value>(&raw)
+                                .ok()
+                                .and_then(|v| v.get("error").cloned())
+                                .is_some();
                             let text = serde_json::from_str::<serde_json::Value>(&raw)
                                 .ok()
                                 .and_then(|v| {
@@ -3789,10 +3793,6 @@ impl FleetWorkerRunner {
                                     line: line.to_string(),
                                 });
                             }
-                            let api_error = serde_json::from_str::<serde_json::Value>(&raw)
-                                .ok()
-                                .and_then(|v| v.get("error").cloned())
-                                .is_some();
                             let code = if out.status.success() && !api_error && !text.trim().is_empty() {
                                 0
                             } else {

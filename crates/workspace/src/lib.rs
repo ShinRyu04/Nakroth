@@ -14678,8 +14678,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 })
                                 .unwrap_or_else(|| "Response completed".to_string());
                                 ws.notify_ai_turn_result(saw_error, &thread_title, &last_snippet);
+                            } else if in_chat {
+                                if let Some(slot) =
+                                    ws.chat_threads.get_mut(ws.active_chat_thread_idx)
+                                {
+                                    *slot = ws.active_chat_thread.clone();
+                                }
                             } else {
-                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
+                                ws.sync_active_thread_to_pool();
                             }
                             cx.notify();
                         });
