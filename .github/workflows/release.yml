@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.10)"
+        description: "Release version (e.g. 1.1.11)"
         required: false
-        default: "1.1.10"
+        default: "1.1.11"
       target_os:
         description: "Which OS to build (all, windows, linux, macos)"
         required: false
@@ -119,10 +119,38 @@ jobs:
           RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
           VERSION="${RELEASE_VERSION#v}"
-          python3 scripts/stage-release.py --assets release-assets --version "$VERSION"
+          python3 - "$VERSION" <<'PY'
+          import pathlib, sys, tomllib
+          actual = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version']
+          if actual != sys.argv[1]:
+              sys.exit(f'Cargo version {actual} differs from release version {sys.argv[1]}')
+          PY
+          python3 scripts/stage-release.py --assets release-assets --version "$VERSION" --repo "$GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@v4
         with:
           name: nakroth-release-11-files
           path: release-assets/*
           if-no-files-found: error
           retention-days: 30
+
+  publish-release:
+    name: Publish verified 1.1.11 update
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v1.1.11'
+    needs: stage-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nakroth-release-11-files
+          path: release-assets
+      - name: Publish release with latest.json and SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --verify-tag --latest \
+            --title "Nakroth $GITHUB_REF_NAME" \
+            --notes-file docs/releases/v1.1.11.md

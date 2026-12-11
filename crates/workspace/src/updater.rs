@@ -7,15 +7,12 @@ use std::path::{Path, PathBuf};
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/ShinRyu04/Nakroth/releases/latest/download/latest.json";
 
-pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.8 (AI Chat Copy & Typography, Flat Tool Calls, Inline Images, Composer Auto-Scroll & Exact Terminal Selection)
+pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.11
 > [!IMPORTANT]
-> Welcome to **NAKROTH v1.1.8 — Judgment's Blade for AI Agents** (Native Rust GPUI).
+> Release details: agent queue and `/compact` continuity, edit activity, Update Center, and terminal input fixes. Runtime validation of the latest changes remains open.
 
-::: Chat Copy & Drag-Select (`Ctrl+C`) | Flat Tool Calls + Computer Use Thumbnails | Composer Auto-Scroll | Exact Bounds Terminal Selection, OSC 52 & `Ctrl+F`
-- `[AI Chat Copy, Typography, Auto-Fold & Inline Images]` Added cross-block drag-select (`Ctrl+C` / `Esc`) across User & AI messages + 1-click `Copy` buttons on every User and AI bubble; crisp `12px` default chat typography with `1.5x` line-height, subtle left accent bar (no bright outline), auto-fold for long User prompts, and inline `![alt](path|url)` / `<img>` image rendering with click-to-zoom lightbox
-- `[Flat Compact Tool Calls & Computer Use Thumbnails]` Redesigned tool rows to flat `10.5-11px` single-line layout (no heavy stacked boxes), clean grouped summary, 1-click Copy tool output, and inline clickable `180x112` PNG screenshot thumbnails for Computer Use tool cards
-- `[AI Composer Auto-Scroll]` Wired tracked `ScrollHandle` on `#ai-composer-input-scroll` so typing, pasting, or pressing `Shift+Enter` in long multi-line prompts automatically scrolls down to follow the cursor
-- `[Exact Terminal Selection, Copy, OSC 52 & Ctrl+F]` Replaced estimated `pane_left_est` with real painted bounds cell hit-testing, smooth pane-level multi-row drag selection, smart `Ctrl+C` / right-click copy, `Shift+drag` override inside TUI apps, OSC 52 clipboard sync, `Ctrl+F` Next/Prev match counter (`Enter` / `Shift+Enter` + `▲`/`▼`), and complete child-process cleanup on quit
+::: Update Center | Prompt queue per project and thread | BYOK and Fleet file tools | Terminal input
+- The updater keeps the same `latest.json` platform keys and SHA-256 package verification used by earlier versions.
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +62,34 @@ pub struct AvailableUpdate {
 pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogEntry> {
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
+        (
+            "v1.1.11",
+            "2026-12-11",
+            "Update Center, project-scoped prompt queue and /compact handoff, edit tool activity, Fleet BYOK file tools, and terminal input fixes.",
+            vec![
+                "Update Center opens as an editor tab from the topbar, Settings, or update notification.",
+                "Queued prompts retain their project, thread, and attachments; /compact carries a local summary into the next worker session.",
+                "Native BYOK tool loops include Anthropic, Gemini, and Responses; Fleet file tools stay inside the task worktree.",
+                "Caps Lock, Ctrl+Shift, and terminal wheel input have targeted fixes; runtime validation is still open.",
+            ],
+        ),
+        (
+            "v1.1.10",
+            "",
+            "Fleet task continuity, shared project todos, terminal rendering and input fixes, and edit previews.",
+            vec![
+                "Fleet follow-ups preserve recent task context and review the committed branch before integration.",
+                "Project todo states persist in .nakroth/todos.md across refreshes.",
+            ],
+        ),
+        (
+            "v1.1.9",
+            "",
+            "CLI session continuity, terminal input improvements, right-side AI chat fixes, and inline diff review.",
+            vec![
+                "Threads retain CLI session continuity and active shortcut discovery.",
+            ],
+        ),
         (
             "v1.1.8",
             "2026-12-02",

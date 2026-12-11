@@ -3,6 +3,7 @@ name: Static Review (No Compile)
 on:
   push:
     branches:
+      - main
       - v1.1.9-public
   workflow_dispatch:
 

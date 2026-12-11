@@ -1,6 +1,6 @@
 param(
     [switch]$SkipBuild,
-    [string]$Version = "1.1.10"
+    [string]$Version = "1.1.11"
 )
 
 $ErrorActionPreference = "Stop"

@@ -2,7 +2,7 @@
 
 # Nakroth
 
-**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.10`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
+**English** · [Bahasa Indonesia](#bahasa-indonesia) · [中文 (Mandarin)](#中文-mandarin) · [Website](https://shinryu04.github.io/Nakroth/) · [Download Latest (`v1.1.11`)](https://github.com/ShinRyu04/Nakroth/releases/latest) · [Contribute](CONTRIBUTING.md) · [Issues](https://github.com/ShinRyu04/Nakroth/issues)
 
 **Abyssal AI Command IDE & Multi-Agent Cockpit — built 100% from scratch in Pure Rust and GPUI. Open source under GNU AGPL-3.0.**
 
@@ -34,6 +34,15 @@
 ---
 
 Nakroth connects natively to every AI coding CLI you already use (**Claude Code**, **Google Antigravity (`agy`)**, **Oh My Pi (`omp`)**, **OpenCode**, **Codex CLI**, **Gemini CLI**, **Pi**, **GitHub Copilot**, and **BYOK API / Ollama**) via persistent bidirectional workers — inside a single fast native binary with **zero Electron or Chromium overhead**.
+
+## What's New in `v1.1.11`
+
+- **Update Center:** Open the release view in an editor tab from the topbar, Settings, or update notification, with more room for release notes and the existing update actions.
+- **Agent continuity:** Queue prompts and attachments stay with their original project and thread; `/compact` creates a local handoff for a new CLI or BYOK session.
+- **Tool activity:** Available edit patches appear in AI transcript cards. Native BYOK tool calls support additional provider formats, and Fleet BYOK workers can use bounded file tools inside their task worktrees.
+- **Terminal input:** Caps Lock, Ctrl+Shift combinations, and wheel scrolling have targeted fixes.
+
+See the [v1.1.11 release notes](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.11) for details and validation limits.
 
 ## What's New in `v1.1.10`
 
@@ -135,7 +144,7 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 ---
 
-## Download & Install (`v1.1.10`)
+## Download & Install (`v1.1.11`)
 
 ### One-Line Quick Install
 - **Windows (PowerShell)**:
@@ -151,12 +160,12 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 | Platform | Package | Install / Run |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | [Nakroth-Setup-1.1.10-x64.exe](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-Setup-1.1.10-x64.exe) | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
-| **Windows Portable (x64)** | [Nakroth-Windows-x64-Portable.zip](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-Windows-x64-Portable.zip) | Extract anywhere and run `nakroth.exe` |
-| **Linux — Ubuntu / Debian** | [nakroth_1.1.10_amd64.deb](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/nakroth_1.1.10_amd64.deb) | `sudo apt install ./nakroth_1.1.10_amd64.deb` |
-| **Linux — Fedora / openSUSE / RHEL** | [nakroth-1.1.10-1.x86_64.rpm](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/nakroth-1.1.10-1.x86_64.rpm) | `sudo dnf install ./nakroth-1.1.10-1.x86_64.rpm` |
-| **Linux — Universal** | [Nakroth-1.1.10-x86_64.AppImage](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-1.1.10-x86_64.AppImage) | `chmod +x Nakroth-1.1.10-x86_64.AppImage && ./Nakroth-1.1.10-x86_64.AppImage` |
-| **macOS (Apple Silicon M1–M4)** | [Nakroth-1.1.10-arm64.dmg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-1.1.10-arm64.dmg) / [Nakroth-1.1.10-arm64.pkg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.10/Nakroth-1.1.10-arm64.pkg) | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
+| **Windows 10/11 (x64)** | [Nakroth-Setup-1.1.11-x64.exe](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/Nakroth-Setup-1.1.11-x64.exe) | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
+| **Windows Portable (x64)** | [Nakroth-Windows-x64-Portable.zip](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/Nakroth-Windows-x64-Portable.zip) | Extract anywhere and run `nakroth.exe` |
+| **Linux — Ubuntu / Debian** | [nakroth_1.1.11_amd64.deb](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/nakroth_1.1.11_amd64.deb) | `sudo apt install ./nakroth_1.1.11_amd64.deb` |
+| **Linux — Fedora / openSUSE / RHEL** | [nakroth-1.1.11-1.x86_64.rpm](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/nakroth-1.1.11-1.x86_64.rpm) | `sudo dnf install ./nakroth-1.1.11-1.x86_64.rpm` |
+| **Linux — Universal** | [Nakroth-1.1.11-x86_64.AppImage](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/Nakroth-1.1.11-x86_64.AppImage) | `chmod +x Nakroth-1.1.11-x86_64.AppImage && ./Nakroth-1.1.11-x86_64.AppImage` |
+| **macOS (Apple Silicon M1–M4)** | [Nakroth-1.1.11-arm64.dmg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/Nakroth-1.1.11-arm64.dmg) / [Nakroth-1.1.11-arm64.pkg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.11/Nakroth-1.1.11-arm64.pkg) | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
 
 Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every release.
 
@@ -189,9 +198,9 @@ On Linux, install Vulkan/Wayland/X11 build libraries first — see [CONTRIBUTING
 
 ## Bahasa Indonesia
 
-**Nakroth `v1.1.10`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
+**Nakroth `v1.1.11`** adalah IDE AI-first dan kokpit multi-agen open-source (**GNU AGPL-3.0**) yang dibangun 100% murni dengan **Rust + GPUI** (tanpa Electron/Chromium) untuk Windows, Linux, dan macOS.
 
-Rilis ini memperbaiki kelanjutan tugas Fleet setelah restart, menyimpan status Todo bersama di proyek, merapikan tampilan dan input terminal, serta menambah pratinjau diff di chat. [Catatan rilis v1.1.10](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.10) memuat rincian lengkapnya.
+Rilis ini memperbaiki antrian prompt per proyek dan thread, menambah tampilan Update Center sebagai tab editor, menghubungkan aktivitas edit AI, serta merapikan input terminal. [Catatan rilis v1.1.11](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.11) memuat rincian dan batas verifikasinya.
 
 Fitur dari rilis sebelumnya:
 
@@ -205,9 +214,9 @@ Fitur dari rilis sebelumnya:
 
 ## 中文 (Mandarin)
 
-**Nakroth `v1.1.10`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
+**Nakroth `v1.1.11`** 是一款基于 **GNU AGPL-3.0** 开源协议、使用 **纯 Rust + GPUI** 从零构建的原生 AI 指挥中心 IDE 与多智能体工作台（零 Electron / Chromium 占用），全面支持 Windows、Linux 和 macOS。
 
-本次更新改善了舰队任务在重启后的续接与合并检查、项目共享待办状态、终端绘制和输入，并在聊天中显示编辑差异预览。详情见 [v1.1.10 发布说明](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.10)。
+本次更新改善了按项目与会话保存的提示队列、新的编辑器标签页更新中心、AI 编辑活动显示以及终端输入。详情与验证限制见 [v1.1.11 发布说明](https://github.com/ShinRyu04/Nakroth/releases/tag/v1.1.11)。
 
 此前版本的功能：
 
