@@ -384,6 +384,7 @@ impl NakrothRootWindow {
                 conn.api_format,
                 cwd_str,
                 final_prompt,
+                worktree_path.is_dir(),
             );
         } else {
             let msg = format!(

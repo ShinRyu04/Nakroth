@@ -3377,6 +3377,7 @@ pub struct FleetWorkerRunner {
     rx: mpsc::Receiver<FleetWorkerEvent>,
     workers: HashMap<String, (Arc<Mutex<Option<Child>>>, Option<ProcessTreeGuard>)>,
     active_runs: HashMap<String, String>,
+    byok_cancels: HashMap<String, Arc<AtomicBool>>,
     next_run_id: u64,
 }
 
@@ -3388,6 +3389,7 @@ impl FleetWorkerRunner {
             rx,
             workers: HashMap::new(),
             active_runs: HashMap::new(),
+            byok_cancels: HashMap::new(),
             next_run_id: 0,
         }
     }
@@ -3621,6 +3623,7 @@ impl FleetWorkerRunner {
             *task_id = original_id.clone();
             if finished {
                 self.active_runs.remove(&original_id);
+                self.byok_cancels.remove(&original_id);
                 self.workers.remove(&original_id);
             }
             events.push(ev);
@@ -3638,13 +3641,24 @@ impl FleetWorkerRunner {
         api_format: String,
         cwd: String,
         prompt: String,
+        allow_tools: bool,
     ) {
         self.kill_worker(&task_id);
         self.next_run_id = self.next_run_id.wrapping_add(1);
         let original_task_id = task_id;
         let task_id = format!("{}::run-{}", original_task_id, self.next_run_id);
-        self.active_runs.insert(original_task_id, task_id.clone());
+        self.active_runs.insert(original_task_id.clone(), task_id.clone());
         let tx = self.tx.clone();
+        if allow_tools {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.byok_cancels.insert(original_task_id.clone(), cancelled.clone());
+            thread::spawn(move || {
+                let exit_code = run_fleet_native_byok(&tx, &task_id, &base_url, &api_key,
+                    &model, &api_format, &cwd, &prompt, &cancelled);
+                let _ = tx.send(FleetWorkerEvent::Finished { task_id, exit_code });
+            });
+            return;
+        }
         thread::spawn(move || {
             let base = base_url.trim().trim_end_matches('/');
             let fmt = api_format.to_ascii_lowercase();
@@ -3795,6 +3809,9 @@ impl FleetWorkerRunner {
 
     pub fn kill_worker(&mut self, task_id: &str) {
         self.active_runs.remove(task_id);
+        if let Some(cancelled) = self.byok_cancels.remove(task_id) {
+            cancelled.store(true, Ordering::SeqCst);
+        }
         if let Some((handle, tree_guard)) = self.workers.remove(task_id) {
             drop(tree_guard);
             if let Ok(mut guard) = handle.lock() {
@@ -3807,6 +3824,242 @@ impl FleetWorkerRunner {
     }
 }
 
+// Native Fleet tool calls run only for a verified, existing task worktree.
+// The shared BYOK file helpers enforce containment again for every file operation.
+fn run_fleet_native_byok(
+    tx: &mpsc::Sender<FleetWorkerEvent>, task_id: &str, base_url: &str, api_key: &str,
+    model: &str, api_format: &str, cwd: &str, prompt: &str, cancelled: &AtomicBool,
+) -> i32 {
+    let emit = |line: String| {
+        let _ = tx.send(FleetWorkerEvent::OutputLine { task_id: task_id.to_string(), line });
+    };
+    let root = Path::new(cwd);
+    if !root.is_dir() {
+        emit("[fleet-byok] isolated worktree is unavailable".into());
+        return -1;
+    }
+    let base = base_url.trim().trim_end_matches('/');
+    let fmt = api_format.to_ascii_lowercase();
+    let anthropic = fmt.contains("anthropic");
+    let gemini = fmt.contains("gemini");
+    let responses = fmt.contains("responses");
+    let endpoint = if anthropic {
+        if base.ends_with("/messages") { base.to_string() }
+        else if base.ends_with("/v1") { format!("{base}/messages") }
+        else { format!("{base}/v1/messages") }
+    } else if gemini { format!("{base}/models/{model}:generateContent") }
+    else if responses {
+        if base.ends_with("/responses") { base.to_string() }
+        else { format!("{base}/responses") }
+    } else {
+        if base.ends_with("/chat/completions") { base.to_string() }
+        else { format!("{base}/chat/completions") }
+    };
+    let declarations = vec![
+        serde_json::json!({"name":"read_file","description":"Read a file inside the task worktree.",
+            "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}),
+        serde_json::json!({"name":"list_dir","description":"List a directory inside the task worktree.",
+            "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}),
+        serde_json::json!({"name":"grep_search","description":"Search text inside the task worktree.",
+            "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}),
+        serde_json::json!({"name":"edit_file","description":"Replace exact text in a worktree file.",
+            "parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}),
+        serde_json::json!({"name":"write_file","description":"Write a file inside the task worktree.",
+            "parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}),
+    ];
+    let openai_tools: Vec<_> = declarations.iter().map(|d|
+        serde_json::json!({"type":"function","function":d})).collect();
+    let anthropic_tools: Vec<_> = declarations.iter().map(|d|
+        serde_json::json!({"name":d["name"],"description":d["description"],"input_schema":d["parameters"]})).collect();
+    let responses_tools: Vec<_> = declarations.iter().map(|d|
+        serde_json::json!({"type":"function","name":d["name"],"description":d["description"],"parameters":d["parameters"]})).collect();
+    let mut openai_messages = vec![
+        serde_json::json!({"role":"system","content":format!("You are a Nakroth Fleet worker in isolated task worktree `{cwd}`. Use tools for file operations; report the completed work concisely.")}),
+        serde_json::json!({"role":"user","content":prompt}),
+    ];
+    let mut anthropic_messages = vec![serde_json::json!({"role":"user","content":prompt})];
+    let mut gemini_contents = vec![serde_json::json!({"role":"user","parts":[{"text":prompt}]})];
+    let mut responses_input = vec![serde_json::json!({"role":"user","content":prompt})];
+    for step in 0..8 {
+        if cancelled.load(Ordering::SeqCst) { return -1; }
+        let payload = if anthropic {
+            serde_json::json!({"model":model,"max_tokens":4096,
+                "system":format!("You are a Fleet worker inside isolated task worktree `{cwd}`. Use the offered tools for file operations."),
+                "messages":anthropic_messages,"tools":anthropic_tools})
+        } else if gemini {
+            serde_json::json!({"system_instruction":{"parts":[{"text":format!("You are a Fleet worker inside isolated task worktree `{cwd}`. Use the offered tools for file operations.")}]},
+                "contents":gemini_contents,"tools":[{"functionDeclarations":declarations}]})
+        } else if responses {
+            serde_json::json!({"model":model,"instructions":format!("You are a Fleet worker inside isolated task worktree `{cwd}`. Use the offered tools for file operations."),
+                "input":responses_input,"tools":responses_tools})
+        } else {
+            serde_json::json!({"model":model,"messages":openai_messages,"tools":openai_tools})
+        };
+        let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+        cmd.args(["-sS","--fail","--connect-timeout","20","--max-time","180",
+            "-H","Content-Type: application/json"]);
+        if anthropic { cmd.args(["-H","anthropic-version: 2023-06-01"]); }
+        if !api_key.trim().is_empty() {
+            let header = if anthropic { format!("x-api-key: {}", api_key.trim()) }
+                else if gemini { format!("x-goog-api-key: {}", api_key.trim()) }
+                else { format!("Authorization: Bearer {}", api_key.trim()) };
+            cmd.args(["-H", &header]);
+        }
+        cmd.args(["--data-binary","@-",&endpoint])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)] { cmd.creation_flags(CREATE_NO_WINDOW); }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => { emit(format!("[fleet-byok] request could not start: {e}")); return -1; }
+        };
+        let _guard = ProcessTreeGuard::attach(&child);
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(payload.to_string().as_bytes()) {
+                emit(format!("[fleet-byok] request could not be sent: {e}"));
+                let _ = child.kill(); let _ = child.wait(); return -1;
+            }
+        }
+        let out = match child.wait_with_output() {
+            Ok(out) => out,
+            Err(e) => { emit(format!("[fleet-byok] request failed: {e}")); return -1; }
+        };
+        let raw = String::from_utf8_lossy(&out.stdout);
+        if cancelled.load(Ordering::SeqCst) { return -1; }
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            emit(format!("[fleet-byok] HTTP request failed: {}", if err.trim().is_empty() { raw.trim() } else { err.trim() }));
+            return -1;
+        }
+        let val: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => { emit(format!("[fleet-byok] invalid provider response: {e}")); return -1; }
+        };
+        if let Some(err) = val.get("error") {
+            emit(format!("[fleet-byok] provider error: {}", err.get("message").and_then(|v| v.as_str()).unwrap_or("unknown error")));
+            return -1;
+        }
+        let mut text = String::new();
+        let mut calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        if anthropic {
+            if let Some(blocks) = val.get("content").and_then(|v| v.as_array()) {
+                for block in blocks {
+                    if let Some(s) = block.get("text").and_then(|v| v.as_str()) { text.push_str(s); }
+                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        if let (Some(id),Some(name)) = (block.get("id").and_then(|v| v.as_str()),block.get("name").and_then(|v| v.as_str())) {
+                            calls.push((id.into(),name.into(),block.get("input").cloned().unwrap_or_default()));
+                        }
+                    }
+                }
+                if !calls.is_empty() { anthropic_messages.push(serde_json::json!({"role":"assistant","content":blocks})); }
+            }
+        } else if gemini {
+            if let Some(parts) = val.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
+                for (i,part) in parts.iter().enumerate() {
+                    if part.get("thought").and_then(|v| v.as_bool()) != Some(true) {
+                        if let Some(s) = part.get("text").and_then(|v| v.as_str()) { text.push_str(s); }
+                    }
+                    if let Some(call) = part.get("functionCall") {
+                        if let Some(name) = call.get("name").and_then(|v| v.as_str()) {
+                            calls.push((format!("gemini-{step}-{i}"),name.into(),call.get("args").cloned().unwrap_or_default()));
+                        }
+                    }
+                }
+                if !calls.is_empty() {
+                    if let Some(content) = val.pointer("/candidates/0/content") { gemini_contents.push(content.clone()); }
+                }
+            }
+        } else if responses {
+            let mut assistant_items = Vec::new();
+            if let Some(items) = val.get("output").and_then(|v| v.as_array()) {
+                for item in items {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                        if let (Some(id),Some(name)) = (item.get("call_id").and_then(|v| v.as_str()),item.get("name").and_then(|v| v.as_str())) {
+                            let args = item.get("arguments").and_then(|v| v.as_str())
+                                .and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                            calls.push((id.into(),name.into(),args));
+                        }
+                    }
+                    if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
+                        for part in parts {
+                            if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                                if let Some(s) = part.get("text").and_then(|v| v.as_str()) { text.push_str(s); }
+                            }
+                        }
+                    }
+                    if matches!(item.get("type").and_then(|v| v.as_str()),Some("message" | "function_call")) {
+                        assistant_items.push(item.clone());
+                    }
+                }
+                if !calls.is_empty() { responses_input.extend(assistant_items); }
+            }
+        } else if let Some(message) = val.pointer("/choices/0/message") {
+            if let Some(s) = message.get("content").and_then(|v| v.as_str()) { text.push_str(s); }
+            if let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+                for call in tool_calls {
+                    if let (Some(id),Some(name)) = (call.get("id").and_then(|v| v.as_str()),call.pointer("/function/name").and_then(|v| v.as_str())) {
+                        let args = call.pointer("/function/arguments").and_then(|v| v.as_str())
+                            .and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                        calls.push((id.into(),name.into(),args));
+                    }
+                }
+                if !calls.is_empty() { openai_messages.push(message.clone()); }
+            }
+        }
+        let visible: String = text.chars().take(12_000).collect();
+        for line in visible.lines() { emit(line.to_string()); }
+        if text.chars().count() > 12_000 { emit("[fleet-byok] response display truncated".into()); }
+        if calls.is_empty() {
+            if text.trim().is_empty() { emit("[fleet-byok] provider returned no text or tool calls".into()); return -1; }
+            return 0;
+        }
+        if calls.len() > 8 || step == 7 {
+            emit("[fleet-byok] tool call limit reached".into()); return -1;
+        }
+        let mut anthropic_results = Vec::new();
+        let mut gemini_results = Vec::new();
+        for (id,name,args) in calls {
+            if cancelled.load(Ordering::SeqCst) { return -1; }
+            let result = execute_fleet_native_tool(&name, &args, root);
+            emit(format!("[tool {}] {}", name, result.summary));
+            let output: String = result.output.chars().take(4_000).collect();
+            let is_error = output.starts_with("error:");
+            if anthropic {
+                anthropic_results.push(serde_json::json!({"type":"tool_result","tool_use_id":id,"content":output,"is_error":is_error}));
+            } else if gemini {
+                gemini_results.push(serde_json::json!({"functionResponse":{"name":name,"response":{"result":output,"is_error":is_error}}}));
+            } else if responses {
+                responses_input.push(serde_json::json!({"type":"function_call_output","call_id":id,"output":output}));
+            } else {
+                openai_messages.push(serde_json::json!({"role":"tool","tool_call_id":id,"content":output}));
+            }
+        }
+        if anthropic { anthropic_messages.push(serde_json::json!({"role":"user","content":anthropic_results})); }
+        if gemini { gemini_contents.push(serde_json::json!({"role":"user","parts":gemini_results})); }
+    }
+    -1
+}
+
+fn execute_fleet_native_tool(name: &str, args: &serde_json::Value, root: &Path) -> ByokToolResult {
+    let mut attrs = HashMap::new();
+    for key in ["path", "old_text", "new_text"] {
+        if let Some(value) = args.get(key).and_then(|v| v.as_str()) {
+            attrs.insert(key.to_string(), value.to_string());
+        }
+    }
+    let body = args.get("content").or_else(|| args.get("query"))
+        .and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let call = ParsedToolCall { name: name.to_string(), attrs, body };
+    match name {
+        "read_file" => execute_byok_read_file(&call, root),
+        "list_dir" => execute_byok_list_dir(&call, root),
+        "grep_search" => execute_byok_grep_search(&call, root),
+        "edit_file" => execute_byok_edit_file(&call, root),
+        "write_file" => execute_byok_write_file(&call, root),
+        _ => ByokToolResult { tool_name: name.into(), summary: "Unsupported Fleet tool".into(),
+            output: "error: unsupported Fleet tool".into(), added_todos: Vec::new() },
+    }
+}
+
 impl Default for FleetWorkerRunner {
     fn default() -> Self {
         Self::new()
@@ -3815,6 +4068,9 @@ impl Default for FleetWorkerRunner {
 
 impl Drop for FleetWorkerRunner {
     fn drop(&mut self) {
+        for cancelled in self.byok_cancels.values() {
+            cancelled.store(true, Ordering::SeqCst);
+        }
         let ids: Vec<String> = self.workers.keys().cloned().collect();
         for id in ids {
             self.kill_worker(&id);
