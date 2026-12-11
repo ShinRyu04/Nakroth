@@ -3682,6 +3682,18 @@ impl FleetWorkerRunner {
                     "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
                 });
                 (u, b.to_string())
+            } else if fmt.contains("responses") {
+                let u = if base.ends_with("/responses") {
+                    base.to_string()
+                } else {
+                    format!("{base}/responses")
+                };
+                let b = serde_json::json!({
+                    "model": model,
+                    "instructions": format!("You are a Nakroth Fleet worker operating inside isolated worktree `{cwd}`. Provide concise, actionable engineering results."),
+                    "input": [{ "role": "user", "content": prompt }]
+                });
+                (u, b.to_string())
             } else {
                 let u = if base.ends_with("/chat/completions") {
                     base.to_string()
@@ -3752,7 +3764,17 @@ impl FleetWorkerRunner {
                                         .or_else(|| {
                                             v.pointer("/candidates/0/content/parts/0/text").and_then(|c| c.as_str())
                                         })
+                                        .or_else(|| v.get("output_text").and_then(|c| c.as_str()))
                                         .map(str::to_string)
+                                        .or_else(|| {
+                                            v.get("output").and_then(|items| items.as_array()).map(|items| {
+                                                items.iter().filter_map(|item| item.get("content").and_then(|parts| parts.as_array()))
+                                                    .flatten()
+                                                    .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("output_text"))
+                                                    .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                                                    .collect::<Vec<_>>().join("\n")
+                                            })
+                                        })
                                 })
                                 .unwrap_or_else(|| {
                                     if raw.trim().is_empty() {
@@ -3771,7 +3793,7 @@ impl FleetWorkerRunner {
                                 .ok()
                                 .and_then(|v| v.get("error").cloned())
                                 .is_some();
-                            let code = if out.status.success() && !api_error {
+                            let code = if out.status.success() && !api_error && !text.trim().is_empty() {
                                 0
                             } else {
                                 out.status.code().filter(|code| *code != 0).unwrap_or(-1)
