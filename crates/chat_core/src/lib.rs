@@ -15,18 +15,9 @@ pub use compactor::{
 };
 pub use secret_box::SecretBox;
 
-/// Catalog of canonical context window capacities (used by Agent Companion Bar `5.9k/1000k` or `0/200k`).
+/// Context window from an explicit model identifier; 0 means unknown.
 pub fn model_context_window(model_id: &str) -> u64 {
-    let m = model_id.to_ascii_lowercase();
-    if m.contains("[1m]") || m.contains("gemini-2.5") || m.contains("gemini-4") || m.contains("1m") {
-        1_000_000
-    } else if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") {
-        200_000
-    } else if m.contains("deepseek") || m.contains("gpt") || m.contains("codex") || m.contains("qwen") || m.contains("kimi") {
-        128_000
-    } else {
-        64_000
-    }
+    acp_client::infer_context_window_for_model(model_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

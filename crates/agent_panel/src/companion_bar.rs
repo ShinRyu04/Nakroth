@@ -18,7 +18,7 @@ impl Default for ContextMeterState {
     fn default() -> Self {
         Self {
             used_tokens: 0,
-            max_tokens: 200_000,
+            max_tokens: 0,
             is_compacting: false,
             auto_compact_threshold: 0.85,
         }
@@ -35,11 +35,11 @@ impl ContextMeterState {
     }
 
     pub fn format_ratio_label(&self) -> String {
-        format!(
-            "{}/{}",
-            format_compact_tokens(self.used_tokens),
-            format_compact_tokens(self.max_tokens)
-        )
+        if self.max_tokens == 0 {
+            format!("{}/?", format_compact_tokens(self.used_tokens))
+        } else {
+            format!("{}/{}", format_compact_tokens(self.used_tokens), format_compact_tokens(self.max_tokens))
+        }
     }
 
     pub fn needs_auto_compact(&self) -> bool {

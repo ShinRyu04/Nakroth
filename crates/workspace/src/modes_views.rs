@@ -198,7 +198,7 @@ pub fn render_companion_bar_interactive(
                     let ct = ws.current_thread();
                     let can_compact = !ct.blocks.is_empty()
                         || ct.external_session_id.is_some();
-                    let compact_queued = ws.prompt_queue.iter().any(|p| p.trim() == "/compact");
+                    let compact_queued = ws.prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == ws.current_thread().id && p.in_chat == ws.is_chat_pool_active() && p.project_path == ws.project_path);
                     div()
                         .h(px(20.0))
                         .px(px(7.0))
@@ -235,8 +235,14 @@ pub fn render_companion_bar_interactive(
                                     return;
                                 }
                                 if this.mascot_agent_running {
-                                    if !this.prompt_queue.iter().any(|p| p.trim() == "/compact") {
-                                        this.prompt_queue.push("/compact".to_string());
+                                    if !this.prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == this.current_thread().id && p.in_chat == this.is_chat_pool_active() && p.project_path == this.project_path) {
+                                        this.prompt_queue.push(crate::QueuedPrompt {
+                                            text: "/compact".into(),
+                                            attachments: Vec::new(),
+                                            in_chat: this.is_chat_pool_active(),
+                                            thread_id: this.current_thread().id.clone(),
+                                            project_path: this.project_path.clone(),
+                                        });
                                         this.settings_status_toast =
                                             "Queued /compact (runs after current turn)".into();
                                     }
@@ -1373,7 +1379,7 @@ fn tool_card_visuals(
             t.text_secondary,
             false,
         ),
-        "write" | "edit" | "multiedit" | "write_file" | "edit_file" => (
+        "write" | "edit" | "multiedit" | "write_file" | "edit_file" | "apply_patch" | "apply_edits" | "file_change" => (
             ToolCategory::Edit,
             "fluxicon/code-xml.svg",
             "Edit",
@@ -1493,6 +1499,7 @@ fn render_compact_tool_row(
     let meta = tool_card_visuals(tool_name, target_path.is_some(), completed, is_error, t, &palette);
     let mono_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
     let diff_text: Option<String> = diff_hunks
+        .filter(|_| meta.category == ToolCategory::Edit)
         .map(|hs| {
             hs.iter()
                 .map(|h| h.unified_patch.as_str())
@@ -1500,7 +1507,7 @@ fn render_compact_tool_row(
                 .join("")
         })
         .filter(|s| !s.trim().is_empty());
-    let diff_source = diff_text.as_deref().unwrap_or(full_output);
+    let diff_source = diff_text.as_deref().unwrap_or("");
     let added_lines = diff_source
         .lines()
         .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
@@ -1514,7 +1521,7 @@ fn render_compact_tool_row(
     } else {
         title.to_string()
     };
-    let expandable = !full_output.trim().is_empty() || (is_error && !summary.trim().is_empty());
+    let expandable = !diff_source.trim().is_empty() || (is_error && !summary.trim().is_empty());
 
     let screenshot_path = crate::workspace_ui_helpers::extract_computer_use_image_path(
         tool_name,
@@ -2559,14 +2566,14 @@ pub fn render_transcript_body(
                     }
                     let run_len = run_end - run_start;
                     let all_ok = cur_thread.blocks[run_start..run_end].iter().all(|b| {
-                        matches!(
-                            b,
-                            TranscriptBlock::ToolCard {
-                                completed: true,
-                                is_error: false,
-                                ..
+                        match b {
+                            TranscriptBlock::ToolCard { tool_name, completed: true, is_error: false, diff_hunks, .. } => {
+                                let name = tool_name.to_ascii_lowercase();
+                                !matches!(name.as_str(), "edit" | "write" | "multiedit" | "edit_file" | "write_file" | "apply_patch" | "apply_edits" | "file_change")
+                                    && diff_hunks.is_none()
                             }
-                        )
+                            _ => false,
+                        }
                     });
 
                     if run_len >= 2 && all_ok {
@@ -3544,7 +3551,8 @@ pub fn render_composer_box(
 
     // 1:1 Nakroth Rounded Composer Card with Prompt Queue, Permission Bar & inline @ / suggestion popover cleanly above it!
     let mut wrapper = v_flex().w_full().p(px(10.0));
-    if !ws.prompt_queue.is_empty() {
+    let visible_queue_count = ws.prompt_queue.iter().filter(|p| p.project_path == ws.project_path).count();
+    if visible_queue_count > 0 {
         let mut q_box = v_flex()
             .w_full()
             .mb(px(8.0))
@@ -3563,7 +3571,7 @@ pub fn render_composer_box(
                         div()
                             .text_size(px(10.5))
                             .text_color(palette.primary)
-                            .child(format!("Queued Prompts ({}) — auto-runs next", ws.prompt_queue.len())),
+                            .child(format!("Queued Prompts ({}) — runs when its original thread is open", visible_queue_count)),
                     )
                     .child(
                         div()
@@ -3577,7 +3585,7 @@ pub fn render_composer_box(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.prompt_queue.clear();
+                                    this.prompt_queue.retain(|p| p.project_path != this.project_path);
                                     cx.notify();
                                 }),
                             )
@@ -3585,7 +3593,8 @@ pub fn render_composer_box(
                     ),
             );
         for (qi, qtxt) in ws.prompt_queue.iter().enumerate() {
-            let preview: String = qtxt.chars().take(72).collect();
+            if qtxt.project_path != ws.project_path { continue; }
+            let preview: String = format!("{} · {}", if qtxt.in_chat { "Chat" } else { "Editor" }, qtxt.text).chars().take(72).collect();
             q_box = q_box.child(
                 h_flex()
                     .w_full()

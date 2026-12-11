@@ -503,26 +503,54 @@ impl NakrothRootWindow {
         .detach();
     }
 
-    /// Automatically dispatches the next queued prompt once the active AI turn finishes.
+    /// Dispatch the oldest queued prompt for the visible originating thread when idle.
     pub fn maybe_dispatch_queued_prompt(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.mascot_agent_running || self.prompt_queue.is_empty() {
+        if self.mascot_agent_running {
             return false;
         }
-        let next = self.prompt_queue.remove(0);
-        self.current_thread_mut().draft_input = next;
-        self.send_ai_prompt(cx);
-        true
+        let in_chat = self.is_chat_pool_active();
+        let thread_id = self.current_thread().id.clone();
+        let Some(idx) = self.prompt_queue.iter().position(|p| p.in_chat == in_chat && p.thread_id == thread_id && p.project_path == self.project_path) else {
+            return false;
+        };
+        self.dispatch_queued_prompt(idx, cx)
     }
 
-    /// Mid-turn steering: interrupts the running AI turn and immediately runs `prompt_queue[idx]`.
+    fn dispatch_queued_prompt(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
+        let Some(next) = self.prompt_queue.get(idx).cloned() else {
+            return false;
+        };
+        if next.in_chat != self.is_chat_pool_active() || next.thread_id != self.current_thread().id || next.project_path != self.project_path {
+            self.settings_status_toast = "Select the queued prompt's original thread to run it".into();
+            return false;
+        }
+        let previous_draft = std::mem::replace(&mut self.current_thread_mut().draft_input, next.text);
+        let previous_attachments = std::mem::replace(&mut self.current_thread_mut().attachments, next.attachments);
+        let old_blocks = self.current_thread().blocks.len();
+        let is_compact = self.current_thread().draft_input.trim() == "/compact";
+        self.send_ai_prompt(cx);
+        let sent = is_compact || self.current_thread().blocks.len() > old_blocks;
+        self.current_thread_mut().draft_input = previous_draft;
+        self.current_thread_mut().attachments = previous_attachments;
+        if sent {
+            self.prompt_queue.remove(idx);
+        } else {
+            self.settings_status_toast = "Queued prompt not sent; it remains in the queue".into();
+        }
+        sent
+    }
+
+    /// Mid-turn steering: interrupts the current AI turn and runs a prompt from this thread.
     pub fn steer_queued_prompt_now(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx >= self.prompt_queue.len() {
+        let Some(chosen) = self.prompt_queue.get(idx) else {
+            return;
+        };
+        if chosen.in_chat != self.is_chat_pool_active() || chosen.thread_id != self.current_thread().id || chosen.project_path != self.project_path {
+            self.settings_status_toast = "Select the queued prompt's original thread to run it".into();
             return;
         }
-        let chosen = self.prompt_queue.remove(idx);
         self.stop_active_ai_turn();
-        self.current_thread_mut().draft_input = chosen;
-        self.send_ai_prompt(cx);
+        self.dispatch_queued_prompt(idx, cx);
     }
 
     /// Starts or stops a Multi-User Live OT Collab Room server (Item #20).

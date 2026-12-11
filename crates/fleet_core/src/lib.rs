@@ -248,7 +248,7 @@ pub struct FleetTaskNode {
 }
 
 fn default_fleet_max_tokens() -> u64 {
-    200_000
+    0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

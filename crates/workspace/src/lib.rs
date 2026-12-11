@@ -487,6 +487,7 @@ pub enum OpenDocumentKind {
         html_preview: String,
         edge_launched: bool,
     },
+    UpdateCenter,
     Analytics,
     PowerStudio(power_studios::PowerStudioKind),
 }
@@ -521,6 +522,15 @@ pub struct MediaLightboxState {
     pub path: PathBuf,
     pub raw_url: String,
     pub gallery_idx: usize,
+}
+
+#[derive(Clone)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub attachments: Vec<ContextAttachment>,
+    pub in_chat: bool,
+    pub thread_id: String,
+    pub project_path: String,
 }
 
 pub struct NakrothRootWindow {
@@ -895,7 +905,7 @@ pub struct NakrothRootWindow {
     pub last_viewport_h: f32,
     pub web_preview_split: v112_features::WebPreviewSplitState,
     pub voice_waveform: voice_and_awake::VoiceWaveformState,
-    pub prompt_queue: Vec<String>,
+    pub prompt_queue: Vec<QueuedPrompt>,
     pub collab_room_server: Option<collab_relay::room::CollabRoomServer>,
     pub daemon_server: Option<v113_daemon_acp::NakrothDaemonServer>,
     pub agy_acp_client: Option<v113_daemon_acp::AgyAcpClient>,
@@ -2067,6 +2077,23 @@ impl NakrothRootWindow {
     ) {
         self.ipc_rx = Some(rx);
         self._ipc_guard = Some(guard);
+    }
+
+    pub fn open_update_center(&mut self) {
+        let virtual_path = PathBuf::from(&self.project_path).join(".nakroth-update-center");
+        self.mode = WorkspaceMode::Editor;
+        self.update_changelog_open = false;
+        if let Some(idx) = self.open_tabs.iter().position(|tab| tab.path == virtual_path) {
+            self.active_tab_idx = Some(idx);
+            return;
+        }
+        self.open_tabs.push(OpenTab {
+            path: virtual_path,
+            title: "Update Center".into(),
+            is_dirty: false,
+            kind: OpenDocumentKind::UpdateCenter,
+        });
+        self.active_tab_idx = Some(self.open_tabs.len() - 1);
     }
 
     pub fn open_diff_files(&mut self, left: PathBuf, right: PathBuf) {
@@ -6220,8 +6247,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         target_thread_id: &str,
         ev: AcpStreamEvent,
     ) {
+        if target_thread_id.is_empty() {
+            self.output_channels.push("AI Routing", "Dropped stream event without a thread ID".to_string());
+            return;
+        }
         if in_chat {
-            if target_thread_id.is_empty() || self.active_chat_thread.id == target_thread_id {
+            if self.active_chat_thread.id == target_thread_id {
                 self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
                 return;
             }
@@ -6231,9 +6262,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 th.mark_unread();
                 return;
             }
-            self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
+            self.output_channels.push("AI Routing", format!("Dropped stream event for missing chat thread {target_thread_id}"));
         } else {
-            if target_thread_id.is_empty() || self.active_thread.id == target_thread_id {
+            if self.active_thread.id == target_thread_id {
                 self.active_thread.apply_event(ev, &mut self.mascot_animator);
                 return;
             }
@@ -6251,32 +6282,38 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     return;
                 }
             }
-            self.active_thread.apply_event(ev, &mut self.mascot_animator);
+            self.output_channels.push("AI Routing", format!("Dropped stream event for missing editor thread {target_thread_id}"));
         }
     }
 
     fn sync_target_thread_to_pool(&mut self, in_chat: bool, target_thread_id: &str) {
+        if target_thread_id.is_empty() {
+            return;
+        }
         if in_chat {
-            if target_thread_id.is_empty() || self.active_chat_thread.id == target_thread_id {
+            if self.active_chat_thread.id == target_thread_id {
                 if let Some(slot) = self.chat_threads.get_mut(self.active_chat_thread_idx) {
                     *slot = self.active_chat_thread.clone();
                 }
             }
-        } else if target_thread_id.is_empty() || self.active_thread.id == target_thread_id {
+        } else if self.active_thread.id == target_thread_id {
             self.sync_active_thread_to_pool();
         }
     }
 
     fn clear_target_stale_session(&mut self, in_chat: bool, target_thread_id: &str) {
+        if target_thread_id.is_empty() {
+            return;
+        }
         if in_chat {
-            if target_thread_id.is_empty() || self.active_chat_thread.id == target_thread_id {
+            if self.active_chat_thread.id == target_thread_id {
                 self.active_chat_thread.external_session_id = None;
                 self.active_chat_thread.external_session_provider = None;
             } else if let Some(th) = self.chat_threads.iter_mut().find(|t| t.id == target_thread_id) {
                 th.external_session_id = None;
                 th.external_session_provider = None;
             }
-        } else if target_thread_id.is_empty() || self.active_thread.id == target_thread_id {
+        } else if self.active_thread.id == target_thread_id {
             self.active_thread.external_session_id = None;
             self.active_thread.external_session_provider = None;
         } else if let Some(th) = self.ai_threads.iter_mut().find(|t| t.id == target_thread_id) {
@@ -6370,9 +6407,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         if persistent_agent::is_stale_session_error(&err_msg) {
                             self.clear_target_stale_session(in_chat, &target_tid);
                         }
-                        let ev = AcpStreamEvent::MessageDelta {
-                            message_id: "claude-stream-err".into(),
-                            text_delta: err_msg,
+                        self.settings_status_toast = format!("Claude stream error: {err_msg}");
+                        let ev = AcpStreamEvent::Error {
+                            code: "claude-stream".into(),
+                            message: err_msg,
                         };
                         self.apply_event_to_target(in_chat, &target_tid, ev);
                     }
@@ -6462,9 +6500,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         if persistent_agent::is_stale_session_error(&err_msg) {
                             self.clear_target_stale_session(in_chat, &target_tid);
                         }
-                        let ev = AcpStreamEvent::MessageDelta {
-                            message_id: "agy-stream-err".into(),
-                            text_delta: err_msg,
+                        self.settings_status_toast = format!("Antigravity stream error: {err_msg}");
+                        let ev = AcpStreamEvent::Error {
+                            code: "agy-stream".into(),
+                            message: err_msg,
                         };
                         self.apply_event_to_target(in_chat, &target_tid, ev);
                     }
@@ -6547,9 +6586,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         }
                     }
                     Err(err_msg) => {
-                        let ev = AcpStreamEvent::MessageDelta {
-                            message_id: "proto-stream-err".into(),
-                            text_delta: format!("\n\n{}\n", err_msg.trim()),
+                        self.settings_status_toast = format!("Agent stream error: {err_msg}");
+                        let ev = AcpStreamEvent::Error {
+                            code: "proto-stream".into(),
+                            message: err_msg,
                         };
                         self.apply_event_to_target(in_chat, &target_tid, ev);
                     }
@@ -6601,6 +6641,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             };
             if hung {
                 let slot = self.active_worker_slot;
+                let (target_chat, target_tid) = match slot {
+                    1 => (self.persistent_claude_in_chat, self.persistent_claude_target_thread.clone()),
+                    2 => (self.persistent_agy_in_chat, self.persistent_agy_target_thread.clone()),
+                    3 => (self.persistent_protocol_in_chat, self.persistent_protocol_target_thread.clone()),
+                    _ => (self.is_chat_pool_active(), self.current_thread().id.clone()),
+                };
                 self.active_worker_slot = 0;
                 match slot {
                     1 => {
@@ -6628,16 +6674,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.ai_turn_started_at = None;
                 self.ai_active_tool_hint.clear();
                 self.mascot_animator.set_state(AgentActivityState::ErrorWarning);
-                let ev = AcpStreamEvent::MessageDelta {
-                    message_id: "watchdog-timeout".into(),
-                    text_delta: "_Agent produced no output for 180s and was reset. Ready for next prompt._".into(),
-                };
-                if self.is_chat_pool_active() {
-                    self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
-                } else {
-                    self.active_thread.apply_event(ev, &mut self.mascot_animator);
-                }
-                self.sync_current_thread_to_pool();
+                self.settings_status_toast = "Agent produced no output for 180s and was reset".into();
+                self.apply_event_to_target(target_chat, &target_tid, AcpStreamEvent::Error {
+                    code: "watchdog-timeout".into(),
+                    message: self.settings_status_toast.clone(),
+                });
+                self.sync_target_thread_to_pool(target_chat, &target_tid);
                 self.notify_ai_turn_result(
                     true,
                     "AI Agent",
@@ -6938,9 +6980,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             std::time::Instant::now(),
                         ));
                     } else if !trimmed.is_empty() {
-                        self.prompt_queue.push(trimmed);
+                        self.prompt_queue.push(QueuedPrompt {
+                            text: trimmed,
+                            attachments: Vec::new(),
+                            in_chat: self.is_chat_pool_active(),
+                            thread_id: self.current_thread().id.clone(),
+                            project_path: self.project_path.clone(),
+                        });
                         self.ai_done_toast = Some((
-                            "Mobile prompt received & dispatched".into(),
+                            "Mobile prompt queued".into(),
                             std::time::Instant::now(),
                         ));
                     }
@@ -8118,6 +8166,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if let Some(slot) = self.chat_threads.get_mut(self.active_chat_thread_idx) {
             *slot = self.active_chat_thread.clone();
         }
+        let deleted_id = self.chat_threads[idx].id.clone();
+        self.prompt_queue.retain(|prompt| !prompt.in_chat || prompt.thread_id != deleted_id);
         if self.chat_threads.len() <= 1 {
             let mut fresh = AgentThread::new("chat-1", "New chat", "Chat");
             fresh.provider = self.active_chat_thread.provider.clone();
@@ -8448,8 +8498,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.stop_active_ai_turn();
         }
         self.sync_active_thread_to_pool();
+        let deleted_id = self.ai_threads[idx].id.clone();
+        self.prompt_queue.retain(|prompt| prompt.in_chat || prompt.thread_id != deleted_id || prompt.project_path != self.project_path);
         if self.ai_threads.len() <= 1 {
             let mut fresh = AgentThread::new("thread-1", "New chat", &self.project_name);
+            fresh.project_path = self.project_path.clone();
             fresh.provider = self.active_thread.provider.clone();
             fresh.model_id = self.active_thread.model_id.clone();
             fresh.policy = self.active_thread.policy;
@@ -11650,7 +11703,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         snap.public_url = pub_url;
         snap.agent_busy = self.mascot_agent_running;
-        snap.prompt_queue = self.prompt_queue.clone();
+        snap.prompt_queue = self.prompt_queue.iter().map(|p| p.text.clone()).collect();
         snap.context_pct = if th.meter.max_tokens > 0 {
             ((th.meter.used_tokens as f64 / th.meter.max_tokens as f64) * 100.0).clamp(0.0, 100.0) as u8
         } else {
@@ -12942,15 +12995,28 @@ fn encode_base64(bytes: &[u8]) -> String {
             cx.notify();
             return;
         }
+        if text == "/compact" {
+            self.current_thread_mut().draft_input.clear();
+            self.compact_current_thread_real();
+            cx.notify();
+            return;
+        }
         // Prompt Queue: if an AI turn is currently running and this isn't an instant slash command,
         // queue the prompt cleanly so it auto-runs next (or user can click "Run Now" to steer).
-        if self.mascot_agent_running && !text.is_empty() && !text.starts_with('/') {
-            self.prompt_queue.push(text);
+        if self.mascot_agent_running && (!text.is_empty() || !attached_now.is_empty()) && !text.starts_with('/') {
+            self.prompt_queue.push(QueuedPrompt {
+                text,
+                attachments: attached_now,
+                in_chat,
+                thread_id: self.current_thread().id.clone(),
+                project_path: self.project_path.clone(),
+            });
             self.current_thread_mut().draft_input.clear();
+            self.current_thread_mut().attachments.clear();
             self.v114.composer_cursor = 0;
             self.v114.touch_caret();
             self.settings_status_toast = format!(
-                "Prompt queued (#{} — auto-runs after current turn)",
+                "Prompt queued (#{} — runs when its original thread is open)",
                 self.prompt_queue.len()
             );
             return;
@@ -13479,11 +13545,6 @@ fn encode_base64(bytes: &[u8]) -> String {
             .map(|b| persistent_agent::resolve_cli_path_cached(b).is_some())
             .unwrap_or(false);
 
-        if !has_ready_cli && text == "/compact" {
-            self.compact_current_thread_real();
-            return;
-        }
-
         if !has_ready_cli && (text == "/status" || text == "/review") {
             self.refresh_git_state();
             let call_id = format!("call-{}", self.current_thread().blocks.len());
@@ -13658,7 +13719,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     self.project_path.clone()
                 };
                 let bin_name = bin.to_string();
-                let prompt_text = composed_prompt;
+                let mut prompt_text = composed_prompt;
+                if self.current_thread().resume_session_id_for_current_provider().is_none() {
+                    if let Some(TranscriptBlock::AssistantMarkdown { message_id, text }) = self.current_thread().blocks.first() {
+                        if message_id.starts_with("compact-summary-") {
+                            prompt_text = format!("Previous conversation handoff:\n{text}\n\nCurrent user request:\n{prompt_text}");
+                        }
+                    }
+                }
                 let raw_model = self.raw_model_id_for_active_thread();
                 let perm_cli_val = policy_cli_value_for_provider(
                     &self.current_thread().provider,
@@ -14611,7 +14679,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 .unwrap_or_else(|| "Response completed".to_string());
                                 ws.notify_ai_turn_result(saw_error, &thread_title, &last_snippet);
                             } else {
-                                ws.sync_current_thread_to_pool();
+                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
                             cx.notify();
                         });
@@ -14777,6 +14845,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     }
                     kept_rev
                 };
+                let origin_root = bg_cwd.clone();
+                let origin_project = self.project_path.clone();
                 let bg_effort = self.effort_level.trim().to_ascii_lowercase();
                 let byok_cancel_pid = self.ai_cancel_pid.clone();
                 let byok_cancel_flag = self.ai_cancel_flag.clone();
@@ -14836,6 +14906,38 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             let _ = stdin.write_all(body_str.as_bytes());
                         }
                         child.wait_with_output()
+                    };
+
+                    // Build a bounded unified patch from the contents actually written.
+                    let file_change_patch = |path: &Path, old: &str, new: &str| -> Option<String> {
+                        if old == new { return None; }
+                        let before: Vec<&str> = old.lines().collect();
+                        let after: Vec<&str> = new.lines().collect();
+                        if before == after { return None; }
+                        let mut prefix = 0;
+                        while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+                            prefix += 1;
+                        }
+                        let mut suffix = 0;
+                        while suffix < before.len() - prefix && suffix < after.len() - prefix
+                            && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix] {
+                            suffix += 1;
+                        }
+                        let old_end = before.len() - suffix;
+                        let new_end = after.len() - suffix;
+                        let old_start = prefix.saturating_sub(2);
+                        let new_start = old_start;
+                        let old_stop = (old_end + 2).min(before.len());
+                        let new_stop = (new_end + 2).min(after.len());
+                        let name = path.to_string_lossy().replace('\\', "/");
+                        let mut patch = format!("--- a/{name}\n+++ b/{name}\n@@ -{},{} +{},{} @@\n",
+                            if old_stop == old_start { old_start } else { old_start + 1 }, old_stop - old_start,
+                            if new_stop == new_start { new_start } else { new_start + 1 }, new_stop - new_start);
+                        for line in &before[old_start..prefix] { patch.push_str(&format!(" {line}\n")); }
+                        for line in &before[prefix..old_end] { patch.push_str(&format!("-{line}\n")); }
+                        for line in &after[prefix..new_end] { patch.push_str(&format!("+{line}\n")); }
+                        for line in &after[new_end..new_stop] { patch.push_str(&format!(" {line}\n")); }
+                        (patch.len() <= 16_000).then_some(patch)
                     };
 
                     // Helper: execute a local coding OR Computer Use tool safely inside `bg_cwd`
@@ -15059,10 +15161,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if let Some(par) = full.parent() {
                                     let _ = std::fs::create_dir_all(par);
                                 }
+                                let previous = if full.exists() { std::fs::read_to_string(&full).ok() } else { Some(String::new()) };
                                 match std::fs::write(&full, content) {
                                     Ok(_) => {
-                                        let diff: String = content.lines().take(30).map(|l| format!("+ {l}")).collect::<Vec<_>>().join("\n");
-                                        (format!("Wrote {} bytes to {raw_p}", content.len()), diff, Some(full), false, None)
+                                        let patch = previous.as_deref()
+                                            .and_then(|old| file_change_patch(&full, old, content))
+                                            .unwrap_or_default();
+                                        (format!("Wrote {} bytes to {raw_p}", content.len()), patch, Some(full), false, None)
                                     }
                                     Err(e) => (format!("Write failed: {raw_p}"), format!("{e}"), Some(full), true, None),
                                 }
@@ -15083,14 +15188,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let updated = cur.replacen(old_s, new_s, 1);
                                         match std::fs::write(&full, &updated) {
                                             Ok(_) => {
-                                                let mut diff = String::new();
-                                                for l in old_s.lines().take(15) {
-                                                    diff.push_str(&format!("- {l}\n"));
-                                                }
-                                                for l in new_s.lines().take(15) {
-                                                    diff.push_str(&format!("+ {l}\n"));
-                                                }
-                                                (format!("Edited {raw_p}"), diff, Some(full), false, None)
+                                                let patch = file_change_patch(&full, &cur, &updated).unwrap_or_default();
+                                                (format!("Edited {raw_p}"), patch, Some(full), false, None)
                                             }
                                             Err(e) => (format!("Edit write error: {raw_p}"), format!("{e}"), Some(full), true, None),
                                         }
@@ -15185,9 +15284,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             comb.push_str(&se);
                                         }
                                         let ok = o.status.success();
-                                        // Keep the full stream for transcript/tool cards; the UI
-                                        // already virtualizes its own expanded view height.
-                                        let clipped: String = comb.chars().take(200_000).collect();
+                                        // Bound command output before adding it to the next model request.
+                                        let clipped: String = comb.chars().take(8_000).collect();
+                                        let clipped = if comb.chars().count() > 8_000 {
+                                            format!("{clipped}\n[Output truncated after 8000 characters]")
+                                        } else {
+                                            clipped
+                                        };
                                         (
                                             format!("$ {cmd_str} (exit {:?})", o.status.code()),
                                             clipped,
@@ -15203,20 +15306,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         }
                     };
 
-                    if mode == "openai" {
-                        let endpoint = if base.ends_with("/chat/completions") {
-                            base.to_string()
-                        } else {
-                            format!("{base}/chat/completions")
-                        };
-                        let sys_text = if bg_custom_instr.trim().is_empty() {
-                            format!(
-                                "You are Nakroth AI coding agent working in workspace `{}`. Use tools (read_file, list_dir, grep_search, edit_file, write_file, run_command) whenever inspecting or modifying code.",
-                                bg_cwd.display()
-                            )
-                        } else {
-                            bg_custom_instr.clone()
-                        };
+                    let tools_schema = {
                         let mut tools_list: Vec<serde_json::Value> = if bg_in_chat {
                             vec![
                                 serde_json::json!({
@@ -15347,8 +15437,22 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 }
                             }));
                         }
-                        let tools_schema = serde_json::Value::Array(tools_list);
-
+                        serde_json::Value::Array(tools_list)
+                    };
+                    if mode == "openai" {
+                        let endpoint = if base.ends_with("/chat/completions") {
+                            base.to_string()
+                        } else {
+                            format!("{base}/chat/completions")
+                        };
+                        let sys_text = if bg_custom_instr.trim().is_empty() {
+                            format!(
+                                "You are Nakroth AI coding agent working in workspace `{}`. Use tools (read_file, list_dir, grep_search, edit_file, write_file, run_command) whenever inspecting or modifying code.",
+                                bg_cwd.display()
+                            )
+                        } else {
+                            bg_custom_instr.clone()
+                        };
                         let user_msg_content = if bg_images.is_empty() {
                             serde_json::json!(bg_prompt)
                         } else {
@@ -15732,6 +15836,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     "content": if streamed_text.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(streamed_text.clone()) },
                                     "tool_calls": tool_calls
                                 }));
+                                let mut screenshots = Vec::new();
                                 for (ti, tc) in tool_calls.iter().enumerate() {
                                     let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc").to_string();
                                     let fn_name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
@@ -15757,26 +15862,34 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         is_error: is_err_tool,
                                         summary,
                                         full_output: full_out.clone(),
-                                        diff_hunks: None,
+                                        diff_hunks: acp_client::tool_diff_from_output(&full_out),
                                     }));
+                                    let model_output: String = full_out.chars().take(4_000).collect();
                                     messages.push(serde_json::json!({
                                         "role": "tool",
                                         "tool_call_id": call_id,
-                                        "content": full_out
+                                        "content": if full_out.chars().count() > 4_000 {
+                                            format!("{model_output}\n[Tool output truncated after 4000 characters]")
+                                        } else {
+                                            model_output
+                                        }
                                     }));
                                     if let Some(png_path) = vision_png {
                                         if let Ok(png_bytes) = std::fs::read(&png_path) {
-                                            let b64 = Self::encode_base64(&png_bytes);
-                                            messages.push(serde_json::json!({
-                                                "role": "user",
-                                                "content": [
-                                                    { "type": "text", "text": format!("Captured screenshot from `{fn_name}` ({}). Inspect and continue.", png_path.display()) },
-                                                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
-                                                ]
-                                            }));
+                                            if png_bytes.len() <= 2_000_000 {
+                                                let b64 = Self::encode_base64(&png_bytes);
+                                                screenshots.push(serde_json::json!({
+                                                    "role": "user",
+                                                    "content": [
+                                                        { "type": "text", "text": format!("Captured screenshot from `{fn_name}` ({}). Inspect and continue.", png_path.display()) },
+                                                        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
+                                                    ]
+                                                }));
+                                            }
                                         }
                                     }
                                 }
+                                messages.extend(screenshots);
                                 continue;
                             }
 
@@ -15848,11 +15961,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             "xhigh" | "max" => Some(16384),
                             _ => None,
                         };
+                        let anth_tools: Vec<serde_json::Value> = tools_schema.as_array().into_iter().flatten()
+                            .filter_map(|tool| {
+                                let f = tool.get("function")?;
+                                Some(serde_json::json!({"name":f.get("name")?,
+                                    "description":f.get("description").cloned().unwrap_or_default(),
+                                    "input_schema":f.get("parameters").cloned().unwrap_or_else(|| serde_json::json!({"type":"object"}))}))
+                            }).collect();
                         let mut payload = serde_json::json!({
                             "model": bg_model,
                             "max_tokens": thinking_budget.map(|b| b + 8192).unwrap_or(8192),
                             "system": sys_prompt_shared,
                             "messages": anth_msgs,
+                            "tools": anth_tools,
                             "stream": true
                         });
                         if let (Some(obj), Some(budget)) = (payload.as_object_mut(), thinking_budget) {
@@ -15909,6 +16030,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 let mut inp_tok = 0u64;
                                 let mut out_tok = 0u64;
                                 let mut cache_tok = 0u64;
+                                let mut cache_read_tok = 0u64;
+                                let mut anth_blocks: Vec<serde_json::Value> = Vec::new();
+                                let mut anth_json_deltas: Vec<String> = Vec::new();
                                 if let Some(stdout) = child.stdout.take() {
                                     use std::io::{BufRead, BufReader};
                                     for line_res in BufReader::new(stdout).lines() {
@@ -15935,13 +16059,39 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                         inp_tok = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                                                         let c_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                                                         let c_create = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                                        cache_read_tok = c_read;
                                                         cache_tok = c_read + c_create;
                                                     }
                                                 }
+                                                "content_block_start" => {
+                                                    if let Some(index) = ev.get("index").and_then(|v| v.as_u64()).map(|n| n as usize).filter(|n| *n < 128) {
+                                                        while anth_blocks.len() <= index {
+                                                            anth_blocks.push(serde_json::Value::Null);
+                                                            anth_json_deltas.push(String::new());
+                                                        }
+                                                        anth_blocks[index] = ev.get("content_block").cloned().unwrap_or_default();
+                                                    }
+                                                }
+                                                "content_block_stop" => {
+                                                    if let Some(index) = ev.get("index").and_then(|v| v.as_u64()).map(|n| n as usize) {
+                                                        if let (Some(block),Some(raw_input)) = (anth_blocks.get_mut(index),anth_json_deltas.get(index)) {
+                                                            if !raw_input.is_empty() {
+                                                                block["input"] = serde_json::from_str(raw_input).unwrap_or_else(|_| serde_json::json!({}));
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 "content_block_delta" => {
+                                                    let index = ev.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
                                                     if let Some(d) = ev.get("delta") {
                                                         match d.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                                                             "thinking_delta" => {
+                                                                if let (Some(index),Some(th)) = (index,d.get("thinking").and_then(|v| v.as_str())) {
+                                                                    if let Some(block) = anth_blocks.get_mut(index) {
+                                                                        let current = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                                                                        block["thinking"] = serde_json::json!(format!("{current}{th}"));
+                                                                    }
+                                                                }
                                                                 if let Some(th) = d.get("thinking").and_then(|v| v.as_str()) {
                                                                     if !th.is_empty() {
                                                                         emitted_thinking = true;
@@ -15955,6 +16105,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                                 }
                                                             }
                                                             "text_delta" => {
+                                                                if let (Some(index),Some(txt)) = (index,d.get("text").and_then(|v| v.as_str())) {
+                                                                    if let Some(block) = anth_blocks.get_mut(index) {
+                                                                        let current = block.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                                                        block["text"] = serde_json::json!(format!("{current}{txt}"));
+                                                                    }
+                                                                }
                                                                 if let Some(txt) = d.get("text").and_then(|v| v.as_str()) {
                                                                     if !txt.is_empty() {
                                                                         emitted_text = true;
@@ -15966,6 +16122,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                                             text_delta: txt.to_string(),
                                                                         }));
                                                                     }
+                                                                }
+                                                            }
+                                                            "input_json_delta" => {
+                                                                if let (Some(index),Some(delta)) = (index,d.get("partial_json").and_then(|v| v.as_str())) {
+                                                                    if let Some(input) = anth_json_deltas.get_mut(index) { input.push_str(delta); }
+                                                                }
+                                                            }
+                                                            "signature_delta" => {
+                                                                if let (Some(index),Some(signature)) = (index,d.get("signature").and_then(|v| v.as_str())) {
+                                                                    if let Some(block) = anth_blocks.get_mut(index) { block["signature"] = serde_json::json!(signature); }
                                                                 }
                                                             }
                                                             _ => {}
@@ -16011,7 +16177,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {
                                         input_tokens: inp_tok + cache_tok,
                                         output_tokens: out_tok,
-                                        cache_read_tokens: cache_tok,
+                                        cache_read_tokens: cache_read_tok,
                                         context_window_max: acp_client::infer_context_window_for_model(&bg_model),
                                         is_cumulative_turn_total: false,
                                     }));
@@ -16023,6 +16189,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or(raw);
                                             let _ = tx.send(Err(format!("API error ({}): {msg}", bg_conn.name)));
                                         } else if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
+                                            anth_blocks = arr.clone();
                                             for blk in arr {
                                                 match blk.get("type").and_then(|v| v.as_str()) {
                                                     Some("thinking") => {
@@ -16054,6 +16221,94 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 } else if saw_sse && !emitted_text && !emitted_thinking && !stderr_str.trim().is_empty() {
                                     let _ = tx.send(Err(format!("BYOK `{}` failed: {}", bg_conn.name, stderr_str.trim())));
                                 }
+                                // Preserve the assistant's exact blocks (including thinking
+                                // signatures) when returning native tool results to Anthropic.
+                                for step in 0..11usize {
+                                    if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                                    let calls: Vec<serde_json::Value> = anth_blocks.iter().filter(|b|
+                                        b.get("type").and_then(|v| v.as_str()) == Some("tool_use")).cloned().collect();
+                                    if calls.is_empty() { break; }
+                                    anth_msgs.push(serde_json::json!({"role":"assistant","content":anth_blocks}));
+                                    let mut results = Vec::new();
+                                    for (i, call) in calls.iter().enumerate() {
+                                        let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                        let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                        if name.is_empty() || id.is_empty() { continue; }
+                                        let args = call.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                        let card_id = format!("anth-{step}-{i}-{id}");
+                                        let path = args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p));
+                                        let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {call_id:card_id.clone(),
+                                            tool_name:name.to_string(),title:path.as_ref().map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| name.to_string()),raw_input:args.clone(),target_path:path}));
+                                        let (summary,output,_,is_error,vision_png) = run_local_tool(name,&args);
+                                        let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {call_id:card_id,is_error,summary,
+                                            diff_hunks:acp_client::tool_diff_from_output(&output),full_output:output.clone()}));
+                                        let mut content = serde_json::json!(output.chars().take(4_000).collect::<String>());
+                                        if let Some(path) = vision_png {
+                                            if let Ok(bytes) = std::fs::read(path) {
+                                                if bytes.len() <= 2_000_000 {
+                                                    content = serde_json::json!([{"type":"text","text":content},
+                                                        {"type":"image","source":{"type":"base64","media_type":"image/png",
+                                                            "data":Self::encode_base64(&bytes)}}]);
+                                                }
+                                            }
+                                        }
+                                        results.push(serde_json::json!({"type":"tool_result","tool_use_id":id,
+                                            "content":content,"is_error":is_error}));
+                                    }
+                                    if results.is_empty() { break; }
+                                    anth_msgs.push(serde_json::json!({"role":"user","content":results}));
+                                    let mut next_payload = serde_json::json!({"model":bg_model,"max_tokens":
+                                        thinking_budget.map(|b| b + 8192).unwrap_or(8192),"system":sys_prompt_shared,
+                                        "messages":anth_msgs,"tools":anth_tools,"stream":false});
+                                    if let Some(budget) = thinking_budget {
+                                        next_payload["thinking"] = serde_json::json!({"type":"enabled","budget_tokens":budget});
+                                    }
+                                    let out = match post_json(&endpoint,&next_payload.to_string()) {
+                                        Ok(out) => out,
+                                        Err(e) => { let _ = tx.send(Err(format!("BYOK curl error: {e}"))); break; }
+                                    };
+                                    let raw = String::from_utf8_lossy(&out.stdout);
+                                    let val = match serde_json::from_str::<serde_json::Value>(&raw) {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            let err = String::from_utf8_lossy(&out.stderr);
+                                            let _ = tx.send(Err(format!("BYOK `{}` request failed: {}", bg_conn.name,
+                                                if err.trim().is_empty() { raw.trim() } else { err.trim() })));
+                                            break;
+                                        }
+                                    };
+                                    if let Some(err) = val.get("error") {
+                                        let _ = tx.send(Err(format!("BYOK `{}` API error: {}", bg_conn.name,err)));
+                                        break;
+                                    }
+                                    anth_blocks = val.get("content").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                                    for block in &anth_blocks {
+                                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                            let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                                message_id:format!("byok-anth-{step}"),text_delta:text.to_string()}));
+                                        }
+                                        if let Some(thought) = block.get("thinking").and_then(|v| v.as_str()) {
+                                            let _ = tx.send(Ok(AcpStreamEvent::ThinkingDelta {
+                                                block_id:format!("byok-anth-think-{step}"),text_delta:thought.to_string(),
+                                                is_complete:true,duration_ms:None}));
+                                        }
+                                    }
+                                    if let Some(u) = val.get("usage") {
+                                        let inp = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let outp = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let cache = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let created = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {input_tokens:inp+cache+created,
+                                            output_tokens:outp,cache_read_tokens:cache,
+                                            context_window_max:acp_client::infer_context_window_for_model(&bg_model),
+                                            is_cumulative_turn_total:false}));
+                                    }
+                                    if step == 10 && anth_blocks.iter().any(|b|
+                                        b.get("type").and_then(|v| v.as_str()) == Some("tool_use")) {
+                                        let _ = tx.send(Err("BYOK tool limit reached after 12 steps".into()));
+                                    }
+                                }
                             }
                             Err(e) => {
                                 let _ = tx.send(Err(format!("BYOK curl error: {e}")));
@@ -16063,6 +16318,176 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             stop_reason: "end_turn".into(),
                             total_duration_ms: 0,
                         }));
+                        return;
+                    }
+                    if mode == "gemini" || mode == "responses" {
+                        let native_tools: Vec<serde_json::Value> = tools_schema.as_array().into_iter().flatten()
+                            .filter_map(|tool| {
+                                let function = tool.get("function")?;
+                                let name = function.get("name")?.clone();
+                                let description = function.get("description").cloned().unwrap_or_default();
+                                let parameters = function.get("parameters").cloned().unwrap_or_else(|| serde_json::json!({"type":"object"}));
+                                Some(if mode == "gemini" {
+                                    serde_json::json!({"name":name,"description":description,"parameters":parameters})
+                                } else {
+                                    serde_json::json!({"type":"function","name":name,"description":description,"parameters":parameters})
+                                })
+                            }).collect();
+                        let endpoint = if mode == "gemini" {
+                            let url = format!("{base}/models/{bg_model}:generateContent");
+                            if api_key.is_empty() { url } else { format!("{url}?key={api_key}") }
+                        } else if base.ends_with("/responses") { base.to_string() }
+                        else { format!("{base}/responses") };
+                        let mut contents: Vec<serde_json::Value> = bg_history.iter().map(|(r,c)| {
+                            if mode == "gemini" {
+                                serde_json::json!({"role":if r == "assistant" {"model"} else {"user"},"parts":[{"text":c}]})
+                            } else { serde_json::json!({"role":r,"content":c}) }
+                        }).collect();
+                        if mode == "gemini" {
+                            let mut parts = vec![serde_json::json!({"text":bg_prompt})];
+                            for (mime,b64) in &bg_images {
+                                parts.push(serde_json::json!({"inline_data":{"mime_type":mime,"data":b64}}));
+                            }
+                            contents.push(serde_json::json!({"role":"user","parts":parts}));
+                        } else {
+                            if bg_images.is_empty() {
+                                contents.push(serde_json::json!({"role":"user","content":bg_prompt}));
+                            } else {
+                                let mut parts = vec![serde_json::json!({"type":"input_text","text":bg_prompt})];
+                                for (mime,b64) in &bg_images {
+                                    parts.push(serde_json::json!({"type":"input_image",
+                                        "image_url":format!("data:{mime};base64,{b64}")}));
+                                }
+                                contents.push(serde_json::json!({"role":"user","content":parts}));
+                            }
+                        }
+                        for step in 0..12usize {
+                            if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                            let mut payload = if mode == "gemini" {
+                                serde_json::json!({"system_instruction":{"parts":[{"text":sys_prompt_shared}]},
+                                    "contents":contents,"tools":[{"functionDeclarations":native_tools}]})
+                            } else {
+                                serde_json::json!({"model":bg_model,"instructions":sys_prompt_shared,
+                                    "input":contents,"tools":native_tools})
+                            };
+                            if mode == "gemini" && bg_effort != "off" && bg_effort != "minimal" {
+                                payload["generationConfig"] = serde_json::json!({"thinkingConfig":{"includeThoughts":true}});
+                            }
+                            let out = match post_json(&endpoint, &payload.to_string()) {
+                                Ok(out) => out,
+                                Err(e) => { let _ = tx.send(Err(format!("BYOK curl error: {e}"))); break; }
+                            };
+                            let raw = String::from_utf8_lossy(&out.stdout);
+                            let val = match serde_json::from_str::<serde_json::Value>(&raw) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    let err = String::from_utf8_lossy(&out.stderr);
+                                    let _ = tx.send(Err(format!("BYOK `{}` request failed: {}", bg_conn.name,
+                                        if err.trim().is_empty() { raw.trim() } else { err.trim() })));
+                                    break;
+                                }
+                            };
+                            if let Some(err) = val.get("error") {
+                                let _ = tx.send(Err(format!("BYOK `{}` API error: {}", bg_conn.name, err)));
+                                break;
+                            }
+                            let mut reply = String::new();
+                            let mut calls: Vec<(String,String,serde_json::Value)> = Vec::new();
+                            if mode == "gemini" {
+                                if let Some(parts) = val.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
+                                    for (i, part) in parts.iter().enumerate() {
+                                        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                            if part.get("thought").and_then(|v| v.as_bool()) != Some(true) { reply.push_str(text); }
+                                        }
+                                        if let Some(call) = part.get("functionCall") {
+                                            let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                            if !name.is_empty() { calls.push((format!("gemini-{step}-{i}"),name.to_string(),
+                                                call.get("args").cloned().unwrap_or_else(|| serde_json::json!({})))); }
+                                        }
+                                    }
+                                }
+                                if let Some(content) = val.pointer("/candidates/0/content") { contents.push(content.clone()); }
+                            } else if let Some(items) = val.get("output").and_then(|v| v.as_array()) {
+                                for item in items {
+                                    if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                        let id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                                        if !name.is_empty() && !id.is_empty() {
+                                            let args = item.get("arguments").and_then(|v| v.as_str())
+                                                .and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| serde_json::json!({}));
+                                            calls.push((id.to_string(),name.to_string(),args));
+                                        }
+                                    }
+                                    if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
+                                        for part in parts {
+                                            if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                                                if let Some(text) = part.get("text").and_then(|v| v.as_str()) { reply.push_str(text); }
+                                            }
+                                        }
+                                    }
+                                    if matches!(item.get("type").and_then(|v| v.as_str()),Some("function_call" | "message")) {
+                                        contents.push(item.clone());
+                                    }
+                                }
+                            }
+                            if !reply.is_empty() {
+                                let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                    message_id: format!("byok-native-{step}"), text_delta: reply
+                                }));
+                            }
+                            let usage = val.get("usage").or_else(|| val.get("usageMetadata"));
+                            if let Some(u) = usage {
+                                let inp = u.get("input_tokens").or_else(|| u.get("promptTokenCount"))
+                                    .and_then(|v| v.as_u64()).unwrap_or(0);
+                                let outp = u.get("output_tokens").or_else(|| u.get("candidatesTokenCount"))
+                                    .and_then(|v| v.as_u64()).unwrap_or(0)
+                                    + u.get("thoughtsTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                                if inp + outp > 0 {
+                                    let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {input_tokens:inp,output_tokens:outp,
+                                        cache_read_tokens:0, context_window_max:acp_client::infer_context_window_for_model(&bg_model),
+                                        is_cumulative_turn_total:false}));
+                                }
+                            }
+                            if calls.is_empty() { break; }
+                            if step == 11 {
+                                let _ = tx.send(Err("BYOK tool limit reached after 12 steps".into()));
+                                break;
+                            }
+                            let mut gemini_results = Vec::new();
+                            let mut gemini_images = Vec::new();
+                            for (i,(call_id,name,args)) in calls.into_iter().enumerate() {
+                                let card_id = format!("native-{step}-{i}-{call_id}");
+                                let path = args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p));
+                                let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {call_id:card_id.clone(),tool_name:name.clone(),
+                                    title:path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| name.clone()),
+                                    raw_input:args.clone(),target_path:path}));
+                                let (summary,output,_,is_error,vision_png) = run_local_tool(&name,&args);
+                                let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {call_id:card_id,is_error,summary,
+                                    diff_hunks:acp_client::tool_diff_from_output(&output),full_output:output.clone()}));
+                                let result: String = output.chars().take(4_000).collect();
+                                let image = vision_png.and_then(|path| std::fs::read(path).ok())
+                                    .filter(|bytes| bytes.len() <= 2_000_000)
+                                    .map(|bytes| Self::encode_base64(&bytes));
+                                if mode == "gemini" {
+                                    gemini_results.push(serde_json::json!({"functionResponse":
+                                        {"name":name,"response":{"result":result,"is_error":is_error}}}));
+                                    if let Some(b64) = image {
+                                        gemini_images.push(serde_json::json!({"inline_data":{"mime_type":"image/png","data":b64}}));
+                                    }
+                                } else {
+                                    contents.push(serde_json::json!({"type":"function_call_output","call_id":call_id,"output":result}));
+                                    if let Some(b64) = image {
+                                        contents.push(serde_json::json!({"role":"user","content":[{"type":"input_image",
+                                            "image_url":format!("data:image/png;base64,{b64}")}]}));
+                                    }
+                                }
+                            }
+                            if mode == "gemini" {
+                                gemini_results.extend(gemini_images);
+                                contents.push(serde_json::json!({"role":"user","parts":gemini_results}));
+                            }
+                        }
+                        let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {stop_reason:"end_turn".into(),total_duration_ms:0}));
                         return;
                     }
                     let (url, body_json) = if mode == "gemini" {
@@ -16159,8 +16584,23 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             }
                                         }
                                         _ => {
-                                            if let Some(s) = val.get("output_text").and_then(|v| v.as_str()) {
-                                                reply_txt.push_str(s);
+                                            if let Some(output) = val.get("output").and_then(|v| v.as_array()) {
+                                                for item in output {
+                                                    if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
+                                                        for part in content {
+                                                            if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                                                                if let Some(s) = part.get("text").and_then(|v| v.as_str()) {
+                                                                    reply_txt.push_str(s);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if reply_txt.is_empty() {
+                                                if let Some(s) = val.get("output_text").and_then(|v| v.as_str()) {
+                                                    reply_txt.push_str(s);
+                                                }
                                             }
                                         }
                                     }
@@ -16180,9 +16620,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             reply_txt
                                         },
                                     }));
-                                    if let Some(u) = val.get("usage") {
-                                        let inp = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let outp = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+                                    if let Some(u) = val.get("usage").or_else(|| val.get("usageMetadata")) {
+                                        let inp = u.get("prompt_tokens").or_else(|| u.get("input_tokens"))
+                                            .or_else(|| u.get("promptTokenCount")).and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let outp = u.get("completion_tokens").or_else(|| u.get("output_tokens"))
+                                            .or_else(|| u.get("candidatesTokenCount")).and_then(|v| v.as_u64()).unwrap_or(0);
                                         if inp + outp > 0 {
                                             let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {
                                                 input_tokens: inp,
@@ -16209,10 +16651,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     }));
                 });
 
+                let target_tid = self.current_thread().id.clone();
                 cx.spawn(async move |this, cx| {
                     let started = std::time::Instant::now();
                     let mut finished = false;
                     let mut byok_accumulated_reply = String::new();
+                    let mut had_error = false;
                     while !finished {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(45))
@@ -16233,7 +16677,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         }
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         let alive = this.update(cx, |ws, cx| {
-                            let mut is_err = false;
+                            let mut is_err = had_error;
                             for item in batch {
                                 match item {
                                     Ok(ev) => {
@@ -16245,7 +16689,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             ..
                                         } = ev
                                         {
-                                            let sid = ws.current_thread().id.clone();
+                                            let sid = target_tid.clone();
                                             let prov = conn.name.clone();
                                             let mdl = raw_model.clone();
                                             ws.record_usage_tokens(
@@ -16261,26 +16705,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         if let AcpStreamEvent::MessageDelta { ref text_delta, .. } = ev {
                                             byok_accumulated_reply.push_str(text_delta);
                                         }
-                                        if in_chat {
-                                            ws.active_chat_thread.apply_event(ev, &mut ws.mascot_animator);
-                                        } else {
-                                            ws.active_thread.apply_event(ev, &mut ws.mascot_animator);
-                                        }
+                                        ws.apply_event_to_target(in_chat, &target_tid, ev);
                                         if is_done {
                                             finished = true;
                                         }
                                     }
                                     Err(err_msg) => {
                                         is_err = true;
-                                        let ev = AcpStreamEvent::MessageDelta {
-                                            message_id: "byok-err".into(),
-                                            text_delta: err_msg,
-                                        };
-                                        if in_chat {
-                                            ws.active_chat_thread.apply_event(ev, &mut ws.mascot_animator);
-                                        } else {
-                                            ws.active_thread.apply_event(ev, &mut ws.mascot_animator);
-                                        }
+                                        had_error = true;
+                                        ws.settings_status_toast = format!("BYOK error: {err_msg}");
+                                        ws.apply_event_to_target(in_chat, &target_tid, AcpStreamEvent::Error {
+                                            code: "byok-stream".into(),
+                                            message: err_msg,
+                                        });
                                     }
                                 }
                             }
@@ -16290,18 +16727,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             if finished {
                                 // Execute any `<tool_call>` blocks OFF the UI thread (`cx.background_executor`) so
                                 // `run_cmd` NEVER freezes the GPUI window!
-                                if byok_accumulated_reply.contains("<tool_call") {
-                                    let proj_root = if in_chat {
-                                        ws.active_chat_thread
-                                            .chat_workspace_dir
-                                            .clone()
-                                            .unwrap_or_else(|| ws.effective_chat_dir())
+                                if byok_accumulated_reply.contains("<tool_call")
+                                    && (if in_chat {
+                                        ws.active_chat_thread.id == target_tid
+                                            || ws.chat_threads.iter().any(|th| th.id == target_tid)
                                     } else {
-                                        PathBuf::from(&ws.project_path)
-                                    };
+                                        ws.active_thread.id == target_tid
+                                            || ws.ai_threads.iter().any(|th| th.id == target_tid)
+                                    }) {
+                                    let proj_root = origin_root.clone();
                                     let reply_for_tools = byok_accumulated_reply.clone();
-                                    let todo_project = ws.project_path.clone();
+                                    let todo_project = origin_project.clone();
                                     let only_cu = in_chat;
+                                    let target_for_tools = target_tid.clone();
                                     let bg_tools = cx.background_executor().clone();
                                     cx.spawn(async move |this_t, cx_t| {
                                         let tool_results = bg_tools
@@ -16342,55 +16780,24 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                         || tr.summary.starts_with("Blocked")
                                                         || tr.summary.starts_with("Timed out"),
                                                     summary: tr.summary,
+                                                    diff_hunks: acp_client::tool_diff_from_output(&tr.output),
                                                     full_output: tr.output,
-                                                    diff_hunks: None,
                                                 };
-                                                if in_chat {
-                                                    ws.active_chat_thread.apply_event(s_ev, &mut ws.mascot_animator);
-                                                    ws.active_chat_thread.apply_event(d_ev, &mut ws.mascot_animator);
-                                                } else {
-                                                    ws.active_thread.apply_event(s_ev, &mut ws.mascot_animator);
-                                                    ws.active_thread.apply_event(d_ev, &mut ws.mascot_animator);
-                                                }
+                                                ws.apply_event_to_target(in_chat, &target_for_tools, s_ev);
+                                                ws.apply_event_to_target(in_chat, &target_for_tools, d_ev);
                                             }
-                                            ws.sync_current_thread_to_pool();
+                                            ws.sync_target_thread_to_pool(in_chat, &target_for_tools);
                                             cx_t.notify();
                                         });
                                     })
                                     .detach();
                                 }
-                                let target_blocks = if in_chat {
-                                    &mut ws.active_chat_thread.blocks
-                                } else {
-                                    &mut ws.active_thread.blocks
-                                };
-                                for b in target_blocks.iter_mut() {
-                                    if let TranscriptBlock::Thinking { is_complete, duration_ms, .. } = b {
-                                        *is_complete = true;
-                                        if duration_ms.is_none() {
-                                            *duration_ms = Some(elapsed_ms);
-                                        }
-                                    }
-                                }
-                                ws.sync_current_thread_to_pool();
+                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
                                 ws.mascot_agent_running = false;
                                 ws.ai_turn_started_at = None;
-                                let thr_title = ws.current_thread().title.clone();
-                                let last_snip = ws
-                                    .current_thread()
-                                    .blocks
-                                    .iter()
-                                    .rev()
-                                    .find_map(|b| match b {
-                                        TranscriptBlock::AssistantMarkdown { text, .. } => {
-                                            Some(text.trim().chars().take(90).collect::<String>())
-                                        }
-                                        _ => None,
-                                    })
-                                    .unwrap_or_else(|| "Response completed".to_string());
-                                ws.notify_ai_turn_result(is_err, &thr_title, &last_snip);
+                                ws.notify_ai_turn_result(is_err, &target_tid, if is_err { "BYOK request failed" } else { "Response completed" });
                             } else {
-                                ws.sync_current_thread_to_pool();
+                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
                             cx.notify();
                         });
@@ -16558,6 +16965,23 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
     /// Actually compacts older conversation blocks into a concise summary block while keeping
     /// the latest 4 turns verbatim, then recomputes real token usage from remaining content.
     pub fn compact_current_thread_real(&mut self) {
+        if self.mascot_agent_running {
+            if !self.prompt_queue.iter().any(|p| p.text == "/compact" && p.in_chat == self.is_chat_pool_active() && p.thread_id == self.current_thread().id && p.project_path == self.project_path) {
+                self.prompt_queue.push(QueuedPrompt {
+                    text: "/compact".into(),
+                    attachments: Vec::new(),
+                    in_chat: self.is_chat_pool_active(),
+                    thread_id: self.current_thread().id.clone(),
+                    project_path: self.project_path.clone(),
+                });
+            }
+            self.settings_status_toast = "Queued /compact for after the active turn".into();
+            return;
+        }
+        if self.current_thread().blocks.len() <= 8 {
+            self.settings_status_toast = "Nothing older than the latest four turns to compact".into();
+            return;
+        }
         let in_chat = self.is_chat_pool_active();
         let th = if in_chat {
             &mut self.active_chat_thread
@@ -16577,21 +17001,25 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             .sum();
         let before = th.meter.used_tokens.max((total_chars_before / 4) as u64).max(1200);
 
-        let keep_tail = 8usize;
+        let keep_tail = 8usize.min(th.blocks.len() - 1);
         if th.blocks.len() > keep_tail {
             let split_at = th.blocks.len() - keep_tail;
             let older = th.blocks.drain(0..split_at).collect::<Vec<_>>();
             let mut summary_lines = Vec::new();
+            let mut previous_summary = String::new();
             for blk in older {
                 match blk {
+                    TranscriptBlock::AssistantMarkdown { text, .. } if text.starts_with("**Compacted Conversation Context") => {
+                        previous_summary = text.chars().take(3_000).collect();
+                    }
                     TranscriptBlock::UserBubble { text, .. } => {
-                        let s: String = text.trim().lines().next().unwrap_or("").chars().take(120).collect();
+                        let s: String = text.trim().chars().take(360).collect();
                         if !s.is_empty() {
                             summary_lines.push(format!("- User: {s}"));
                         }
                     }
                     TranscriptBlock::AssistantMarkdown { text, .. } => {
-                        let s: String = text.trim().lines().next().unwrap_or("").chars().take(120).collect();
+                        let s: String = text.trim().chars().take(360).collect();
                         if !s.is_empty() {
                             summary_lines.push(format!("- Assistant: {s}"));
                         }
@@ -16602,13 +17030,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     _ => {}
                 }
             }
-            let summary_text = if summary_lines.is_empty() {
+            let summary_text = if summary_lines.is_empty() && previous_summary.is_empty() {
                 "Earlier conversation turns compacted.".to_string()
             } else {
                 format!(
-                    "**Compacted Conversation Context ({} earlier events):**\n{}",
+                    "**Compacted Conversation Context ({} earlier events):**\n{}{}",
                     summary_lines.len(),
-                    summary_lines.into_iter().take(24).collect::<Vec<_>>().join("\n")
+                    if previous_summary.is_empty() { String::new() } else { format!("{previous_summary}\n") },
+                    summary_lines.into_iter().rev().take(24).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
                 )
             };
             th.blocks.insert(
@@ -16639,6 +17068,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             summary: format!("Compacted context from {before} to {after} tokens"),
         };
         th.apply_event(ev, &mut self.mascot_animator);
+        th.external_session_id = None;
+        th.external_session_provider = None;
+        if let Some(mut worker) = self.persistent_claude_worker.take() {
+            worker.kill();
+        }
+        self.persistent_claude_meta = None;
+        if let Some(mut worker) = self.persistent_agy_worker.take() {
+            worker.kill();
+        }
+        self.persistent_agy_meta = None;
+        if let Some(mut worker) = self.persistent_protocol_worker.take() {
+            worker.kill_active_turn();
+        }
+        self.persistent_protocol_meta = None;
         self.sync_current_thread_to_pool();
         self.start_mascot_celebrate();
         self.play_mascot_chime(ChimeEvent::SkillOrCompact);
@@ -16652,7 +17095,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         if th.meter.used_tokens == 0 {
             return;
         }
-        let max_tok = th.meter.max_tokens.max(1);
+        if th.meter.max_tokens == 0 {
+            return;
+        }
+        let max_tok = th.meter.max_tokens;
         let pct = (th.meter.used_tokens.saturating_mul(100)) / max_tok;
         let threshold = self.settings.auto_compact_threshold_pct.clamp(50, 98) as u64;
         let tid = th.id.clone();
@@ -17177,12 +17623,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         if self.input_target == InputTarget::TerminalInput
             && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some() || fleet_pty_active)
         {
-            if ctrl && key == "`" {
+            if ctrl && !shift && key == "`" {
                 self.docks.bottom_visible = !self.docks.bottom_visible;
                 cx.notify();
                 return;
             }
-            if ctrl && key == "f" {
+            if ctrl && !shift && key == "f" {
                 self.terminal_search_open = !self.terminal_search_open;
                 if !self.terminal_search_open {
                     self.terminal_search_query.clear();
@@ -17263,13 +17709,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
             }
             if ctrl && shift && key == "c" {
-                let active_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                let active_pty = if fleet_pty_active {
+                    self.fleet_active_terminal_task_id.as_ref().and_then(|tid| self.fleet_task_ptys.get(tid))
+                } else if self.terminal_split_focused && self.split_interactive_pty.is_some() {
                     self.split_interactive_pty.as_ref()
                 } else {
                     self.interactive_pty.as_ref()
                 };
                 if let Some(pty) = active_pty {
-                    cx.write_to_clipboard(ClipboardItem::new_string(pty.visible_text()));
+                    let selected = self.terminal_sel_anchor.zip(self.terminal_sel_end)
+                        .map(|(a, b)| pty_terminal::extract_char_selection(&pty.plain_rows(), a, b))
+                        .unwrap_or_default();
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        if selected.is_empty() { pty.visible_text() } else { selected }
+                    ));
                     self.settings_status_toast = "Copied terminal viewport to clipboard".into();
                     cx.notify();
                     return;
@@ -17277,13 +17730,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             }
             if (ctrl && key == "v") || (shift && key == "insert") {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let target_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
-                        &mut self.split_interactive_pty
+                    if fleet_pty_active {
+                        if let Some(pty) = self.fleet_active_terminal_task_id.as_ref()
+                            .and_then(|tid| self.fleet_task_ptys.get_mut(tid)) {
+                            let _ = pty.write_paste(&text);
+                        }
                     } else {
-                        &mut self.interactive_pty
-                    };
-                    if let Some(pty) = target_pty {
-                        let _ = pty.write_paste(&text);
+                        let target_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+                            &mut self.split_interactive_pty
+                        } else {
+                            &mut self.interactive_pty
+                        };
+                        if let Some(pty) = target_pty {
+                            let _ = pty.write_paste(&text);
+                        }
                     }
                     cx.notify();
                     return;
@@ -20651,9 +21111,6 @@ impl Render for NakrothRootWindow {
         }
         if let Some(toast) = update_ui::render_update_floating_toast(self, cx) {
             root = root.child(toast);
-        }
-        if self.update_changelog_open {
-            root = root.child(update_ui::render_update_changelog_modal(self, cx));
         }
         if let Some((ref done_lbl, _)) = self.ai_done_toast {
             root = root.child(

@@ -658,8 +658,20 @@ impl AgentThread {
                 }
                 animator.set_state(AgentActivityState::Celebrating);
             }
-            AcpStreamEvent::Error { .. } => {
+            AcpStreamEvent::Error { code, message } => {
                 animator.set_state(AgentActivityState::ErrorWarning);
+                self.blocks.push(TranscriptBlock::ToolCard {
+                    call_id: format!("stream-error-{}", self.blocks.len()),
+                    tool_name: "Error".into(),
+                    title: "Agent error".into(),
+                    target_path: None,
+                    completed: true,
+                    is_error: true,
+                    summary: format!("{code}: {message}"),
+                    full_output: message,
+                    expanded: false,
+                    diff_hunks: None,
+                });
             }
             _ => {}
         }

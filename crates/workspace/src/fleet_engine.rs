@@ -362,7 +362,9 @@ impl NakrothRootWindow {
             let model = active_model
                 .filter(|m| !m.trim().is_empty())
                 .or_else(|| conn.fetched_models.first().cloned())
-                .unwrap_or_else(|| "gpt-4o".to_string());
+                .unwrap_or_else(|| if conn.api_format.to_ascii_lowercase().contains("gemini") {
+                    "gemini-2.5-flash".to_string()
+                } else { "gpt-4o".to_string() });
             if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
                 t.phase = TaskPhase::Working;
                 t.status = fleet_core::WorkerStatus::Working;

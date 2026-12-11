@@ -6184,7 +6184,7 @@ fn render_settings_about(
                     false,
                     cx,
                     Box::new(|this, _cx| {
-                        this.update_changelog_open = true;
+                        this.open_update_center();
                         this.settings_open = false;
                     }),
                 ))

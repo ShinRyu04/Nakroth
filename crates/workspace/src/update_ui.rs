@@ -50,7 +50,9 @@ pub fn render_update_floating_toast(
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Option<Div> {
-    if ws.update_toast_dismissed || ws.update_changelog_open {
+    if ws.update_toast_dismissed || ws.update_changelog_open
+        || ws.active_tab_idx.and_then(|idx| ws.open_tabs.get(idx))
+            .is_some_and(|tab| matches!(tab.kind, crate::OpenDocumentKind::UpdateCenter)) {
         return None;
     }
     let upd = ws.available_update.as_ref()?;
@@ -142,7 +144,7 @@ pub fn render_update_floating_toast(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _ev, _win, cx| {
                                                     cx.stop_propagation();
-                                                    this.update_changelog_open = true;
+                                                    this.open_update_center();
                                                     this.update_pill_hovered = false;
                                                     cx.notify();
                                                 }),
@@ -233,6 +235,107 @@ pub fn render_update_floating_toast(
                     ),
             ),
     )
+}
+
+/// Full editor-area update view. The release text is deliberately not shortened.
+pub fn render_update_center_tab(
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let installed = env!("CARGO_PKG_VERSION");
+    let entries = ws.available_update.as_ref()
+        .map(|u| u.changelog.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| updater::builtin_release_changelog(installed));
+    let mut notes = v_flex()
+        .w_full()
+        .gap(px(22.0))
+        .px(px(28.0))
+        .py(px(22.0));
+    for entry in entries {
+        let mut release = v_flex()
+            .w_full()
+            .gap(px(10.0))
+            .pb(px(20.0))
+            .border_b_1()
+            .border_color(t.border_hairline)
+            .child(h_flex()
+                .gap(px(12.0))
+                .items_center()
+                .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary).child(entry.tag.clone()))
+                .child(div().text_size(px(11.0)).text_color(t.text_muted)
+                    .child(entry.published_at.clone()))
+                .when(entry.is_installed, |row| row.child(div()
+                    .text_size(px(10.0)).text_color(t.accent_emerald).child("INSTALLED"))));
+        if !entry.summary.trim().is_empty() {
+            release = release.child(div().text_size(px(14.0)).line_height(px(21.0))
+                .text_color(t.text_primary).child(clean_changelog_text(&entry.summary)));
+        }
+        for raw in entry.detail_lines.iter().flat_map(|detail| detail.lines()) {
+            let line = raw.trim();
+            if line.is_empty() {
+                release = release.child(div().h(px(8.0)));
+                continue;
+            }
+            let heading = line.starts_with('#');
+            let bullet = line.starts_with('-') || line.starts_with('*') || line.starts_with('•');
+            let body = clean_changelog_text(line);
+            release = release.child(h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(9.0))
+                .when(bullet, |row| row.child(div().mt(px(7.0)).size(px(5.0))
+                    .rounded(px(3.0)).bg(palette.primary)))
+                .child(div().flex_1().min_w_0()
+                    .text_size(px(if heading { 14.0 } else { 12.5 }))
+                    .line_height(px(20.0))
+                    .text_color(if heading { t.text_primary } else { t.text_secondary })
+                    .child(body)));
+        }
+        notes = notes.child(release);
+    }
+    let mut actions = h_flex().w_full().items_center().gap(px(10.0))
+        .px(px(28.0)).py(px(14.0))
+        .border_t_1().border_color(t.border_hairline)
+        .bg(t.bg_panel);
+    if let Some(update) = &ws.available_update {
+        let label = if ws.update_downloading { "Downloading & verifying…" } else { "Install & Restart" };
+        actions = actions.child(div().px(px(14.0)).py(px(8.0))
+            .rounded(px(5.0)).bg(palette.primary).cursor_pointer()
+            .text_size(px(12.0)).text_color(t.text_on_accent)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                this.download_and_install_update(cx);
+                cx.notify();
+            })).child(label));
+        let release_url = update.release_url.clone();
+        actions = actions.child(div().px(px(12.0)).py(px(8.0))
+            .cursor_pointer().text_size(px(12.0)).text_color(t.text_secondary)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _ev, _win, cx| {
+                cx.open_url(&release_url);
+            })).child("GitHub Releases ↗"));
+    }
+    actions = actions.child(div().px(px(12.0)).py(px(8.0))
+        .rounded(px(5.0)).bg(t.bg_elevated).cursor_pointer()
+        .text_size(px(12.0)).text_color(t.text_primary)
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+            this.check_for_updates_status(cx);
+            cx.notify();
+        })).child("Check for updates"));
+    v_flex().size_full().min_h_0().bg(t.bg_editor)
+        .child(v_flex().w_full().px(px(28.0)).py(px(20.0))
+            .border_b_1().border_color(t.border_hairline)
+            .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_primary).child("Update Center"))
+            .child(div().text_size(px(12.0)).text_color(t.text_secondary)
+                .child(format!("Installed v{installed}  ·  Available {}  ·  {}",
+                    ws.available_update.as_ref().map(|u| u.tag.as_str()).unwrap_or("up to date"),
+                    ws.available_update.as_ref().map(|u| u.asset.filename.as_str()).unwrap_or("No package pending")))))
+        .child(v_flex().id("update-center-notes").flex_1().min_h_0()
+            .overflow_y_scroll().track_scroll(&ws.update_ledger_scroll_handle).child(notes))
+        .child(actions)
 }
 
 fn clean_changelog_text(raw: &str) -> String {

@@ -73,43 +73,15 @@ pub struct ToolDiffHunk {
     pub unified_patch: String,
 }
 
-/// Infers the native context window capacity (in tokens) from a model identifier
-/// when the CLI/API does not explicitly emit a `contextWindow` / `context_window_max` field.
+/// Return an explicitly advertised capacity in a model identifier, or 0 when unknown.
+/// Provider-reported context windows take precedence over this fallback.
 pub fn infer_context_window_for_model(model: &str) -> u64 {
     let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() {
-        return 200_000;
+    if m.contains("[1m]") || m.contains("[1000k]") {
+        1_000_000
+    } else {
+        0
     }
-    if m.contains("[1m]") || m.contains("1m") || m.contains("1000k") {
-        return 1_000_000;
-    }
-    if m.contains("gemini") || m.contains("hydrogen") || m.contains("helium") {
-        return 1_000_000;
-    }
-    if m.contains("gpt-4.1") {
-        return 1_000_000;
-    }
-    if m.contains("gpt-5") || m.contains("gpt-6") || m.contains("codex") {
-        return 400_000;
-    }
-    if m.contains("o3") || m.contains("o4") || m.contains("o1") {
-        return 200_000;
-    }
-    if m.contains("grok-4") || m.contains("grok-3") {
-        return 256_000;
-    }
-    if m.contains("gpt-4o")
-        || m.contains("deepseek")
-        || m.contains("qwen")
-        || m.contains("llama-3")
-        || m.contains("mistral")
-    {
-        return 128_000;
-    }
-    if m.contains("claude") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
-        return 200_000;
-    }
-    200_000
 }
 
 fn extract_context_window_from_json(val: &serde_json::Value) -> u64 {
@@ -135,7 +107,7 @@ fn extract_context_window_from_json(val: &serde_json::Value) -> u64 {
             }
             if !model_key.is_empty() {
                 let inf = infer_context_window_for_model(model_key);
-                if inf != 200_000 {
+                if inf > 0 {
                     return inf;
                 }
             }
@@ -526,6 +498,35 @@ fn format_smart_tool_title(tool_name: &str, raw_input: &serde_json::Value) -> (S
     (title, target_path)
 }
 
+/// Only surface patches that were actually returned by the provider.
+pub fn tool_diff_from_output(output: &str) -> Option<Vec<ToolDiffHunk>> {
+    let mut hunks = Vec::new();
+    let mut current = String::new();
+    for line in output.lines() {
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            if let Some(hunk) = parse_tool_patch(&current) { hunks.push(hunk); }
+            current.clear();
+        }
+        if line.starts_with("diff --git ") || !current.is_empty() || line.starts_with("--- ") {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if let Some(hunk) = parse_tool_patch(&current) { hunks.push(hunk); }
+    (!hunks.is_empty()).then_some(hunks)
+}
+
+fn parse_tool_patch(patch: &str) -> Option<ToolDiffHunk> {
+    if !patch.lines().any(|line| line.starts_with("@@ ")) { return None; }
+    let file = patch.lines().find_map(|line| line.strip_prefix("+++ b/"))
+        .or_else(|| patch.lines().find_map(|line| line.strip_prefix("--- a/")))
+        .or_else(|| patch.lines().find_map(|line| line.strip_prefix("+++ ")))?;
+    if file == "/dev/null" || file.trim().is_empty() { return None; }
+    let added = patch.lines().filter(|line| line.starts_with('+') && !line.starts_with("+++")).count();
+    let removed = patch.lines().filter(|line| line.starts_with('-') && !line.starts_with("---")).count();
+    Some(ToolDiffHunk { file: PathBuf::from(file), added, removed, unified_patch: patch.to_string() })
+}
+
 fn summarize_tool_output(raw: &str, is_error: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -778,8 +779,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                         call_id,
                                         is_error: is_err,
                                         summary: summarize_tool_output(&full_output, is_err),
+                                        diff_hunks: tool_diff_from_output(&full_output),
                                         full_output,
-                                        diff_hunks: None,
                                     });
                                 }
                             }
@@ -800,8 +801,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                         call_id,
                                         is_error: is_err,
                                         summary: summarize_tool_output(&full_output, is_err),
+                                        diff_hunks: tool_diff_from_output(&full_output),
                                         full_output,
-                                        diff_hunks: None,
                                     });
                                 } else if !full_output.is_empty() {
                                     events.push(AcpStreamEvent::ToolCallStreaming {
@@ -1134,8 +1135,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                 call_id,
                                 is_error: is_err,
                                 summary,
+                                diff_hunks: tool_diff_from_output(&full_output),
                                 full_output,
-                                diff_hunks: None,
                             });
                         }
                     }
@@ -1494,8 +1495,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                             call_id,
                             is_error,
                             summary,
+                            diff_hunks: tool_diff_from_output(&full_output),
                             full_output,
-                            diff_hunks: None,
                         });
                     }
                 }
@@ -1528,6 +1529,40 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                             });
                         }
                     }
+                    "file_change" => {
+                        let path = item.get("changes").and_then(|v| v.as_array())
+                            .and_then(|changes| changes.first())
+                            .and_then(|change| change.get("path"))
+                            .and_then(|v| v.as_str());
+                        let title = path.map(|p| format!("Edit · {p}"))
+                            .unwrap_or_else(|| "Edit files".to_string());
+                        if !done {
+                            events.push(AcpStreamEvent::ToolCallStarted {
+                                call_id: iid,
+                                tool_name: "Edit".into(),
+                                title,
+                                raw_input: item.clone(),
+                                target_path: path.map(PathBuf::from),
+                            });
+                        } else {
+                            // A completed item can arrive without a preceding started item.
+                            events.push(AcpStreamEvent::ToolCallStarted {
+                                call_id: iid.clone(),
+                                tool_name: "Edit".into(),
+                                title,
+                                raw_input: item.clone(),
+                                target_path: path.map(PathBuf::from),
+                            });
+                            let patch = item.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+                            events.push(AcpStreamEvent::ToolCallCompleted {
+                                call_id: iid,
+                                is_error: false,
+                                summary: "Files changed".into(),
+                                diff_hunks: tool_diff_from_output(patch),
+                                full_output: patch.to_string(),
+                            });
+                        }
+                    }
                     "command_execution" => {
                         let cmd_txt = item
                             .get("command")
@@ -1553,8 +1588,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                 call_id: iid,
                                 is_error: code != 0,
                                 summary: summarize_tool_output(&out, code != 0),
+                                diff_hunks: tool_diff_from_output(&out),
                                 full_output: out,
-                                diff_hunks: None,
                             });
                         }
                     }
@@ -1623,8 +1658,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         call_id,
                         is_error: is_err,
                         summary: summarize_tool_output(&full_output, is_err),
+                        diff_hunks: tool_diff_from_output(&full_output),
                         full_output,
-                        diff_hunks: None,
                     });
                 }
             }
@@ -1642,8 +1677,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 call_id,
                 is_error,
                 summary: summarize_tool_output(&full_output, is_error),
+                diff_hunks: tool_diff_from_output(&full_output),
                 full_output,
-                diff_hunks: None,
             });
         }
         // OpenCode `--format json` and Gemini `--output-format stream-json` text/reasoning parts
@@ -1700,8 +1735,8 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 call_id: val.get("tool_use_id").or_else(|| val.get("id")).and_then(|v| v.as_str()).unwrap_or("c0").to_string(),
                 is_error,
                 summary,
+                diff_hunks: tool_diff_from_output(&full_output),
                 full_output,
-                diff_hunks: None,
             });
         }
         "permission_request" => {
@@ -2084,6 +2119,24 @@ mod tests {
     }
 
     #[test]
+    fn retains_real_edit_patch_and_codex_file_change_card() {
+        let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let event = serde_json::json!({"type":"tool_result","tool_use_id":"edit-1","content":patch});
+        let events = parse_acp_jsonl_line(&event.to_string());
+        assert!(events.iter().any(|e| matches!(e,
+            AcpStreamEvent::ToolCallCompleted { diff_hunks: Some(hunks), .. }
+            if hunks.len() == 1 && hunks[0].file == PathBuf::from("src/a.rs")
+                && hunks[0].added == 1 && hunks[0].removed == 1)));
+        let file_change = r#"{"type":"item.completed","item":{"id":"edit-2","type":"file_change","changes":[{"path":"src/a.rs","kind":"update"}]}}"#;
+        let events = parse_acp_jsonl_line(file_change);
+        assert!(events.iter().any(|e| matches!(e,
+            AcpStreamEvent::ToolCallStarted { title, target_path: Some(path), .. }
+            if title.contains("src/a.rs") && path == &PathBuf::from("src/a.rs"))));
+        assert!(events.iter().any(|e| matches!(e,
+            AcpStreamEvent::ToolCallCompleted { diff_hunks: None, .. })));
+    }
+
+    #[test]
     fn parses_real_claude_stream_json_and_codex_json_events() {
         let lines = [
             r#"{"type":"system","session_id":"sess-42","model":"claude-sonnet-4-6","cwd":"D:\\Nakroth\\App"}"#,
@@ -2192,10 +2245,10 @@ mod tests {
     #[test]
     fn parses_claude_model_usage_real_context_window_and_infers_model_capacities() {
         assert_eq!(infer_context_window_for_model("claude-opus-4-6[1m]"), 1_000_000);
-        assert_eq!(infer_context_window_for_model("gemini-2.5-pro"), 1_000_000);
-        assert_eq!(infer_context_window_for_model("gpt-5.4-codex"), 400_000);
-        assert_eq!(infer_context_window_for_model("claude-sonnet-4-6"), 200_000);
-        assert_eq!(infer_context_window_for_model("deepseek-chat"), 128_000);
+        assert_eq!(infer_context_window_for_model("gemini-2.5-pro"), 0);
+        assert_eq!(infer_context_window_for_model("gpt-5.4-codex"), 0);
+        assert_eq!(infer_context_window_for_model("claude-sonnet-4-6"), 0);
+        assert_eq!(infer_context_window_for_model("deepseek-chat"), 0);
 
         let result_line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":12000,"output_tokens":800,"cache_read_input_tokens":4000},"modelUsage":{"claude-opus-4-6[1m]":{"inputTokens":12000,"outputTokens":800,"contextWindow":1000000}}}"#;
         let evs = parse_acp_jsonl_line(result_line);

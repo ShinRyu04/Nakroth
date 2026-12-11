@@ -1,0 +1,21 @@
+name: Static Review (No Compile)
+
+on:
+  push:
+    branches:
+      - v1.1.9-public
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  whitespace:
+    name: Check committed patch whitespace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Check patch
+        run: git diff --check HEAD^ HEAD

@@ -407,7 +407,7 @@ pub fn render_topbar(
                                 cx.listener(|this, _ev, _win, cx| {
                                     cx.stop_propagation();
                                     this.update_pill_hovered = false;
-                                    this.update_changelog_open = !this.update_changelog_open;
+                                    this.open_update_center();
                                     cx.notify();
                                 }),
                             )

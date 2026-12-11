@@ -45,6 +45,12 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                 .size(px(14.0))
                 .text_color(palette.primary)
                 .into_any_element()
+        } else if matches!(tab.kind, OpenDocumentKind::UpdateCenter) {
+            svg()
+                .path("fluxicon/extensions.svg")
+                .size(px(14.0))
+                .text_color(palette.primary)
+                .into_any_element()
         } else if matches!(tab.kind, OpenDocumentKind::Analytics) {
             svg()
                 .path("fluxicon/bar-chart-2.svg")
@@ -473,6 +479,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             let active_row = ed.active_point().row;
             compute_breadcrumbs(&rel, &ed.buffer, active_row).join("  ›  ")
         }
+        OpenDocumentKind::UpdateCenter => "Nakroth  ›  Update Center".into(),
         _ => tab.path.display().to_string(),
     };
     let breadcrumbs = h_flex()
@@ -558,6 +565,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             *edge_launched,
             cx,
         ),
+        OpenDocumentKind::UpdateCenter => crate::update_ui::render_update_center_tab(ws, cx),
         OpenDocumentKind::Analytics => crate::analytics_views::render_analytics_dashboard(ws, cx),
         OpenDocumentKind::PowerStudio(kind) => crate::studios_host::render_power_studio_tab(ws, *kind, cx),
     };
@@ -4988,6 +4996,10 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             &mut this.interactive_pty
                         };
                         if let Some(pty) = target_pty {
+                            let steps = (dy.abs() / row_h.max(1.0)).ceil().clamp(0.0, 12.0) as usize;
+                            if steps == 0 {
+                                return;
+                            }
                             if pty.is_alternate_screen() {
                                 let (row, col) = crate::workspace_ui_helpers::terminal_point_to_cell(
                                     ev.position,
@@ -5001,17 +5013,17 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     term_rows_count,
                                     term_cols as usize,
                                 );
-                                if dy != 0.0 {
-                                    if let Some(seq) = pty.wheel_sequence(dy > 0.0, col + 1, row + 1) {
+                                if let Some(seq) = pty.wheel_sequence(dy > 0.0, col + 1, row + 1) {
+                                    for _ in 0..steps {
                                         let _ = pty.write_input(&seq);
                                     }
                                 }
                             } else {
                                 let cur = pty.scrollback();
                                 if dy > 0.0 {
-                                    pty.set_scrollback(cur.saturating_add(4));
+                                    pty.set_scrollback(cur.saturating_add(steps));
                                 } else if dy < 0.0 {
-                                    pty.set_scrollback(cur.saturating_sub(4));
+                                    pty.set_scrollback(cur.saturating_sub(steps));
                                 }
                             }
                         }

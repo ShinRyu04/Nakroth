@@ -3661,6 +3661,13 @@ impl FleetWorkerRunner {
                     "messages": [{ "role": "user", "content": format!("Worktree CWD: {cwd}\n\n{prompt}") }]
                 });
                 (u, b.to_string())
+            } else if fmt.contains("gemini") {
+                let u = format!("{base}/models/{model}:generateContent");
+                let b = serde_json::json!({
+                    "system_instruction": { "parts": [{ "text": format!("You are a Nakroth Fleet worker operating inside isolated worktree `{cwd}`. Provide concise, actionable engineering results.") }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
+                });
+                (u, b.to_string())
             } else {
                 let u = if base.ends_with("/chat/completions") {
                     base.to_string()
@@ -3679,6 +3686,7 @@ impl FleetWorkerRunner {
             let mut cmd = Command::new(curl_bin);
             cmd.args([
                 "-sS",
+                "--fail",
                 "--connect-timeout",
                 "20",
                 "--max-time",
@@ -3696,6 +3704,8 @@ impl FleetWorkerRunner {
                         "-H",
                         "anthropic-version: 2023-06-01",
                     ]);
+                } else if fmt.contains("gemini") {
+                    cmd.args(["-H", &format!("x-goog-api-key: {}", api_key.trim())]);
                 } else {
                     cmd.args(["-H", &format!("Authorization: Bearer {}", api_key.trim())]);
                 }
@@ -3725,6 +3735,9 @@ impl FleetWorkerRunner {
                                         .or_else(|| {
                                             v.pointer("/content/0/text").and_then(|c| c.as_str())
                                         })
+                                        .or_else(|| {
+                                            v.pointer("/candidates/0/content/parts/0/text").and_then(|c| c.as_str())
+                                        })
                                         .map(str::to_string)
                                 })
                                 .unwrap_or_else(|| {
@@ -3740,10 +3753,14 @@ impl FleetWorkerRunner {
                                     line: line.to_string(),
                                 });
                             }
-                            let code = if out.status.success() {
+                            let api_error = serde_json::from_str::<serde_json::Value>(&raw)
+                                .ok()
+                                .and_then(|v| v.get("error").cloned())
+                                .is_some();
+                            let code = if out.status.success() && !api_error {
                                 0
                             } else {
-                                out.status.code().unwrap_or(-1)
+                                out.status.code().filter(|code| *code != 0).unwrap_or(-1)
                             };
                             let _ = tx.send(FleetWorkerEvent::Finished {
                                 task_id,
