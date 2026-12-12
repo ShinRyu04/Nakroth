@@ -335,6 +335,8 @@ const onDidChangeDoc = new EventEmitter();
 const onDidSaveDoc = new EventEmitter();
 const onDidCloseDoc = new EventEmitter();
 const onDidChangeConfig = new EventEmitter();
+const onDidChangeWorkspaceFolders = new EventEmitter();
+const documentContentProviders = new Map();
 const onDidChangeActiveEditor = new EventEmitter();
 const onDidChangeColorTheme = new EventEmitter();
 
@@ -728,8 +730,7 @@ const vscodeShim = {
         send({ type: 'open_file', path: target });
         return undefined;
       }
-      send({ type: 'log', level: 'info', message: `Unhandled command: ${id}` });
-      return undefined;
+      throw new Error(`Command is not registered: ${id}`);
     },
     async getCommands(_filterInternal) { return Array.from(registeredCommands.keys()); },
   },
@@ -743,6 +744,7 @@ const vscodeShim = {
     onDidSaveTextDocument: onDidSaveDoc.event,
     onDidCloseTextDocument: onDidCloseDoc.event,
     onDidChangeConfiguration: onDidChangeConfig.event,
+    onDidChangeWorkspaceFolders: onDidChangeWorkspaceFolders.event,
     getConfiguration(section) {
       const prefix = section ? section + '.' : '';
       return {
@@ -779,7 +781,21 @@ const vscodeShim = {
         },
       };
     },
+    registerTextDocumentContentProvider(scheme, provider) {
+      documentContentProviders.set(scheme, provider);
+      return new Disposable(() => documentContentProviders.delete(scheme));
+    },
     async openTextDocument(uriOrPath) {
+      const uri = typeof uriOrPath === 'string' ? Uri.parse(uriOrPath) : uriOrPath;
+      if (uri && documentContentProviders.has(uri.scheme)) {
+        const key = uri.toString();
+        if (docs.has(key)) return docs.get(key);
+        const content = await documentContentProviders.get(uri.scheme).provideTextDocumentContent(uri, new CancellationTokenSource().token);
+        const document = makeTextDocument(key, 'plaintext', String(content || ''));
+        document.uri = uri;
+        docs.set(key, document);
+        return document;
+      }
       const p = typeof uriOrPath === 'string' ? uriOrPath : (uriOrPath.fsPath || uriOrPath.path);
       if (docs.has(p)) return docs.get(p);
       const txt = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
@@ -2168,6 +2184,43 @@ mod tests {
         assert!(NODE_HOST_SCRIPT.contains("getWordRangeAtPosition"));
         assert!(NODE_HOST_SCRIPT.contains("registerInlineCompletionItemProvider"));
         assert!(NODE_HOST_SCRIPT.contains("completions_result"));
+    }
+
+    #[test]
+    fn installed_git_graph_opens_webview_when_available() {
+        let Ok(extension_dir) = std::env::var("NAKROTH_TEST_GIT_GRAPH_DIR") else { return };
+        let dir = PathBuf::from(extension_dir);
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let host = NodeExtensionHost::spawn(
+            &std::env::temp_dir().join(format!("nakroth-git-graph-host-{}", std::process::id())),
+            workspace,
+            &[("mhutchie.git-graph".to_string(), dir.clone(), dir.join("out/extension.js"))],
+        ).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let mut activated = false;
+        let mut opened = false;
+        let mut loaded_repos = false;
+        let mut errors = Vec::new();
+        while std::time::Instant::now() < deadline && !loaded_repos {
+            for event in host.drain_events() {
+                match event {
+                    NodeHostEvent::Activated { ok, error, .. } => {
+                        activated = ok;
+                        if let Some(error) = error { errors.push(error); }
+                        if ok { host.execute_command("git-graph.view"); }
+                    }
+                    NodeHostEvent::WebviewHtml { panel_id, html, .. } if !opened && !html.is_empty() => {
+                        opened = true;
+                        host.post_webview_message(&panel_id, serde_json::json!({"command": "loadRepos", "check": false}));
+                    }
+                    NodeHostEvent::WebviewPostMessage { payload, .. } if payload.get("command").and_then(|v| v.as_str()) == Some("loadRepos") => loaded_repos = true,
+                    NodeHostEvent::Notification { level, message } if level == "error" => errors.push(message),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(activated && opened && loaded_repos, "Git Graph activated={activated} webview={opened} repos={loaded_repos}: {}", errors.join("; "));
     }
 
     #[test]

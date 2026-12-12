@@ -63,6 +63,17 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
         (
+            "v1.1.13",
+            "2026-12-12",
+            "Source Control diffs, PR entry point, and collapsed thinking display.",
+            vec![
+                "Source Control shows every staged and working file, including individual untracked files; each diff compares the correct Git snapshots.",
+                "Git diffs are read-only; New PR opens the GitHub pull request form, and Graph opens the commit history.",
+                "Thinking stays collapsed until opened manually. BYOK tool rounds stop resending older captured screenshots.",
+                "Update Center floats over the workspace and shows complete notes for the latest release only.",
+            ],
+        ),
+        (
             "v1.1.12",
             "2026-12-12",
             "Provider-aware context limits for agent sessions and BYOK connections, Codex session fixes, and targeted terminal input fixes.",
@@ -216,72 +227,35 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
         .collect()
 }
 
-pub fn fetch_recent_release_changelog(current_version: &str) -> Vec<ReleaseChangelogEntry> {
+pub fn fetch_recent_release_changelog(current_version: &str, latest_tag: &str) -> Vec<ReleaseChangelogEntry> {
+    let fallback = || builtin_release_changelog(current_version)
+        .into_iter()
+        .filter(|entry| entry.tag == latest_tag)
+        .collect();
+    if latest_tag.is_empty() || !latest_tag.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
+        return fallback();
+    }
+    let url = format!("https://api.github.com/repos/ShinRyu04/Nakroth/releases/tags/{latest_tag}");
     let mut cmd = crate::hidden_command(curl_bin());
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "6",
-        "-H",
-        "User-Agent: Nakroth-Updater",
-        "https://api.github.com/repos/ShinRyu04/Nakroth/releases?per_page=8",
-    ]);
-    let Ok(out) = cmd.output() else {
-        return builtin_release_changelog(current_version);
-    };
-    if !out.status.success() {
-        return builtin_release_changelog(current_version);
-    }
-    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
-        return builtin_release_changelog(current_version);
-    };
-    let cur_norm = current_version.trim_start_matches('v');
-    let mut entries = Vec::new();
-    for item in arr {
-        let tag = item
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if tag.is_empty() {
-            continue;
-        }
-        let published_at = item
-            .get("published_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(10)
-            .collect::<String>();
-        let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
-        let mut lines: Vec<String> = body
-            .lines()
-            .map(|l| l.trim().trim_start_matches(['-', '*', '#', ' ']).trim())
-            .filter(|l| !l.is_empty() && !l.starts_with("http") && !l.starts_with('|'))
-            .map(|l| l.replace("**", "").replace('`', ""))
-            .collect();
-        let summary = if !lines.is_empty() {
-            lines.remove(0)
-        } else {
-            item.get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Release update")
-                .to_string()
-        };
-        entries.push(ReleaseChangelogEntry {
-            is_installed: tag.trim_start_matches('v') == cur_norm,
-            tag,
-            published_at,
-            summary,
-            detail_lines: lines.into_iter().take(5).collect(),
-        });
-    }
-    if entries.is_empty() {
-        builtin_release_changelog(current_version)
-    } else {
-        entries
-    }
+    cmd.args(["-fsSL", "--max-time", "6", "-H", "User-Agent: Nakroth-Updater", &url]);
+    let Ok(out) = cmd.output() else { return fallback() };
+    if !out.status.success() { return fallback(); }
+    let Ok(item) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return fallback() };
+    if item.get("tag_name").and_then(|v| v.as_str()) != Some(latest_tag) { return fallback(); }
+    let published_at = item.get("published_at").and_then(|v| v.as_str()).unwrap_or("")
+        .chars().take(10).collect::<String>();
+    let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    let mut lines: Vec<String> = body.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect();
+    let summary = if lines.is_empty() {
+        item.get("name").and_then(|v| v.as_str()).unwrap_or("Release update").to_string()
+    } else { lines.remove(0) };
+    vec![ReleaseChangelogEntry {
+        is_installed: latest_tag.trim_start_matches('v') == current_version.trim_start_matches('v'),
+        tag: latest_tag.to_string(),
+        published_at,
+        summary,
+        detail_lines: lines,
+    }]
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
@@ -451,7 +425,7 @@ pub fn check_for_available_update(current_version: &str) -> Result<Option<Availa
     let asset = resolve_platform_asset(&manifest.platforms, candidates)
         .cloned()
         .ok_or_else(|| anyhow!("manifest v{} has no asset for `{key}`", manifest.version))?;
-    let changelog = fetch_recent_release_changelog(current_version);
+    let changelog = fetch_recent_release_changelog(current_version, &manifest.tag);
     Ok(Some(AvailableUpdate {
         version: manifest.version,
         tag: manifest.tag,

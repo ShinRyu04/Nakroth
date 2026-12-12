@@ -6591,6 +6591,38 @@ pub fn render_diff_review_viewer(
     let t = &ws.theme;
     let palette = ws.project_palette();
 
+    if session.read_only {
+        let mut view = v_flex()
+            .id("source-control-diff-scroll")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(t.bg_editor)
+            .p(px(16.0))
+            .gap(px(8.0))
+            .child(div().text_size(px(13.0)).text_color(t.text_primary)
+                .child(format!("Source Control · {}", session.path.display())));
+        if session.hunks.is_empty() {
+            view = view.child(div().text_size(px(12.0)).text_color(t.text_muted)
+                .child("No text changes between these snapshots."));
+        }
+        for rh in &session.hunks {
+            view = view.child(div().text_size(px(11.0)).text_color(t.text_secondary)
+                .child(format!("@@ -{},{} +{},{} @@", rh.hunk.old_start, rh.hunk.old_count,
+                    rh.hunk.new_start, rh.hunk.new_count)));
+            for line in &rh.hunk.lines {
+                let (prefix, text, color) = match line {
+                    git_ui::DiffLine::Added(text) => ("+", text, t.accent_emerald),
+                    git_ui::DiffLine::Removed(text) => ("-", text, t.accent_danger),
+                    git_ui::DiffLine::Context(text) => (" ", text, t.text_secondary),
+                };
+                view = view.child(div().text_size(px(11.5)).text_color(color)
+                    .child(format!("{prefix} {text}")));
+            }
+        }
+        return v_flex().size_full().min_h_0().child(view);
+    }
+
     let mut col = v_flex()
         .id("diff-review-viewer-scroll")
         .flex_1()

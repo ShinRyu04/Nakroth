@@ -3,7 +3,7 @@
 
 #define MyAppName "Nakroth"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.12"
+#define MyAppVersion "1.1.13"
 #endif
 #define MyAppPublisher "ShinRyu04"
 #define MyAppURL "https://github.com/ShinRyu04/Nakroth"

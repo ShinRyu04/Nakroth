@@ -436,7 +436,7 @@ impl AgentThread {
                 self.blocks.push(TranscriptBlock::Thinking {
                     block_id,
                     text: text_delta,
-                    collapsed: false,
+                    collapsed: true,
                     is_complete,
                     duration_ms: final_dur,
                 });
@@ -455,13 +455,11 @@ impl AgentThread {
                     if let TranscriptBlock::Thinking {
                         is_complete,
                         duration_ms,
-                        collapsed,
                         ..
                     } = b
                     {
                         if !*is_complete {
                             *is_complete = true;
-                            *collapsed = true;
                         }
                         if duration_ms.is_none() {
                             *duration_ms = elapsed_think;
@@ -507,13 +505,11 @@ impl AgentThread {
                     if let TranscriptBlock::Thinking {
                         is_complete,
                         duration_ms,
-                        collapsed,
                         ..
                     } = b
                     {
                         if !*is_complete {
                             *is_complete = true;
-                            *collapsed = true;
                         }
                         if duration_ms.is_none() {
                             *duration_ms = elapsed_think;
@@ -668,12 +664,10 @@ impl AgentThread {
                         TranscriptBlock::Thinking {
                             is_complete,
                             duration_ms,
-                            collapsed,
                             ..
                         } => {
                             if !*is_complete {
                                 *is_complete = true;
-                                *collapsed = true;
                             }
                             if duration_ms.is_none() {
                                 *duration_ms = elapsed_think;

@@ -245,6 +245,37 @@ mod tests {
     }
 
     #[test]
+    fn streaming_thinking_starts_collapsed_and_respects_manual_expansion() {
+        use acp_client::AcpStreamEvent;
+        let mut thread = chat::AgentThread::new("th-claude", "Test Claude", "Claude Code");
+        let mut anim = MascotAnimator::default();
+        thread.push_user_message("hello");
+        thread.apply_event(
+            AcpStreamEvent::ThinkingDelta {
+                block_id: "think-0".into(),
+                text_delta: "reasoning".into(),
+                is_complete: false,
+                duration_ms: None,
+            },
+            &mut anim,
+        );
+        let Some(chat::TranscriptBlock::Thinking { collapsed, is_complete, .. }) = thread.blocks.last_mut() else {
+            panic!("streaming thinking block missing");
+        };
+        assert!(!*is_complete);
+        assert!(*collapsed, "streaming thought should be collapsed by default");
+        *collapsed = false; // Simulate the user opening the thought.
+        thread.apply_event(
+            AcpStreamEvent::MessageDelta {
+                message_id: "reply-0".into(),
+                text_delta: "Hi".into(),
+            },
+            &mut anim,
+        );
+        assert!(matches!(thread.blocks.get(1), Some(chat::TranscriptBlock::Thinking { collapsed: false, is_complete: true, .. })));
+    }
+
+    #[test]
     fn trailing_thinking_close_after_message_never_creates_duplicate_thought_card() {
         use acp_client::AcpStreamEvent;
         let mut thread = chat::AgentThread::new("th-byok", "Test BYOK", "Nakroth");

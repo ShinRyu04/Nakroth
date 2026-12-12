@@ -793,6 +793,8 @@ pub struct NakrothRootWindow {
     pub debug_sections_open: [bool; 4],
     pub git_staged_open: bool,
     pub git_changes_open: bool,
+    pub git_collapsed_folders: std::collections::HashSet<String>,
+    pub git_discard_pending: Option<String>,
     pub git_graph_open: bool,
     pub fleet_captain_picker_open: bool,
     pub installed_icon_themes: Vec<vsix_ext::icon_theme::VsCodeIconTheme>,
@@ -1758,6 +1760,8 @@ impl NakrothRootWindow {
             debug_sections_open: [true, true, true, true],
             git_staged_open: true,
             git_changes_open: true,
+            git_collapsed_folders: std::collections::HashSet::new(),
+            git_discard_pending: None,
             git_graph_open: true,
             fleet_captain_picker_open: false,
             installed_icon_themes,
@@ -2090,20 +2094,8 @@ impl NakrothRootWindow {
     }
 
     pub fn open_update_center(&mut self) {
-        let virtual_path = PathBuf::from(&self.project_path).join(".nakroth-update-center");
-        self.mode = WorkspaceMode::Editor;
-        self.update_changelog_open = false;
-        if let Some(idx) = self.open_tabs.iter().position(|tab| tab.path == virtual_path) {
-            self.active_tab_idx = Some(idx);
-            return;
-        }
-        self.open_tabs.push(OpenTab {
-            path: virtual_path,
-            title: "Update Center".into(),
-            is_dirty: false,
-            kind: OpenDocumentKind::UpdateCenter,
-        });
-        self.active_tab_idx = Some(self.open_tabs.len() - 1);
+        self.update_changelog_open = true;
+        self.v114.update_modal_pos = None;
     }
 
     pub fn open_diff_files(&mut self, left: PathBuf, right: PathBuf) {
@@ -2690,7 +2682,7 @@ impl NakrothRootWindow {
         if let Some(host) = &self.node_ext_host {
             host.execute_command(command_id);
             self.output_channels
-                .push("Extensions", format!("Executed command: {command_id}"));
+                .push("Extensions", format!("Command requested: {command_id}"));
         } else {
             self.settings_status_toast =
                 "Node Extension Host not running (no JS extension or node.exe missing)".to_string();
@@ -9425,63 +9417,87 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn git_stage_file(&mut self, rel: &str) {
-        let _ = hidden_command("git")
+        match hidden_command("git")
             .args(["add", "--", rel])
             .current_dir(&self.project_path)
-            .output();
-        self.refresh_git_state();
-        self.output_channels.push("Nakroth", format!("git add {rel}"));
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", format!("Staged {rel}"));
+            }
+            Ok(output) => self.output_channels.push("Git", format!("Stage failed for {rel}: {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => self.output_channels.push("Git", format!("Stage failed for {rel}: {error}")),
+        }
     }
 
     pub fn git_unstage_file(&mut self, rel: &str) {
-        let _ = hidden_command("git")
-            .args(["reset", "HEAD", "--", rel])
+        match hidden_command("git")
+            .args(["restore", "--staged", "--", rel])
             .current_dir(&self.project_path)
-            .output();
-        self.refresh_git_state();
-        self.output_channels
-            .push("Nakroth", format!("git reset HEAD -- {rel}"));
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", format!("Unstaged {rel}"));
+            }
+            Ok(output) => self.output_channels.push("Git", format!("Unstage failed for {rel}: {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => self.output_channels.push("Git", format!("Unstage failed for {rel}: {error}")),
+        }
     }
 
     pub fn git_unstage_all(&mut self) {
-        let _ = hidden_command("git")
-            .args(["reset", "HEAD"])
+        match hidden_command("git")
+            .args(["restore", "--staged", "--", "."])
             .current_dir(&self.project_path)
-            .output();
-        self.refresh_git_state();
-        self.output_channels
-            .push("Nakroth", "Unstaged all changes".to_string());
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", "Unstaged workspace changes");
+            }
+            Ok(output) => self.output_channels.push("Git", format!("Unstage failed: {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => self.output_channels.push("Git", format!("Unstage failed: {error}")),
+        }
     }
 
     pub fn git_discard_file(&mut self, rel: &str) {
+        if self.git_discard_pending.as_deref() != Some(rel) {
+            return;
+        }
+        self.git_discard_pending = None;
+        let path = Path::new(rel);
+        if path.is_absolute() || path.components().any(|component| !matches!(component, std::path::Component::Normal(_))) {
+            self.output_channels.push("Git", format!("Invalid path: {rel}"));
+            return;
+        }
+        let Some(entry) = self.git_changes.iter().find(|entry| entry.path == rel && entry.working.is_some()) else {
+            self.output_channels.push("Git", format!("Change no longer exists: {rel}"));
+            return;
+        };
         let root = PathBuf::from(&self.project_path);
-        let is_untracked = self.git_changes.iter().any(|g| {
-            g.path == rel && matches!(g.working, Some(git_ui::GitFileStatus::Untracked))
-        });
-        if is_untracked {
-            let target = root.join(rel);
-            if target.starts_with(&root) {
-                if target.is_dir() {
-                    let _ = std::fs::remove_dir_all(&target);
-                } else {
-                    let _ = std::fs::remove_file(&target);
-                }
+        let result = if entry.working == Some(git_ui::GitFileStatus::Untracked) {
+            let target = root.join(path);
+            if target.is_file() || target.is_symlink() {
+                std::fs::remove_file(target).map_err(|e| e.to_string())
+            } else {
+                Err("Only untracked files can be discarded individually".to_string())
             }
         } else {
-            let out = hidden_command("git")
-                .args(["checkout", "--", rel])
-                .current_dir(&self.project_path)
-                .output();
-            if out.map(|o| !o.status.success()).unwrap_or(true) {
-                let target = root.join(rel);
-                if target.starts_with(&root) && target.is_file() {
-                    let _ = std::fs::remove_file(&target);
-                }
+            hidden_command("git")
+                .args(["restore", "--worktree", "--", rel])
+                .current_dir(&root)
+                .output()
+                .map_err(|e| e.to_string())
+                .and_then(|output| if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) })
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", format!("Discarded changes in {rel}"));
             }
+            Err(error) => self.output_channels.push("Git", format!("Discard failed for {rel}: {error}")),
         }
-        self.refresh_git_state();
-        self.output_channels
-            .push("Nakroth", format!("Discarded changes in {rel}"));
     }
 
     pub fn git_checkout_branch_action(&mut self, branch: &str) {
@@ -9602,6 +9618,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if msg.is_empty() {
             return;
         }
+        match git_ui::git_has_staged_changes_outside_workspace(std::path::Path::new(&self.project_path)) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.output_channels.push("Git", "Commit stopped: the parent repository has staged changes outside this workspace. Commit or unstage them first.");
+                return;
+            }
+            Err(error) => {
+                self.output_channels.push("Git", format!("Commit stopped: cannot inspect staged files: {error}"));
+                return;
+            }
+        }
         self.git_commit_draft.clear();
         let has_staged = self.git_changes.iter().any(|g| g.staged.is_some());
         let cwd = self.project_path.clone();
@@ -9619,7 +9646,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         // Execute `git` directly via argv (immune to cmd.exe `;` failure and PowerShell/bash injection).
         std::thread::spawn(move || {
             if !has_staged {
-                match hidden_command("git").args(["add", "-A"]).current_dir(&cwd).output() {
+                match hidden_command("git").args(["add", "-A", "--", "."]).current_dir(&cwd).output() {
                     Ok(o) if !o.status.success() => {
                         let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         if !err.is_empty() {
@@ -9698,21 +9725,28 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.play_mascot_chime(ChimeEvent::SkillOrCompact);
     }
 
-    pub fn open_git_diff_review(&mut self, rel_path: &str) {
+    pub fn open_git_diff_review(&mut self, rel_path: &str, staged: bool) {
         let root = PathBuf::from(&self.project_path);
-        let abs = root.join(rel_path);
-        let working = std::fs::read_to_string(&abs).unwrap_or_default();
-        let head = hidden_command("git")
-            .args(["show", &format!("HEAD:{rel_path}")])
-            .current_dir(&root)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let sess = FileReviewSession::from_texts(abs.clone(), head, working);
-        let virtual_path = root.join(format!(".nakroth-diff-{rel_path}"));
-        let title = format!("Diff: {rel_path}");
+        let path = Path::new(rel_path);
+        if path.is_absolute() || path.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
+            || !self.git_changes.iter().any(|change| change.path == rel_path && if staged { change.staged.is_some() } else { change.working.is_some() })
+            || root.join(path).is_dir()
+        {
+            self.output_channels.push("Git", format!("No file change to show for {rel_path}"));
+            return;
+        }
+        let (before, after) = match git_ui::git_change_texts(&root, rel_path, staged) {
+            Ok(texts) => texts,
+            Err(err) => {
+                self.output_channels.push("Git", format!("Cannot show diff for {rel_path}: {err}"));
+                return;
+            }
+        };
+        let mut sess = FileReviewSession::from_texts(root.join(rel_path), before, after);
+        sess.read_only = true;
+        let side = if staged { "staged" } else { "working" };
+        let virtual_path = root.join(format!(".nakroth-diff-{side}-{rel_path}"));
+        let title = format!("{side} diff: {rel_path}");
         if let Some(i) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[i].kind = OpenDocumentKind::DiffReview(sess);
             self.active_tab_idx = Some(i);
@@ -9762,6 +9796,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 ..
             }) = self.open_tabs.get(idx)
             {
+                if sess.read_only { return; }
                 let materialized = sess.materialize_result();
                 if std::fs::write(&sess.path, materialized).is_ok() {
                     Some(sess.path.clone())
@@ -13364,7 +13399,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                 }
                 slash_commands::SlashCommandOutcome::OpenDiffReview => {
                     if let Some(first_dirty) = self.git_changes.first().cloned() {
-                        self.open_git_diff_review(&first_dirty.path);
+                        self.open_git_diff_review(&first_dirty.path, first_dirty.working.is_none());
                     } else {
                         self.docks.left_visible = true;
                         self.docks.active_activity = panels::LeftRailActivity::SourceControl;
@@ -16021,6 +16056,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         }
                                     }
                                 }
+                                // Keep the latest visual observation without resending older screenshots
+                                // on every tool roundtrip. User-provided image attachments remain intact.
+                                messages.retain(|message| {
+                                    !message.pointer("/content/0/text")
+                                        .and_then(|text| text.as_str())
+                                        .is_some_and(|text| text.starts_with("Captured screenshot from `"))
+                                });
                                 messages.extend(screenshots);
                                 continue;
                             }
@@ -21135,6 +21177,9 @@ impl Render for NakrothRootWindow {
         }
         if self.thread_history_open {
             root = root.child(modes_views::render_thread_history_modal(self, cx));
+        }
+        if self.update_changelog_open {
+            root = root.child(update_ui::render_update_changelog_modal(self, cx));
         }
         if let Some((ref proj_lbl, tip_y)) = self.hovered_rail_project {
             if self.rail_project_ctx.is_none() {

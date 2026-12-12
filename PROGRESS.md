@@ -256,46 +256,53 @@ Target: `D:\Nakroth\App` — Native Rust GPUI AI-First IDE & Multi-Agent Cockpit
 - Inspektor pure-Rust untuk Electron `.asar`, Java `.jar`/`.apk`, `.NET` CLR, PE/ELF/Mach-O (entropy, sections, strings), SQLite, direktori game Unity/Unreal/Godot, plus deteksi & builder perintah Ghidra headless (`analyzeHeadless`).
 - *Verifikasi lokal penuh: `79/79` release unit tests PASS (8 crates), `0` workspace warnings, `nakroth.exe --smoke-boot` (`NAKROTH_SMOKE_BOOT_OK RAM: 2.7 MB`), `target\debug` bersih, `phrases_id.json` & `phrases_zh.json` 503 frasa sinkron.*
 
-## Planned for v1.1.11 — Update Center in the editor area
+## v1.1.13 — Source Control and extension checks
 
-> Implementasi awal: tab editor, entry point topbar/Settings/toast, release notes tanpa batas enam baris, dan aksi update sudah dipasang. Belum diuji secara visual dengan catatan rilis pendek dan panjang; item tetap terbuka.
+- [x] Workspace-scoped Git status, untracked file entries, staged/working snapshot diffs, scoped stash, and outside-staged commit guard: `cargo test --release -j 2 -p git_ui --offline` passed 9/9.
+- [x] Installed Git Graph 1.30.0 integration test activated the extension, opened a webview, and requested repository data. `vsix_ext` suite passed 17/17. The rendered graph and every extension category still need manual runtime validation.
+- [x] Windows release build and `--smoke-boot` passed for 1.1.13; a desktop test window opened successfully. Detailed Source Control interaction remains unverified.
 
-- [ ] Replace the cramped `Nakroth Release Ledger` update modal with a full-size Update Center opened as an editor-area tab, following the visual quality and reading space of Nakroth's editor/extension views. Current modal makes longer release notes look small and cuts the visible reading area.
-- Show the complete release notes with readable typography, proper Markdown headings/lists, comfortable spacing, and scrolling inside the content view. Keep installed and available versions, package details, and release history easy to scan.
-- Preserve the existing update actions (`Install & Restart`, `Check for updates`, and GitHub Releases) and the entry points from the topbar update indicator and Settings → About; make them open the new editor-area view.
-- Scope this to the updater UI for v1.1.11. Do not change the Fleet layout or the already published v1.1.10 release. Verify the new view with both short and long release notes before marking this item complete.
+## v1.1.13 — Floating update dialog (implementation; runtime verification pending)
+
+> Update Center now opens as a floating dialog and requests complete release notes for the tag named by `latest.json`. Code paths are in place; UI and network runtime checks remain open.
+
+- [ ] Topbar update indicator, update toast, and Settings → About should open the dialog over the current editor; check all three entries and closing behavior in the final desktop build.
+- [x] Release notes lookup targets one latest tag and no longer truncates the response to five lines (`updater.rs`); this is a source-level implementation check, not a live GitHub response check.
+- [ ] Verify short and long release notes scrolling and `Install & Restart`, `Check for updates`, and `GitHub Releases` actions in the UI.
+- [ ] Verify the current-version state without showing historical entries.
+
 ## BYOK Tool-Calling Audit (Catatan Masalah Terbuka, Belum Diperbaiki)
 
 > Audit statis. Jalur native Anthropic/Gemini/Responses dan Fleet BYOK untuk worktree mengiklankan schema tool dan meneruskan hasil ke model dalam loop terbatas. Anthropic JSON non-stream mempertahankan blok tool, dan Gemini menggabungkan beberapa functionResponse dalam satu pesan. Fleet tanpa worktree tetap memakai jawaban satu request tanpa tool. Seluruh jalur masih memakai curl; tidak ada compile atau tes provider runtime.
 
 - [ ] B1. Anthropic, Gemini, dan OpenAI Responses kini mengirim schema native dari daftar tool OpenAI-compatible dan memproses balasan tool melalui `run_local_tool` dalam loop terbatas. Anthropic mempertahankan blok thinking/signature saat tool continuation; perlu uji provider nyata untuk payload, multi-call, dan cancel.
 - [ ] B2. Executor native OpenAI-compatible digunakan kembali pada Anthropic/Gemini/Responses dengan keluaran tool maksimal 4.000 karakter dan gambar maksimal 2 MB; belum ada uji runtime lintas format.
-- [ ] B3. Fleet worker BYOK di worktree sekarang mengirim schema native OpenAI-compatible, Anthropic, Gemini, dan Responses; menjalankan read/list/grep/edit/write melalui helper dengan pemeriksaan path; serta mengirim hasil tool ke model hingga 8 langkah dan 8 call per respons. Cancel mencegah call berikutnya setelah request berjalan, tetapi request curl saat itu masih bisa menunggu hingga 180 detik. Tanpa worktree Fleet tetap satu request tanpa tool; jalur Responses tanpa worktree kini memakai endpoint, payload, dan parser teks Responses. Perlu uji provider, cancel, dan patch edit nyata sebelum ditandai selesai.
+- [ ] B3. Fleet worker BYOK di worktree mengirim schema native OpenAI-compatible, Anthropic, Gemini, dan Responses; menjalankan read/list/grep/edit/write melalui helper dengan pemeriksaan path. Loop dikonfigurasi hingga 8 request/8 call per respons, tetapi batas `step == 7` mengakhiri eksekusi tool sebelum putaran terakhir. Cancel menahan call berikutnya tetapi request curl aktif bisa menunggu 180 detik. Perlu uji provider, batas loop, cancel, dan patch edit nyata.
 - [ ] B4. Seluruh request BYOK bergantung pada `curl.exe`/`curl` di PATH; bila curl tidak ada langsung muncul `BYOK curl error`. Workspace belum memiliki dependensi HTTP Rust untuk fallback; perlu implementasi transport yang teruji sebelum klaim selesai.
 - [ ] B5. Tag `<tool_call>` masih menjadi fallback teks pasca-respons dan tidak melanjutkan model dalam turn yang sama. Native tool loop sekarang tersedia untuk Anthropic/Gemini/Responses tetapi perlu uji runtime.
 ## Context Window Meter Audit (Catatan Masalah Terbuka, Belum Diperbaiki)
 
-> Perubahan awal: default kapasitas kini unknown (`0`), inferensi dari nama model non-eksplisit dibuang, dan kedua tabel tebakan disatukan. Metadata kapasitas provider/model yang tidak mengirim ukuran masih belum tersedia. Belum compile atau uji runtime.
+> Audit v1.1.12 (2026-12-12): default unknown (`0`), inferensi model dibatasi pada ID yang eksplisit/dikenali, tabel kapasitas disatukan, dan metadata model dari katalog dapat disimpan. Release CI v1.1.12 berhasil build lintas platform; uji kapasitas provider nyata dan perilaku meter saat berpindah model masih terbuka.
 
-- [ ] W1. `max_tokens` default hardcoded `200_000` di `ContextMeterState::default()` (`crates/agent_panel/src/companion_bar.rs`), diwarisi `AgentThread::new` dan node Fleet (`default_fleet_max_tokens`, `crates/fleet_core/src/lib.rs`) — meter selalu tampil 200k bila provider tidak melaporkan kapasitas sendiri.
-- [ ] W2. Kapasitas asli hanya terbaca bila provider mengirim `contextWindow` / `context_window_max` / `context_window` di JSON (`extract_context_window_from_json`, `crates/acp_client/src/lib.rs`); agent seperti OMP/OpenCode/BYOK SSE sering tidak mengirimnya.
-- [ ] W3. Bila hanya ada nama model, dipakai `infer_context_window_for_model` (`crates/acp_client/src/lib.rs`) — tabel tebakan hardcoded: Claude/Opus/Sonnet/Haiku 200k, Gemini 1M, GPT-5/6/Codex 400k, fallback 200k; model Claude 1M tetap tampil 200k kecuali ID mengandung `[1m]`.
-- [ ] W4. Dua sumber angka tidak konsisten: `chat_core::model_context_window` (`crates/chat_core/src/lib.rs`) memakai Claude 200k, GPT/DeepSeek/Qwen/Kimi 128k, default 64k, berbeda dengan tabel `acp_client`.
-- [ ] W5. Katalog model (`fetched_models: Vec<String>`) hanya menyimpan nama model, tanpa ukuran context, jadi tidak ada jalur lain untuk mengetahui kapasitas asli.
-- [ ] W6. Jalur BYOK juga mengirim `context_window_max` dari fungsi tebakan yang sama (`crates/workspace/src/lib.rs`, baris 15516, 15636, 16015, 16191).
-- [ ] W7. Satu-satunya nilai akurat saat ini datang dari provider yang melaporkan kapasitasnya sendiri (mis. Claude Code `modelUsage.<model>.contextWindow`).
+- [x] W1. Default kapasitas meter dan node Fleet sekarang `0` (unknown), bukan `200_000`; UI menampilkan `/?` sampai kapasitas tersedia (`companion_bar.rs`, `fleet_core/src/lib.rs`). Diverifikasi dari source v1.1.12; uji provider nyata tetap dicatat di W2/W6.
+- [ ] W2. Kapasitas bisa dibaca dari `contextWindow` / `context_window_max` / `context_window` pada usage, `modelUsage` model aktif, dan beberapa metadata model katalog. Bila provider tidak mengirim ukuran di semua jalur tersebut, kapasitas tetap unknown; perlu uji provider nyata termasuk OMP/OpenCode/BYOK.
+- [x] W3. Inferensi luas dari nama model telah dibuang: hanya ID dengan `[1m]`/`[1000k]` atau keluarga Claude tertentu yang menghasilkan kapasitas, model lain `0` (unknown); kapasitas yang dilaporkan provider diutamakan. Tes `parses_claude_model_usage_real_context_window_and_infers_model_capacities` lulus pada v1.1.12.
+- [x] W4. `chat_core::model_context_window` sekarang menggunakan `acp_client::infer_context_window_for_model`; tabel hardcoded kedua yang berbeda telah dihapus (`chat_core/src/lib.rs`).
+- [x] W5. Koneksi API kini menyimpan `fetched_context_windows` dan `context_window_overrides` per model di samping daftar nama; metadata kapasitas katalog yang tersedia dapat dipakai dan disimpan (`settings_core/src/lib.rs`, `acp_client/src/sync.rs`, `workspace/src/lib.rs`). Tes `connection_context_is_scoped_and_backward_compatible` lulus. Provider yang tidak mengirim metadata tetap unknown; uji provider nyata di W2/W6.
+- [ ] W6. Jalur BYOK kini membaca kapasitas dari usage provider, metadata katalog, atau override tersimpan, bukan otomatis mengirim tebakan nama model. Bila usage tidak memuat kapasitas, `context_window_for_usage` mengembalikan `0`; validasi meter dan prioritas saat berganti model/provider masih diperlukan.
+- [ ] W7. Kapasitas kini juga dapat berasal dari metadata katalog dan override per koneksi, selain laporan langsung provider. Nilai override berasal dari pengguna; keakuratan metadata lintas provider, pergantian model, dan fallback unknown masih perlu diverifikasi di runtime.
 ## Context Payload Bloat Audit (Catatan Masalah Terbuka, Belum Diperbaiki)
 
-> Perubahan awal: output `run_command` dibatasi 8.000 karakter, hasil tool berikutnya 4.000 karakter, dan screenshot dikumpulkan setelah seluruh respons tool (maksimal 2 MB per gambar). Budget payload total/multi-step dan format native masih perlu divalidasi; belum compile.
+> Audit v1.1.12 (2026-12-12): output `run_command` dibatasi 8.000 karakter, hasil tool berikutnya 4.000 karakter, dan screenshot maksimal 2 MB per gambar. Release CI sudah build lintas platform; budget total payload/multi-step dan provider runtime belum diverifikasi.
 
 - [ ] T1. Setiap step BYOK OpenAI-format mengirim ulang SELURUH `messages` (history + hasil tool sebelumnya), loop tool hingga 12 step (`crates/workspace/src/lib.rs`) — output lama ikut terkirim berulang kali.
-- [ ] T2. Output `run_command` dipotong pada 200.000 karakter (`crates/workspace/src/lib.rs`), bukan ribuan — satu command bertele-tele bisa langsung memenuhi context.
-- [ ] T3. Hasil tool di-push utuh ke `messages` sebagai role `tool` (`crates/workspace/src/lib.rs`), termasuk screenshot PNG yang di-embed base64 sebagai pesan user.
+- [x] T2. Hasil gabungan stdout/stderr `run_command` sekarang dipotong menjadi 8.000 karakter sebelum masuk ke respons tool (`workspace/src/lib.rs`); role tool kemudian dibatasi 4.000 karakter. Pemakaian memori saat menangkap output dan budget total multi-step masih terbuka di T1/T3.
+- [ ] T3. Respons tool teks kini dibatasi 4.000 karakter dan screenshot PNG maksimal 2 MB per gambar; gambar ditambahkan sebagai pesan user setelah tool selesai. Belum ada budget gabungan untuk semua hasil/gambar/step, dan gambar lama dapat ikut terkirim ulang pada request berikutnya. Perlu uji payload multi-step.
 - [ ] T4. History BYOK dibatasi hanya 36 turn / 64.000 karakter dengan clip per pesan 8.000 karakter (`crates/workspace/src/lib.rs`).
 
 ## AI Message Send & Prompt Queue Audit (Catatan Masalah Terbuka, 11 Desember 2026)
 
-> Implementasi awal ada pada queue payload/thread asal, routing stream BYOK, error event, dan watchdog. Belum ada reproduksi runtime atau compile sesuai instruksi pengguna; checklist tetap terbuka sampai validasi provider. Q1 semula salah karena pencarian hanya mencakup `workspace/src`.
+> Implementasi awal ada pada queue payload/thread asal, routing stream BYOK, error event, dan watchdog. Release CI v1.1.12 telah build; reproduksi runtime lintas provider belum dilakukan, sehingga checklist ini tetap terbuka. Q1 semula salah karena pencarian hanya mencakup `workspace/src`.
 
 - [ ] Q1. **Queue tertahan ketika thread asal tidak terbuka:** ticker di `crates/nakroth/src/main.rs` sudah memanggil `maybe_dispatch_queued_prompt`; klaim sebelumnya tentang tidak adanya callsite salah. Dispatcher kini menjaga prompt bila gagal terkirim dan menjalankan item hanya ketika thread asal aktif. UI menjelaskan syarat itu. Verifikasi transisi idle, kegagalan pengiriman, dan penghapusan thread belum dijalankan.
 - [ ] Q2. **Queue global dan identitas asal:** `QueuedPrompt` menyimpan teks, lampiran, pool Chat/Editor, thread ID, dan project path, termasuk prompt mobile dan `/compact`. Dispatch hanya ke thread asal dalam project asal ketika aktif; UI queue dan tombol Clear hanya menampilkan/menghapus project aktif, dan penghapusan thread membuang queue milik project itu. Perubahan konfigurasi provider selama menunggu masih perlu divalidasi.
@@ -320,10 +327,10 @@ Target: `D:\Nakroth\App` — Native Rust GPUI AI-First IDE & Multi-Agent Cockpit
 
 ## Terminal input and scroll (11 Desember 2026)
 
-> Static changes only; no compile or interactive terminal check per request.
+> Perubahan terminal sudah ikut build release CI v1.1.12, tetapi pemeriksaan TUI interaktif primary/split/Fleet belum dilakukan. Klaim Ctrl+Shift+huruf di bawah perlu perbaikan implementasi.
 
 - [ ] Caps Lock: Windows ASCII terminal input now checks the OS toggle state when GPUI supplies a matching one-character key; composed and non-US characters retain GPUI's text. Verify with Caps Lock on/off and Shift in primary, split, and Fleet terminals.
-- [ ] Ctrl+Shift: Kitty keyboard disambiguation now carries Ctrl+Shift+letter; terminal search/toggle shortcuts require Ctrl without Shift. Ctrl+Shift+C copies selected text when present, otherwise the viewport; Fleet paste and copy now target its active PTY. Verify terminal TUIs, copy/paste, and regular Ctrl combinations interactively.
+- [ ] Ctrl+Shift: shortcut pencarian/copy dan pemilihan PTY Fleet sudah diubah, tetapi encoder Kitty saat ini hanya membedakan modified Enter; Ctrl+Shift+huruf masih jatuh ke control byte Ctrl biasa (`pty_terminal.rs`). Implementasi dan uji interaktif TUI/copy-paste masih diperlukan.
 - [ ] Wheel: primary/split PTY scrollback and alternate-screen SGR mouse reporting use bounded wheel delta instead of a fixed 4-line step. Verify touchpad and mouse on primary and alternate screens.
 
 ## Static changes pending runtime checks

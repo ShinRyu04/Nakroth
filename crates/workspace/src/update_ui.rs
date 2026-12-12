@@ -245,10 +245,10 @@ pub fn render_update_center_tab(
     let t = &ws.theme;
     let palette = ws.project_palette();
     let installed = env!("CARGO_PKG_VERSION");
-    let entries = ws.available_update.as_ref()
-        .map(|u| u.changelog.clone())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| updater::builtin_release_changelog(installed));
+    let entries = match &ws.available_update {
+        Some(update) => update.changelog.iter().find(|entry| entry.tag == update.tag).cloned().into_iter().collect::<Vec<_>>(),
+        None => updater::builtin_release_changelog(installed).into_iter().next().into_iter().collect::<Vec<_>>(),
+    };
     let mut notes = v_flex()
         .w_full()
         .gap(px(22.0))
@@ -359,12 +359,10 @@ pub fn render_update_changelog_modal(
     let palette = ws.project_palette();
     let cur = env!("CARGO_PKG_VERSION");
     let mono = crate::resolved_mono_font("JetBrains Mono");
-    let entries = ws
-        .available_update
-        .as_ref()
-        .map(|u| u.changelog.clone())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| updater::builtin_release_changelog(cur));
+    let entries = match &ws.available_update {
+        Some(update) => update.changelog.iter().find(|entry| entry.tag == update.tag).cloned().into_iter().collect::<Vec<_>>(),
+        None => updater::builtin_release_changelog(cur).into_iter().next().into_iter().collect::<Vec<_>>(),
+    };
     let newer_count = entries
         .iter()
         .filter(|e| updater::is_newer_version(cur, &e.tag))
@@ -402,14 +400,14 @@ pub fn render_update_changelog_modal(
         let clean_bullets: Vec<String> = entry
             .detail_lines
             .iter()
-            .map(|l| clean_changelog_text(l))
+            .flat_map(|line| line.lines())
+            .map(clean_changelog_text)
             .filter(|l| {
                 !l.is_empty()
                     && !l.eq_ignore_ascii_case("highlights")
                     && !l.eq_ignore_ascii_case("whats new")
                     && !l.eq_ignore_ascii_case("what's new")
             })
-            .take(6)
             .collect();
 
         let mut details_col = v_flex().flex_1().min_w_0().gap(px(5.0)).child(
@@ -524,6 +522,10 @@ pub fn render_update_changelog_modal(
         );
     }
 
+    if entries.is_empty() {
+        timeline = timeline.child(div().text_size(px(12.0)).text_color(t.text_secondary)
+            .child("Release notes for this version are unavailable. Open GitHub Releases for details."));
+    }
     let ready_label = ws
         .available_update
         .as_ref()
@@ -650,7 +652,7 @@ pub fn render_update_changelog_modal(
                                                         .text_size(px(14.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(t.text_primary)
-                                                        .child("Nakroth Release Ledger"),
+                                                        .child("Nakroth Release Notes"),
                                                 )
                                                 .child(
                                                     div()

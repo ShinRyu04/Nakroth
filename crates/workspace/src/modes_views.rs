@@ -2244,7 +2244,7 @@ pub fn render_transcript_body(
                         format!("{anim_verb}…")
                     };
 
-                    if *is_complete && *collapsed {
+                    if *collapsed {
                         feed = feed.child(
                             h_flex()
                                 .w_full()
