@@ -54,6 +54,7 @@ pub struct V114State {
     pub thread_history_filter: String,
     pub update_modal_pos: Option<(f32, f32)>,
     pub update_modal_drag: Option<(f32, f32)>,
+    pub update_expanded_release: Option<String>,
     // #10 Token/Cost breakdown popover
     pub token_popover_open: bool,
     pub auto_compacted_thread_ids: Vec<String>,
@@ -100,6 +101,7 @@ impl Default for V114State {
             thread_history_filter: "All".to_string(),
             update_modal_pos: None,
             update_modal_drag: None,
+            update_expanded_release: None,
             token_popover_open: false,
             auto_compacted_thread_ids: Vec::new(),
             lang_dropdown_open: false,

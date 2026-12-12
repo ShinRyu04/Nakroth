@@ -68,9 +68,9 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
             "Source Control diffs, PR entry point, and collapsed thinking display.",
             vec![
                 "Source Control shows every staged and working file, including individual untracked files; each diff compares the correct Git snapshots.",
-                "Git diffs are read-only; New PR opens the GitHub pull request form, and Graph opens the commit history.",
+                "Git diffs are read-only; New PR opens the GitHub pull request form, and Graph opens the installed Git Graph extension when available.",
                 "Thinking stays collapsed until opened manually. BYOK tool rounds stop resending older captured screenshots.",
-                "Update Center floats over the workspace and shows complete notes for the latest release only.",
+                "Nakroth Releases Ledger floats over the workspace and shows the complete release history with selectable older versions.",
             ],
         ),
         (
@@ -227,35 +227,44 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
         .collect()
 }
 
-pub fn fetch_recent_release_changelog(current_version: &str, latest_tag: &str) -> Vec<ReleaseChangelogEntry> {
-    let fallback = || builtin_release_changelog(current_version)
-        .into_iter()
-        .filter(|entry| entry.tag == latest_tag)
-        .collect();
-    if latest_tag.is_empty() || !latest_tag.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
-        return fallback();
+fn parse_release_history(body: &[u8], current_version: &str) -> Result<Vec<ReleaseChangelogEntry>> {
+    let releases: Vec<serde_json::Value> = serde_json::from_slice(body)?;
+    let mut entries = Vec::new();
+    for item in releases {
+        if item.get("draft").and_then(|v| v.as_bool()) == Some(true)
+            || item.get("prerelease").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else { continue };
+        if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            continue;
+        }
+        let published_at = item.get("published_at").and_then(|v| v.as_str()).unwrap_or("")
+            .chars().take(10).collect::<String>();
+        let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let mut lines: Vec<String> = body.lines().map(str::trim).map(str::to_owned).collect();
+        let summary = lines.iter().position(|line| !line.is_empty())
+            .map(|index| lines.remove(index))
+            .unwrap_or_else(|| item.get("name").and_then(|v| v.as_str()).unwrap_or("Release update").to_string());
+        entries.push(ReleaseChangelogEntry {
+            is_installed: tag.trim_start_matches('v') == current_version.trim_start_matches('v'),
+            tag: tag.to_string(), published_at, summary, detail_lines: lines,
+        });
     }
-    let url = format!("https://api.github.com/repos/ShinRyu04/Nakroth/releases/tags/{latest_tag}");
+    Ok(entries)
+}
+
+pub fn fetch_recent_release_changelog(current_version: &str, _latest_tag: &str) -> Vec<ReleaseChangelogEntry> {
+    let fallback = || builtin_release_changelog(current_version);
     let mut cmd = crate::hidden_command(curl_bin());
-    cmd.args(["-fsSL", "--max-time", "6", "-H", "User-Agent: Nakroth-Updater", &url]);
+    cmd.args(["-fsSL", "--max-time", "10", "-H", "User-Agent: Nakroth-Updater",
+        "https://api.github.com/repos/ShinRyu04/Nakroth/releases?per_page=100"]);
     let Ok(out) = cmd.output() else { return fallback() };
     if !out.status.success() { return fallback(); }
-    let Ok(item) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return fallback() };
-    if item.get("tag_name").and_then(|v| v.as_str()) != Some(latest_tag) { return fallback(); }
-    let published_at = item.get("published_at").and_then(|v| v.as_str()).unwrap_or("")
-        .chars().take(10).collect::<String>();
-    let body = item.get("body").and_then(|v| v.as_str()).unwrap_or("");
-    let mut lines: Vec<String> = body.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect();
-    let summary = if lines.is_empty() {
-        item.get("name").and_then(|v| v.as_str()).unwrap_or("Release update").to_string()
-    } else { lines.remove(0) };
-    vec![ReleaseChangelogEntry {
-        is_installed: latest_tag.trim_start_matches('v') == current_version.trim_start_matches('v'),
-        tag: latest_tag.to_string(),
-        published_at,
-        summary,
-        detail_lines: lines,
-    }]
+    match parse_release_history(&out.stdout, current_version) {
+        Ok(entries) if !entries.is_empty() => entries,
+        _ => fallback(),
+    }
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
@@ -435,7 +444,42 @@ pub fn check_for_available_update(current_version: &str) -> Result<Option<Availa
     }))
 }
 
+pub fn fetch_release_by_tag(tag: &str, current_version: &str) -> Result<AvailableUpdate> {
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        bail!("invalid release tag");
+    }
+    let url = format!("https://github.com/ShinRyu04/Nakroth/releases/download/{tag}/latest.json");
+    let mut cmd = crate::hidden_command(curl_bin());
+    cmd.args(["-fsSL", "--max-time", "12", &url]);
+    let out = cmd.output().context("failed to fetch release manifest")?;
+    if !out.status.success() { bail!("release {tag} has no install manifest"); }
+    let manifest: RemoteLatestManifest = serde_json::from_slice(&out.stdout)
+        .context("invalid release manifest")?;
+    if manifest.tag != tag || manifest.version.trim_start_matches('v') != tag.trim_start_matches('v') {
+        bail!("release manifest version does not match {tag}");
+    }
+    let candidates = platform_key_candidates_for_kind(detect_current_install_kind());
+    let asset = resolve_platform_asset(&manifest.platforms, candidates)
+        .cloned().ok_or_else(|| anyhow!("release {tag} has no compatible package"))?;
+    validate_asset_checksum(&asset)?;
+    Ok(AvailableUpdate { version: manifest.version, tag: manifest.tag,
+        release_url: manifest.release_url, asset,
+        changelog: fetch_recent_release_changelog(current_version, tag) })
+}
+
+fn validate_asset_checksum(asset: &RemotePlatformAsset) -> Result<()> {
+    let hash = asset.sha256.trim();
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("release package {} has no valid SHA-256 checksum", asset.filename);
+    }
+    if Path::new(&asset.filename).file_name().and_then(|s| s.to_str()) != Some(asset.filename.as_str()) {
+        bail!("unsafe release package filename");
+    }
+    Ok(())
+}
+
 pub fn download_and_verify_update(update: &AvailableUpdate) -> Result<PathBuf> {
+    validate_asset_checksum(&update.asset)?;
     let dest = std::env::temp_dir().join(&update.asset.filename);
     let tmp = dest.with_extension("part");
     let mut cmd = crate::hidden_command(curl_bin());
@@ -458,7 +502,7 @@ pub fn download_and_verify_update(update: &AvailableUpdate) -> Result<PathBuf> {
     let bytes = std::fs::read(&tmp).context("failed to read downloaded installer")?;
     let actual_sha = hex::encode(Sha256::digest(&bytes));
     let expected_sha = update.asset.sha256.trim().to_ascii_lowercase();
-    if !expected_sha.is_empty() && actual_sha != expected_sha {
+    if actual_sha != expected_sha {
         let _ = std::fs::remove_file(&tmp);
         bail!(
             "SHA-256 mismatch for {}: expected {}, got {}",
@@ -536,6 +580,26 @@ pub fn launch_verified_installer(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_history_keeps_complete_notes_and_skips_drafts() {
+        let raw = br#"[{"tag_name":"v1.2.0","body":"Summary\n\nFirst detail\nSecond detail","published_at":"2026-12-12T00:00:00Z"},{"tag_name":"v1.3.0","draft":true}]"#;
+        let entries = parse_release_history(raw, "1.2.0").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_installed);
+        assert_eq!(entries[0].detail_lines.last().unwrap(), "Second detail");
+    }
+
+    #[test]
+    fn release_package_requires_valid_checksum_and_safe_filename() {
+        let mut asset = RemotePlatformAsset { filename: "nakroth.zip".into(),
+            url: "https://example.com/nakroth.zip".into(), sha256: String::new(), size_mb: 1.0 };
+        assert!(validate_asset_checksum(&asset).is_err());
+        asset.sha256 = "a".repeat(64);
+        assert!(validate_asset_checksum(&asset).is_ok());
+        asset.filename = "../nakroth.zip".into();
+        assert!(validate_asset_checksum(&asset).is_err());
+    }
 
     #[test]
     fn compares_semver_versions_correctly() {

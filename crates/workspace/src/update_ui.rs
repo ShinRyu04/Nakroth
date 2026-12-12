@@ -1,6 +1,6 @@
 use crate::updater;
 use crate::NakrothRootWindow;
-use gpui::{div, prelude::*, px, rgba, svg, Context, Div, FontWeight, MouseButton, Rgba};
+use gpui::{div, img, prelude::*, px, rgba, svg, Context, Div, FontWeight, MouseButton, Rgba};
 use ui::{h_flex, v_flex};
 
 /// Anchored hover tooltip rendered directly below the topbar `↓ Update` pill.
@@ -245,9 +245,10 @@ pub fn render_update_center_tab(
     let t = &ws.theme;
     let palette = ws.project_palette();
     let installed = env!("CARGO_PKG_VERSION");
-    let entries = match &ws.available_update {
-        Some(update) => update.changelog.iter().find(|entry| entry.tag == update.tag).cloned().into_iter().collect::<Vec<_>>(),
-        None => updater::builtin_release_changelog(installed).into_iter().next().into_iter().collect::<Vec<_>>(),
+    let entries = if ws.release_history.is_empty() {
+        updater::builtin_release_changelog(installed)
+    } else {
+        ws.release_history.clone()
     };
     let mut notes = v_flex()
         .w_full()
@@ -295,6 +296,18 @@ pub fn render_update_center_tab(
                     .text_color(if heading { t.text_primary } else { t.text_secondary })
                     .child(body)));
         }
+        if !entry.is_installed {
+            let tag = entry.tag.clone();
+            let newer = updater::is_newer_version(installed, &tag);
+            release = release.child(div().px(px(12.0)).py(px(8.0))
+                .rounded(px(5.0)).bg(t.bg_elevated).cursor_pointer()
+                .text_size(px(12.0)).text_color(t.text_primary)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.install_release_version(tag.clone(), cx);
+                }))
+                .child(i18n::tr(if newer { "Install this version" } else { "Return to this version" })));
+        }
         notes = notes.child(release);
     }
     let mut actions = h_flex().w_full().items_center().gap(px(10.0))
@@ -328,7 +341,7 @@ pub fn render_update_center_tab(
         .child(v_flex().w_full().px(px(28.0)).py(px(20.0))
             .border_b_1().border_color(t.border_hairline)
             .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text_primary).child("Update Center"))
+                .text_color(t.text_primary).child(i18n::tr("Nakroth Ledger")))
             .child(div().text_size(px(12.0)).text_color(t.text_secondary)
                 .child(format!("Installed v{installed}  ·  Available {}  ·  {}",
                     ws.available_update.as_ref().map(|u| u.tag.as_str()).unwrap_or("up to date"),
@@ -359,9 +372,10 @@ pub fn render_update_changelog_modal(
     let palette = ws.project_palette();
     let cur = env!("CARGO_PKG_VERSION");
     let mono = crate::resolved_mono_font("JetBrains Mono");
-    let entries = match &ws.available_update {
-        Some(update) => update.changelog.iter().find(|entry| entry.tag == update.tag).cloned().into_iter().collect::<Vec<_>>(),
-        None => updater::builtin_release_changelog(cur).into_iter().next().into_iter().collect::<Vec<_>>(),
+    let entries = if ws.release_history.is_empty() {
+        updater::builtin_release_changelog(cur)
+    } else {
+        ws.release_history.clone()
     };
     let newer_count = entries
         .iter()
@@ -373,21 +387,22 @@ pub fn render_update_changelog_modal(
         .map(|u| u.release_url.clone())
         .unwrap_or_else(|| "https://github.com/ShinRyu04/Nakroth/releases".to_string());
 
-    let modal_w: f32 = 720.0;
-    let modal_h_est: f32 = 560.0;
-    let vw = ws.last_viewport_w.max(820.0);
-    let vh = ws.last_viewport_h.max(640.0);
-    let default_x = ((vw - modal_w) * 0.5).max(20.0);
-    let default_y = ((vh - modal_h_est) * 0.42).max(46.0);
+    let vw = ws.last_viewport_w.max(320.0);
+    let vh = ws.last_viewport_h.max(320.0);
+    let modal_w: f32 = (vw - 24.0).min(680.0);
+    let timeline_h = (vh - 260.0).clamp(48.0, 320.0);
+    let modal_h_est = timeline_h + 230.0;
+    let default_x = ((vw - modal_w) * 0.5).max(12.0);
+    let default_y = ((vh - modal_h_est) * 0.5).max(12.0);
     let (pos_x, pos_y) = ws.v114.update_modal_pos.unwrap_or((default_x, default_y));
     let pos_x = pos_x.clamp(12.0, (vw - modal_w - 12.0).max(12.0));
-    let pos_y = pos_y.clamp(38.0, (vh - 140.0).max(38.0));
+    let pos_y = pos_y.clamp(12.0, (vh - modal_h_est - 12.0).max(12.0));
     let is_moved = ws.v114.update_modal_pos.is_some();
 
     let mut timeline = v_flex()
         .id("nakroth-release-ledger-scroll")
         .w_full()
-        .h(px(330.0))
+        .h(px(timeline_h))
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&ws.update_ledger_scroll_handle)
@@ -417,7 +432,8 @@ pub fn render_update_changelog_modal(
                 .text_color(t.text_primary)
                 .child(clean_summary),
         );
-        for line in &clean_bullets {
+        let expanded = ws.v114.update_expanded_release.as_deref() == Some(entry.tag.as_str());
+        for line in clean_bullets.iter().take(if expanded { clean_bullets.len() } else { 2 }) {
             details_col = details_col.child(
                 h_flex()
                     .gap(px(7.0))
@@ -445,6 +461,43 @@ pub fn render_update_changelog_modal(
                             .text_color(t.text_secondary)
                             .child(line.clone()),
                     ),
+            );
+        }
+
+        if clean_bullets.len() > 2 {
+            let tag = entry.tag.clone();
+            details_col = details_col.child(
+                div()
+                    .mt(px(3.0))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(palette.primary)
+                    .hover(|s| s.text_color(t.text_primary))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        if this.v114.update_expanded_release.as_deref() == Some(tag.as_str()) {
+                            this.v114.update_expanded_release = None;
+                        } else {
+                            this.v114.update_expanded_release = Some(tag.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(i18n::tr(if expanded { "Show less" } else { "Show more" })),
+            );
+        }
+
+        if !entry.is_installed {
+            let tag = entry.tag.clone();
+            details_col = details_col.child(
+                div().mt(px(6.0)).px(px(10.0)).py(px(5.0))
+                    .rounded(px(5.0)).bg(t.bg_elevated)
+                    .border_1().border_color(t.border_hairline)
+                    .cursor_pointer().text_size(px(11.0)).text_color(t.text_primary)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.install_release_version(tag.clone(), cx);
+                    }))
+                    .child(i18n::tr(if is_newer { "Install this version" } else { "Return to this version" })),
             );
         }
 
@@ -535,7 +588,7 @@ pub fn render_update_changelog_modal(
         .available_update
         .as_ref()
         .map(|u| (u.asset.filename.clone(), format!("{:.1} MB · SHA-256", u.asset.size_mb)))
-        .unwrap_or_else(|| ("GitHub Releases".to_string(), "SHA-256 verified".to_string()));
+        .unwrap_or_else(|| ("GitHub Releases".to_string(), "Select a version to install".to_string()));
 
     div()
         .absolute()
@@ -625,20 +678,9 @@ pub fn render_update_changelog_modal(
                                 .gap(px(10.0))
                                 .items_center()
                                 .child(
-                                    div()
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.subtle_bg)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(palette.primary)
-                                        .child("N"),
+                                    img("icon/nakroth.png")
+                                        .size(px(26.0))
+                                        .flex_shrink_0(),
                                 )
                                 .child(
                                     v_flex()
@@ -652,7 +694,7 @@ pub fn render_update_changelog_modal(
                                                         .text_size(px(14.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(t.text_primary)
-                                                        .child("Nakroth Release Notes"),
+                                                        .child(i18n::tr("Nakroth Ledger")),
                                                 )
                                                 .child(
                                                     div()

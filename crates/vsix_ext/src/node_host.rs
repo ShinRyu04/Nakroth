@@ -36,7 +36,9 @@ class EventEmitter {
   }
   fire(data) {
     for (const l of [...this._listeners]) {
-      try { l(data); } catch (e) { send({ type: 'log', level: 'error', message: String(e && e.stack || e) }); }
+      try {
+        Promise.resolve(l(data)).catch(e => send({ type: 'log', level: 'error', message: String(e && e.stack || e) }));
+      } catch (e) { send({ type: 'log', level: 'error', message: String(e && e.stack || e) }); }
     }
   }
   dispose() { this._listeners = []; }
@@ -1208,6 +1210,19 @@ rl.on('line', async (line) => {
     for (const ext of (req.extensions || [])) {
       await activateExtension(ext);
     }
+  } else if (req.type === 'workspace_changed') {
+    const nextRoot = req.workspace_root;
+    if (nextRoot && nextRoot !== workspaceRoot) {
+      try { process.chdir(nextRoot); }
+      catch (e) {
+        send({ type: 'log', level: 'error', message: `Cannot open workspace ${nextRoot}: ${e}` });
+        return;
+      }
+      const removed = { uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 };
+      workspaceRoot = nextRoot;
+      const added = { uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 };
+      onDidChangeWorkspaceFolders.fire({ added: [added], removed: [removed] });
+    }
   } else if (req.type === 'quick_pick_response') {
     const cb = pendingQuickPicks.get(req.request_id);
     if (cb) {
@@ -1936,6 +1951,13 @@ impl NodeExtensionHost {
         }
     }
 
+    pub fn set_workspace_root(&self, root: &Path) {
+        self.send_json(&json!({
+            "type": "workspace_changed",
+            "workspace_root": root.to_string_lossy(),
+        }));
+    }
+
     pub fn notify_open_document(&self, path: &Path, language_id: &str, text: &str) {
         self.send_json(&json!({
             "type": "open_document",
@@ -2187,17 +2209,22 @@ mod tests {
     }
 
     #[test]
-    fn installed_git_graph_opens_webview_when_available() {
+    fn installed_git_graph_discovers_repo_after_workspace_switch() {
         let Ok(extension_dir) = std::env::var("NAKROTH_TEST_GIT_GRAPH_DIR") else { return };
         let dir = PathBuf::from(extension_dir);
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let empty_workspace = std::env::temp_dir().join(format!("nakroth-empty-workspace-{}", std::process::id()));
+        std::fs::create_dir_all(&empty_workspace).unwrap();
         let host = NodeExtensionHost::spawn(
             &std::env::temp_dir().join(format!("nakroth-git-graph-host-{}", std::process::id())),
-            workspace,
+            &empty_workspace,
             &[("mhutchie.git-graph".to_string(), dir.clone(), dir.join("out/extension.js"))],
         ).unwrap();
+        let expected_repo = workspace.to_string_lossy().replace('\\', "/");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         let mut activated = false;
+        let mut initial_scan_done = false;
+        let mut switched = false;
         let mut opened = false;
         let mut loaded_repos = false;
         let mut errors = Vec::new();
@@ -2207,20 +2234,38 @@ mod tests {
                     NodeHostEvent::Activated { ok, error, .. } => {
                         activated = ok;
                         if let Some(error) = error { errors.push(error); }
-                        if ok { host.execute_command("git-graph.view"); }
+
                     }
-                    NodeHostEvent::WebviewHtml { panel_id, html, .. } if !opened && !html.is_empty() => {
+                    NodeHostEvent::WebviewHtml { panel_id, html, .. } if !html.is_empty() => {
                         opened = true;
                         host.post_webview_message(&panel_id, serde_json::json!({"command": "loadRepos", "check": false}));
                     }
-                    NodeHostEvent::WebviewPostMessage { payload, .. } if payload.get("command").and_then(|v| v.as_str()) == Some("loadRepos") => loaded_repos = true,
+                    NodeHostEvent::WebviewPostMessage { payload, .. } if payload.get("command").and_then(|v| v.as_str()) == Some("loadRepos") => {
+                        let repos = payload.get("repos").and_then(|v| v.as_object());
+                        errors.push(format!("discovered repos: {:?}", repos.map(|r| r.keys().collect::<Vec<_>>() )));
+                        loaded_repos = repos.is_some_and(|repos| repos.keys().any(|repo| repo.replace('\\', "/").eq_ignore_ascii_case(&expected_repo)));
+                    }
+                    NodeHostEvent::Log { level, message } => {
+                        if message.contains("Completed searching workspace for new repos") {
+                            initial_scan_done = true;
+                        }
+                        if level == "error" || message.contains("Git Graph") || message.contains("git rev-parse") || message.contains("repo") {
+                            errors.push(message);
+                        }
+                    },
                     NodeHostEvent::Notification { level, message } if level == "error" => errors.push(message),
                     _ => {}
                 }
             }
+            if activated && initial_scan_done && !switched {
+                switched = true;
+                host.set_workspace_root(workspace);
+                host.execute_command("git-graph.view");
+            }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        assert!(activated && opened && loaded_repos, "Git Graph activated={activated} webview={opened} repos={loaded_repos}: {}", errors.join("; "));
+        assert!(activated && opened && loaded_repos, "Git Graph activated={activated} webview={opened} found_repo={loaded_repos}: {}", errors.join("; "));
+        let _ = std::fs::remove_dir(&empty_workspace);
     }
 
     #[test]

@@ -552,5 +552,17 @@
   "No file diffs to display.": "Tidak ada diff file untuk ditampilkan.",
   "Select a commit to inspect its diff.": "Pilih commit untuk melihat diff-nya.",
   "Binary file or mode-only change.": "File biner atau perubahan mode saja.",
-  "Launch Squad in Fleet →": "Jalankan Squad di Fleet →"
+  "Launch Squad in Fleet →": "Jalankan Squad di Fleet →",
+  "Nakroth Releases Ledger": "Nakroth Ledger",
+  "Nakroth Ledger": "Nakroth Ledger",
+  "Show more": "Tampilkan selengkapnya",
+  "Show less": "Tampilkan lebih sedikit",
+  "Install this version": "Pasang versi ini",
+  "Return to this version": "Kembali ke versi ini",
+  "Inline": "Sebaris",
+  "Side by Side": "Berdampingan",
+  "Only line endings or the final newline changed.": "Hanya akhiran baris atau baris baru terakhir yang berubah.",
+  "Both snapshots are empty.": "Kedua versi kosong.",
+  "HTML Source": "Sumber HTML",
+  "Select an HTML file and click Web Preview to start the Live Server. The rendered site opens in your browser; its HTML source appears here.": "Pilih file HTML lalu klik Pratinjau Web untuk menjalankan Live Server. Situs akan terbuka di browser dan sumber HTML-nya muncul di sini."
 }

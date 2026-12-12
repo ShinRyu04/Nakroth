@@ -23,6 +23,7 @@ pub struct FoldRange {
 #[derive(Debug, Clone)]
 pub struct ViewportMetrics {
     pub scroll_offset_y: f32,
+    pub scroll_offset_x: f32,
     pub viewport_height_px: f32,
     pub line_height_px: f32,
     pub overscan_rows: usize,
@@ -32,6 +33,7 @@ impl Default for ViewportMetrics {
     fn default() -> Self {
         Self {
             scroll_offset_y: 0.0,
+            scroll_offset_x: 0.0,
             viewport_height_px: 720.0,
             line_height_px: 21.0,
             overscan_rows: 4,

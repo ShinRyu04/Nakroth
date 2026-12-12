@@ -24,6 +24,8 @@ pub struct FileReviewSession {
     pub hunks: Vec<ReviewHunk>,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub diff_staged: bool,
 }
 
 impl FileReviewSession {
@@ -43,6 +45,7 @@ impl FileReviewSession {
             proposed_text: proposed,
             hunks,
             read_only: false,
+            diff_staged: false,
         }
     }
 

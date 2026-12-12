@@ -105,6 +105,93 @@ pub fn compute_diff_hunks(old_text: &str, new_text: &str) -> Vec<DiffHunk> {
     hunks
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffDisplayRow {
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    pub changed: bool,
+}
+
+/// Align complete snapshots for the Source Control editor, including unchanged lines.
+/// Only the changed middle needs an LCS table; huge middle sections use linear pairing.
+pub fn compute_diff_display_rows(old_text: &str, new_text: &str) -> Vec<DiffDisplayRow> {
+    let old: Vec<&str> = old_text.lines().collect();
+    let new: Vec<&str> = new_text.lines().collect();
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let mut ops: Vec<(Option<usize>, Option<usize>)> = (0..prefix).map(|i| (Some(i), Some(i))).collect();
+    let n = old.len() - prefix - suffix;
+    let m = new.len() - prefix - suffix;
+    if n.saturating_mul(m) <= 250_000 {
+        let mut lcs = vec![0usize; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * (m + 1) + j] = if old[prefix + i] == new[prefix + j] {
+                    1 + lcs[(i + 1) * (m + 1) + j + 1]
+                } else {
+                    lcs[(i + 1) * (m + 1) + j].max(lcs[i * (m + 1) + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && old[prefix + i] == new[prefix + j] {
+                ops.push((Some(prefix + i), Some(prefix + j)));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || lcs[(i + 1) * (m + 1) + j] >= lcs[i * (m + 1) + j + 1]) {
+                ops.push((Some(prefix + i), None));
+                i += 1;
+            } else {
+                ops.push((None, Some(prefix + j)));
+                j += 1;
+            }
+        }
+    } else {
+        ops.extend((prefix..old.len() - suffix).map(|i| (Some(i), None)));
+        ops.extend((prefix..new.len() - suffix).map(|j| (None, Some(j))));
+    }
+    ops.extend((0..suffix).map(|k| (Some(old.len() - suffix + k), Some(new.len() - suffix + k))));
+
+    let mut rows = Vec::with_capacity(ops.len());
+    let mut pos = 0;
+    while pos < ops.len() {
+        if let (Some(i), Some(j)) = ops[pos] {
+            rows.push(DiffDisplayRow {
+                old_line: Some(i + 1), new_line: Some(j + 1),
+                old_text: Some(old[i].to_owned()), new_text: Some(new[j].to_owned()), changed: false,
+            });
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        while pos < ops.len() && (ops[pos].0.is_none() || ops[pos].1.is_none()) {
+            pos += 1;
+        }
+        let removed: Vec<usize> = ops[start..pos].iter().filter_map(|op| op.0).collect();
+        let added: Vec<usize> = ops[start..pos].iter().filter_map(|op| op.1).collect();
+        for k in 0..removed.len().max(added.len()) {
+            let oi = removed.get(k).copied();
+            let ni = added.get(k).copied();
+            rows.push(DiffDisplayRow {
+                old_line: oi.map(|i| i + 1), new_line: ni.map(|j| j + 1),
+                old_text: oi.map(|i| old[i].to_owned()), new_text: ni.map(|j| new[j].to_owned()),
+                changed: true,
+            });
+        }
+    }
+    rows
+}
+
 /// Formats a single `DiffHunk` into a valid unified patch for `git apply --cached`.
 pub fn format_hunk_patch(rel_path: &str, hunk: &DiffHunk) -> String {
     let mut patch = format!(
@@ -212,12 +299,35 @@ fn parse_git_status_porcelain(data: &[u8]) -> Vec<GitStatusEntry> {
 pub fn git_change_texts(repo_root: &Path, rel_path: &str, staged: bool) -> Result<(String, String)> {
     let revision_path = format!("{}{}", git_repo_prefix(repo_root)?, rel_path.replace('\\', "/"));
     let tracked_text = |revision: &str| -> Result<String> {
+        let exists = if revision == "HEAD" {
+            let head = hidden_git().current_dir(repo_root).args(["rev-parse", "--verify", "HEAD"]).output()?;
+            if !head.status.success() {
+                false // An initial repository has no HEAD snapshot.
+            } else {
+                let tree = hidden_git().current_dir(repo_root)
+                    .args(["ls-tree", "--full-tree", "-r", "--name-only", "HEAD", "--", &revision_path]).output()?;
+                if !tree.status.success() {
+                    bail!("git ls-tree failed: {}", String::from_utf8_lossy(&tree.stderr).trim());
+                }
+                !tree.stdout.is_empty()
+            }
+        } else {
+            let index = hidden_git().current_dir(repo_root)
+                .args(["ls-files", "--stage", "--", rel_path]).output()?;
+            if !index.status.success() {
+                bail!("git ls-files failed: {}", String::from_utf8_lossy(&index.stderr).trim());
+            }
+            !index.stdout.is_empty()
+        };
+        if !exists {
+            return Ok(String::new());
+        }
         let output = hidden_git()
             .current_dir(repo_root)
             .args(["show", &format!("{revision}:{revision_path}")])
             .output()?;
         if !output.status.success() {
-            return Ok(String::new()); // New or deleted files have no content on one side.
+            bail!("git show failed: {}", String::from_utf8_lossy(&output.stderr).trim());
         }
         Ok(String::from_utf8(output.stdout)?)
     };
@@ -565,6 +675,15 @@ mod tests {
         let entries = git_status_porcelain(&dir.join("project")).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "inside.txt");
+        let out = hidden_git().current_dir(&dir).args(["add", "project/inside.txt"]).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(git_change_texts(&dir.join("project"), "inside.txt", true).unwrap(), (String::new(), "inside".into()));
+        let out = hidden_git().current_dir(&dir).args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]).output().unwrap();
+        assert!(out.status.success());
+        std::fs::write(dir.join("project/inside.txt"), "changed").unwrap();
+        let out = hidden_git().current_dir(&dir).args(["add", "project/inside.txt"]).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(git_change_texts(&dir.join("project"), "inside.txt", true).unwrap(), ("inside".into(), "changed".into()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -626,7 +745,37 @@ mod tests {
         assert_eq!(git_change_texts(&dir, "a.txt", false).unwrap(), ("staged\n".into(), "working\n".into()));
         std::fs::write(dir.join("new.txt"), "new\n").unwrap();
         assert_eq!(git_change_texts(&dir, "new.txt", false).unwrap(), (String::new(), "new\n".into()));
+        git(&["add", "new.txt"]);
+        assert_eq!(git_change_texts(&dir, "new.txt", true).unwrap(), (String::new(), "new\n".into()));
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert_eq!(git_change_texts(&dir, "a.txt", false).unwrap(), ("staged\n".into(), String::new()));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn display_rows_keep_context_and_align_replacement_lines() {
+        let rows = compute_diff_display_rows("before\nold\nafter\n", "before\nnew\nafter\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].old_line, Some(1));
+        assert_eq!(rows[0].new_line, Some(1));
+        assert!(!rows[0].changed);
+        assert_eq!(rows[1].old_text.as_deref(), Some("old"));
+        assert_eq!(rows[1].new_text.as_deref(), Some("new"));
+        assert_eq!(rows[1].old_line, Some(2));
+        assert_eq!(rows[1].new_line, Some(2));
+        assert!(rows[1].changed);
+        assert_eq!(rows[2].old_text.as_deref(), Some("after"));
+        assert_eq!(rows[2].new_text.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn display_rows_preserve_unchanged_lines_around_insertions() {
+        let rows = compute_diff_display_rows("a\nb\n", "a\ninserted\nb\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].old_line, None);
+        assert_eq!(rows[1].new_line, Some(2));
+        assert_eq!(rows[2].old_line, Some(2));
+        assert_eq!(rows[2].new_line, Some(3));
     }
 
     #[test]

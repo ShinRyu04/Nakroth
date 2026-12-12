@@ -1571,15 +1571,17 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    if let Some(first) = this.git_changes.first().map(|g| g.path.clone()) {
-                                        this.open_git_diff_review(&first, false);
-                                    } else {
-                                        this.open_visual_git_graph_tab();
+                                    if let Some((path, staged)) = this.git_changes.iter()
+                                        .find_map(|change| change.working.as_ref().map(|_| (change.path.clone(), false))
+                                            .or_else(|| change.staged.as_ref().map(|_| (change.path.clone(), true))))
+                                    {
+                                        this.open_git_diff_review(&path, staged);
                                     }
+                                    this.open_visual_git_graph_tab();
                                     cx.notify();
                                 }),
                             )
-                            .child(i18n::tr("⇄ Diff")),
+                            .child(i18n::tr("⇄ Diff + Graph")),
                     ),
             )
             .child({
@@ -2030,48 +2032,47 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
         );
 
     let lane_colors = [t.accent_primary, t.accent_emerald, t.accent_secondary];
-    for (ci, c) in ws.git_history_commits.iter().take(16).enumerate() {
+    let visible_commits = &ws.git_history_commits[..ws.git_history_commits.len().min(16)];
+    let connections = git_ui::graph::graph_row_connections(visible_commits);
+    for (ci, c) in visible_commits.iter().enumerate() {
         let dot_col = theme_core::parse_hex_rgba(&c.color_hex)
             .unwrap_or(lane_colors[c.lane % lane_colors.len()]);
-        let is_head = ci == 0;
+        let is_head = c.refs.iter().any(|reference| reference == &format!("HEAD -> {}", ws.git_branch));
+        let sha_click = c.sha.clone();
+        let mut rails = div().relative().w(px(50.0)).h(px(24.0)).flex_shrink_0();
+        for &lane in &connections[ci].rails {
+            if lane >= 3 { continue; }
+            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[lane % 6])
+                .unwrap_or(t.accent_primary);
+            rails = rails.child(div().absolute().left(px(lane as f32 * 14.0 + 6.0))
+                .top(px(0.0)).w(px(2.0)).h_full().bg(color));
+        }
+        for &(from, to) in &connections[ci].bridges {
+            if from >= 3 || to >= 3 { continue; }
+            rails = rails.child(div().absolute().left(px(from.min(to) as f32 * 14.0 + 7.0))
+                .top(px(11.0)).w(px(from.abs_diff(to) as f32 * 14.0)).h(px(2.0)).bg(dot_col));
+        }
+        if c.lane < 3 {
+            rails = rails.child(div().absolute().left(px(c.lane as f32 * 14.0 + 2.0))
+                .top(px(7.0)).size(px(10.0)).rounded(px(5.0)).bg(dot_col));
+        }
         history_box = history_box.child(
             h_flex()
-                .h(px(22.0))
+                .h(px(24.0))
                 .w_full()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .items_center()
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.open_visual_git_graph_tab();
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.open_git_commit_inspect(&sha_click);
                         cx.notify();
                     }),
                 )
-                .child(
-                    // Swimlane rail + circular commit node
-                    h_flex()
-                        .w(px(22.0))
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .w(px(2.0))
-                                .h_full()
-                                .bg(t.accent_primary),
-                        )
-                        .child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(4.0))
-                                .bg(dot_col),
-                        ),
-                )
+                .child(rails)
                 .child(if is_head {
                     h_flex()
                         .flex_1()

@@ -804,6 +804,7 @@ pub struct NakrothRootWindow {
     pub settings_status_toast: String,
     pub about_update_status: String,
     pub available_update: Option<updater::AvailableUpdate>,
+    pub release_history: Vec<updater::ReleaseChangelogEntry>,
     pub update_downloading: bool,
     pub update_changelog_open: bool,
     pub update_toast_dismissed: bool,
@@ -1178,6 +1179,13 @@ fn load_user_ssh_hosts() -> Vec<SshHostEntry> {
     std::fs::read_to_string(cfg)
         .map(|raw| parse_ssh_config(&raw))
         .unwrap_or_default()
+}
+
+fn split_editor_target(active: Option<usize>, code_tabs: &[bool]) -> Option<usize> {
+    code_tabs.iter().enumerate()
+        .find(|(index, code)| **code && Some(*index) != active)
+        .or_else(|| code_tabs.iter().enumerate().find(|(_, code)| **code))
+        .map(|(index, _)| index)
 }
 
 impl NakrothRootWindow {
@@ -1771,6 +1779,7 @@ impl NakrothRootWindow {
             settings_status_toast: String::new(),
             about_update_status: format!("Current version: v{} (click Check for Updates)", env!("CARGO_PKG_VERSION")),
             available_update: None,
+            release_history: updater::builtin_release_changelog(env!("CARGO_PKG_VERSION")),
             update_downloading: false,
             update_changelog_open: false,
             update_toast_dismissed: false,
@@ -2096,6 +2105,7 @@ impl NakrothRootWindow {
     pub fn open_update_center(&mut self) {
         self.update_changelog_open = true;
         self.v114.update_modal_pos = None;
+        self.v114.update_expanded_release = None;
     }
 
     pub fn open_diff_files(&mut self, left: PathBuf, right: PathBuf) {
@@ -2783,7 +2793,7 @@ impl NakrothRootWindow {
         let preview: String = html.chars().take(1200).collect();
         let virtual_path = PathBuf::from(format!("nakroth://webview/{panel_id}"));
         if let Some(pos) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
-            self.open_tabs[pos].title = format!("Webview: {title}");
+            self.open_tabs[pos].title = title.to_string();
             if let OpenDocumentKind::ExtensionWebview {
                 title: t_mut,
                 url: u_mut,
@@ -2800,7 +2810,7 @@ impl NakrothRootWindow {
             self.mode = WorkspaceMode::Editor;
             self.open_tabs.push(OpenTab {
                 path: virtual_path,
-                title: format!("Webview: {title}"),
+                title: title.to_string(),
                 is_dirty: false,
                 kind: OpenDocumentKind::ExtensionWebview {
                     panel_id: panel_id.to_string(),
@@ -8028,9 +8038,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { updater::check_for_available_update(&cur) })
+                .spawn(async move {
+                    let update = updater::check_for_available_update(&cur);
+                    let history = match &update {
+                        Ok(Some(release)) => release.changelog.clone(),
+                        _ => updater::fetch_recent_release_changelog(&cur, ""),
+                    };
+                    (update, history)
+                })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                let (res, history) = res;
+                ws.release_history = history;
                 let cur_v = env!("CARGO_PKG_VERSION");
                 let now = chrono::Local::now().format("%H:%M:%S");
                 match res {
@@ -8070,6 +8089,30 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             });
         })
         .detach();
+    }
+
+    pub fn install_release_version(&mut self, tag: String, cx: &mut Context<Self>) {
+        if self.update_downloading { return; }
+        self.update_downloading = true;
+        self.about_update_status = format!("Loading verified package for {tag}...");
+        cx.notify();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let release = updater::fetch_release_by_tag(&tag, &current)?;
+                let path = updater::download_and_verify_update(&release)?;
+                updater::launch_verified_installer(&path)?;
+                Ok::<PathBuf, anyhow::Error>(path)
+            }).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_downloading = false;
+                ws.about_update_status = match result {
+                    Ok(path) => format!("Verified installer launched: {}", path.display()),
+                    Err(err) => format!("Release install failed: {err}"),
+                };
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
@@ -8298,6 +8341,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         self.project_path = root.to_string_lossy().into_owned();
+        if let Some(host) = &self.node_ext_host {
+            host.set_workspace_root(&root);
+        }
         self.project_name = root
             .file_name()
             .and_then(|n| n.to_str())
@@ -9206,12 +9252,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn toggle_split_editor(&mut self) {
         if self.split_tab_idx.is_some() {
             self.split_tab_idx = None;
-        } else if self.open_tabs.len() >= 2 {
-            let active = self.active_tab_idx.unwrap_or(0);
-            let other = if active == 0 { 1 } else { 0 };
-            self.split_tab_idx = Some(other);
-        } else if let Some(active) = self.active_tab_idx {
-            self.split_tab_idx = Some(active);
+        } else {
+            let code_tabs: Vec<bool> = self.open_tabs.iter()
+                .map(|tab| matches!(tab.kind, OpenDocumentKind::Code(_)))
+                .collect();
+            self.split_tab_idx = split_editor_target(self.active_tab_idx, &code_tabs);
         }
     }
 
@@ -9235,7 +9280,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         let row = ed.active_point().row;
         let total = ed.buffer.len_lines();
-        let max_y = (total.saturating_sub(visible_rows) as f32) * line_h;
+        let max_y = (total.saturating_sub(1) as f32) * line_h;
         let first_row = (ed.viewport.scroll_offset_y / line_h).floor() as usize;
         if row < first_row {
             ed.viewport.scroll_offset_y = (row as f32 * line_h).clamp(0.0, max_y.max(0.0));
@@ -9245,6 +9290,22 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     .clamp(0.0, max_y.max(0.0));
         } else {
             ed.viewport.scroll_offset_y = ed.viewport.scroll_offset_y.clamp(0.0, max_y.max(0.0));
+        }
+        if !self.settings.word_wrap {
+            let col = ed.buffer.line_text(row).get(..ed.active_point().column)
+                .map(|s| s.chars().count()).unwrap_or(0);
+            let caret_x = col as f32 * (self.settings.editor_font_size * 0.60).max(5.5);
+            let visible_width = (self.last_viewport_w - 50.0
+                - if self.docks.left_visible { self.docks.left_width } else { 0.0 }
+                - if self.docks.right_visible { self.docks.right_width } else { 0.0 }
+                - if self.web_preview_split.open { 420.0 } else { 0.0 } - 90.0).max(160.0);
+            if caret_x < ed.viewport.scroll_offset_x {
+                ed.viewport.scroll_offset_x = (caret_x - 20.0).max(0.0);
+            } else if caret_x > ed.viewport.scroll_offset_x + visible_width {
+                ed.viewport.scroll_offset_x = caret_x - visible_width + 24.0;
+            }
+        } else {
+            ed.viewport.scroll_offset_x = 0.0;
         }
     }
 
@@ -9744,6 +9805,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         let mut sess = FileReviewSession::from_texts(root.join(rel_path), before, after);
         sess.read_only = true;
+        sess.diff_staged = staged;
         let side = if staged { "staged" } else { "working" };
         let virtual_path = root.join(format!(".nakroth-diff-{side}-{rel_path}"));
         let title = format!("{side} diff: {rel_path}");
@@ -10196,7 +10258,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn open_visual_git_graph_tab(&mut self) {
         let root = PathBuf::from(&self.project_path);
-        let commits = load_commit_graph(&root, 40).unwrap_or_default();
+        let commits = match load_commit_graph(&root, 400) {
+            Ok(commits) => commits,
+            Err(err) => {
+                self.settings_status_toast = format!("Git Graph failed: {err}");
+                return;
+            }
+        };
+        self.git_history_commits = commits.clone();
         let virtual_path = root.join(".nakroth-git-graph");
         if let Some(i) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[i].kind = OpenDocumentKind::GitGraph { commits };
@@ -10217,11 +10286,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return;
         }
         self.open_tabs.remove(idx);
-        if self.open_tabs.is_empty() {
-            self.active_tab_idx = None;
-        } else {
-            let next = idx.min(self.open_tabs.len() - 1);
-            self.active_tab_idx = Some(next);
+        self.active_tab_idx = match self.active_tab_idx {
+            _ if self.open_tabs.is_empty() => None,
+            Some(active) if active > idx => Some(active - 1),
+            Some(active) if active == idx => Some(idx.min(self.open_tabs.len() - 1)),
+            Some(active) => Some(active),
+            None => Some(0),
+        };
+        if let Some(split) = self.split_tab_idx {
+            self.split_tab_idx = if split == idx { None }
+                else if split > idx { Some(split - 1) } else { Some(split) };
         }
         self.sync_status_from_active_tab();
     }
@@ -10369,7 +10443,6 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let gutter_w = if self.settings.line_numbers { 52.0 } else { 2.0 };
         let code_origin_x = rail_w + left_w + gutter_w + 10.0;
         let char_w = (self.settings.editor_font_size * 0.60).max(5.5);
-        let rel_chars = ((mouse_x - code_origin_x).max(0.0) / char_w).round() as usize;
         let Some(idx) = self.active_tab_idx else {
             return 0;
         };
@@ -10381,6 +10454,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return 0;
         };
         let line = ev.buffer.line_text(row.min(ev.buffer.len_lines().saturating_sub(1)));
+        let rel_chars = ((mouse_x - code_origin_x + ev.viewport.scroll_offset_x).max(0.0) / char_w).round() as usize;
         let mut byte_col = 0usize;
         for (i, ch) in line.chars().enumerate() {
             if i >= rel_chars {
@@ -21773,6 +21847,14 @@ mod tests {
             let p = ProjectColorPalette::from_kind(*c);
             assert!(p.primary.a > 0.9);
         }
+    }
+
+    #[test]
+    fn split_editor_picks_a_code_tab_and_keeps_the_active_code_tab_when_alone() {
+        assert_eq!(super::split_editor_target(Some(0), &[false, true, false]), Some(1));
+        assert_eq!(super::split_editor_target(Some(1), &[false, true, false]), Some(1));
+        assert_eq!(super::split_editor_target(Some(0), &[false, false]), None);
+        assert_eq!(super::split_editor_target(None, &[true]), Some(0));
     }
 
     #[test]

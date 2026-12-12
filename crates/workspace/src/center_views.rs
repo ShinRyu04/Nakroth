@@ -19,10 +19,17 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
     let mut tab_strip = h_flex()
         .h(px(36.0))
         .w_full()
+        .min_w_0()
         .bg(t.bg_panel)
         .border_b_1()
         .border_color(t.border_hairline)
         .overflow_hidden();
+    let mut tab_list = h_flex()
+        .id("editor-tab-list")
+        .h_full()
+        .flex_1()
+        .min_w_0()
+        .overflow_scroll();
 
     for (idx, tab) in ws.open_tabs.iter().enumerate() {
         let active = ws.active_tab_idx == Some(idx);
@@ -62,6 +69,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
         };
         let mut tab_el = h_flex()
             .h_full()
+            .flex_shrink_0()
             .px(px(12.0))
             .gap(px(7.0))
             .bg(bg)
@@ -97,6 +105,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _ev, _win, cx| {
+                    cx.stop_propagation();
                     this.close_tab_at(idx);
                     cx.notify();
                 }),
@@ -179,13 +188,15 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.drag_tab_idx = None;
                         this.close_tab_at(idx);
                         cx.notify();
                     }),
                 )
                 .child(svg().path("fluxicon/x.svg").size(px(12.0)).text_color(t.text_muted)),
         );
-        tab_strip = tab_strip.child(tab_el);
+        tab_list = tab_list.child(tab_el);
     }
 
     // Check if the active tab supports Preview | Source toggle (Markdown, HTML, SVG, JSON)
@@ -206,7 +217,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
 
     // Clean VS Code-style Tab Bar Right Cluster: Web Preview + optional [Preview | Source] + Split icon
     let mut tab_actions = h_flex()
-        .ml_auto()
+        .flex_shrink_0()
         .pr(px(8.0))
         .gap(px(6.0))
         .items_center()
@@ -224,7 +235,33 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.toggle_embedded_web_preview(None, cx);
+                        cx.stop_propagation();
+                        if this.web_preview_split.open {
+                            this.web_preview_split.open = false;
+                        } else {
+                            let root = std::path::PathBuf::from(&this.project_path);
+                            let html_path = this.active_open_path().and_then(|p| {
+                                let ext = p.extension()?.to_str()?;
+                                if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+                                    p.strip_prefix(&root).ok().map(|rel| rel.to_string_lossy().into_owned())
+                                } else { None }
+                            });
+                            let started_server = html_path.is_some() && this.live_server.is_none();
+                            if started_server {
+                                this.toggle_live_server();
+                            }
+                            if started_server && this.live_server.is_none() {
+                                cx.notify();
+                                return;
+                            }
+                            let url = this.live_server.as_ref()
+                                .map(|srv| srv.url_for(html_path.as_deref()))
+                                .unwrap_or_else(|| this.web_preview_split.url.clone());
+                            this.toggle_embedded_web_preview(Some(url.clone()), cx);
+                            if this.live_server.is_some() && !started_server {
+                                this.open_external_url(&url);
+                            }
+                        }
                         cx.notify();
                     }),
                 )
@@ -443,6 +480,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
                     this.toggle_split_editor();
                     cx.notify();
                 }),
@@ -458,7 +496,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                     }),
             ),
     );
-    tab_strip = tab_strip.child(tab_actions);
+    tab_strip = tab_strip.child(tab_list).child(tab_actions);
 
     let Some(active_idx) = ws.active_tab_idx else {
         return render_empty_welcome(ws, cx);
@@ -1833,8 +1871,12 @@ fn render_code_editor(
     let editor_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
     let cursor_style = ws.settings.editor_cursor_style.as_str();
     let visible_rows = ws.editor_visible_rows();
-    let max_first_row = total_lines.saturating_sub(visible_rows);
-    let first_row = ((ed.viewport.scroll_offset_y / line_h).floor() as usize).min(max_first_row);
+    let editor_width = (ws.last_viewport_w - 50.0
+        - if ws.docks.left_visible { ws.docks.left_width } else { 0.0 }
+        - if ws.docks.right_visible { ws.docks.right_width } else { 0.0 }
+        - if ws.web_preview_split.open { 420.0 } else { 0.0 } - 90.0).max(160.0);
+    let first_row = ((ed.viewport.scroll_offset_y / line_h).floor() as usize)
+        .min(total_lines.saturating_sub(1));
     let end_row = (first_row + visible_rows + 2).min(total_lines);
     let focused_editor = ws.input_target == InputTarget::Editor;
 
@@ -1852,6 +1894,8 @@ fn render_code_editor(
             let vis_rows = this.editor_visible_rows();
             let dy = ev.delta.pixel_delta(px(line_h)).y;
             let delta_f: f32 = dy.into();
+            let dx: f32 = ev.delta.pixel_delta(px(line_h)).x.into();
+            let horizontal = if ev.modifiers.shift && dx.abs() < 0.5 { delta_f } else { dx };
             if let Some(crate::OpenTab {
                 kind: crate::OpenDocumentKind::Code(ed_mut),
                 ..
@@ -1859,9 +1903,21 @@ fn render_code_editor(
             {
                 ed_mut.viewport.line_height_px = line_h;
                 let total = ed_mut.buffer.len_lines();
-                let max_y = (total.saturating_sub(vis_rows) as f32) * line_h;
-                ed_mut.viewport.scroll_offset_y =
-                    (ed_mut.viewport.scroll_offset_y - delta_f).clamp(0.0, max_y.max(0.0));
+                let max_y = (total.saturating_sub(1) as f32) * line_h;
+                if !ev.modifiers.shift || dx.abs() >= 0.5 {
+                    ed_mut.viewport.scroll_offset_y =
+                        (ed_mut.viewport.scroll_offset_y - delta_f).clamp(0.0, max_y);
+                }
+                if !this.settings.word_wrap && horizontal.abs() >= 0.5 {
+                    let start = (ed_mut.viewport.scroll_offset_y / line_h).floor() as usize;
+                    let longest = (start..(start + vis_rows + 2).min(total))
+                        .map(|row| ed_mut.buffer.line_text(row).chars().count())
+                        .max().unwrap_or(0);
+                    let max_x = (longest as f32 * (this.settings.editor_font_size * 0.60).max(5.5)
+                        - editor_width + 24.0).max(0.0);
+                    ed_mut.viewport.scroll_offset_x =
+                        (ed_mut.viewport.scroll_offset_x - horizontal).clamp(0.0, max_x);
+                }
                 cx.notify();
             }
         }))
@@ -2039,8 +2095,10 @@ fn render_code_editor(
 
         let row_line_len = text.len();
         let mut code_row = h_flex()
-            .flex_1()
-            .min_w_0()
+            .w(px(editor_width + ed.viewport.scroll_offset_x))
+            .flex_shrink_0()
+            .relative()
+            .left(px(-ed.viewport.scroll_offset_x))
             .pl(px(10.0))
             .pr(px(12.0))
             .items_center()
@@ -2056,7 +2114,9 @@ fn render_code_editor(
                     44.0
                 } + 62.0;
                 let char_w = font_sz.max(10.0) * 0.60;
-                let col_est = (((mx - left_off) / char_w).round().max(0.0) as usize)
+                let col_est = (((mx - left_off + this.open_tabs.get(tab_idx).and_then(|tab| {
+                    if let OpenDocumentKind::Code(ed) = &tab.kind { Some(ed.viewport.scroll_offset_x) } else { None }
+                }).unwrap_or(0.0)) / char_w).round().max(0.0) as usize)
                     .min(row_line_len.saturating_sub(1));
                 let same_cell = this
                     .editor_hover_pending
@@ -2358,7 +2418,9 @@ fn render_code_editor(
                     ),
             );
         }
-        lines_col = lines_col.child(row_el.child(code_row));
+        lines_col = lines_col.child(row_el.child(
+            div().flex_1().min_w_0().overflow_hidden().child(code_row)
+        ));
     }
 
     // VS Code-style Floating Caret-Anchored IntelliSense, SVG Icon Preview, Hover, Signature Help & Quick Fix
@@ -2370,7 +2432,8 @@ fn render_code_editor(
         let caret_vis_row = active_pt.row.saturating_sub(first_row);
         let sticky_off = if ws.settings.sticky_scroll_enabled && first_row > 0 { 22.0 } else { 0.0 };
         let caret_y = sticky_off + (caret_vis_row as f32 + 1.0) * line_h + 4.0;
-        let caret_x = (60.0 + (active_pt.column as f32) * (font_sz * 0.60)).clamp(58.0, 440.0);
+        let caret_x = (60.0 + (active_pt.column as f32) * (font_sz * 0.60)
+            - ed.viewport.scroll_offset_x).clamp(58.0, 440.0);
         let flip_up = caret_vis_row + 10 > visible_rows && caret_y > 240.0;
 
         let mut lsp_overlay = v_flex()
@@ -4383,7 +4446,7 @@ fn render_git_graph_viewer(
         .min_h_0()
         .overflow_y_scroll()
         .p(px(12.0))
-        .gap(px(4.0));
+        .gap(px(0.0));
     rows = rows.child(
         h_flex()
             .pb(px(6.0))
@@ -4393,33 +4456,82 @@ fn render_git_graph_viewer(
                 div()
                     .text_size(px(13.0))
                     .text_color(t.accent_primary)
-                    .child(format!(
-                        "Visual Git Commit Graph ({} commits · Click any commit for diff)",
-                        commits.len()
-                    )),
+                    .child(format!("Git Graph ({} commits · select a commit to inspect)", commits.len())),
             )
             .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(t.text_muted)
-                    .child(format!("Branch: {}", ws.git_branch)),
+                h_flex()
+                    .gap(px(12.0))
+                    .items_center()
+                    .child(div().text_size(px(11.0)).text_color(t.text_muted)
+                        .child(format!("Branch: {}", ws.git_branch)))
+                    .child(if ws.git_changes.is_empty() {
+                        div().text_size(px(11.0)).text_color(t.text_muted).child("No working changes")
+                    } else {
+                        div().cursor_pointer().text_size(px(11.0))
+                            .text_color(t.accent_primary)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                                if let Some((path, staged)) = this.git_changes.iter()
+                                    .find_map(|change| change.working.as_ref().map(|_| (change.path.clone(), false))
+                                        .or_else(|| change.staged.as_ref().map(|_| (change.path.clone(), true))))
+                                {
+                                    this.open_git_diff_review(&path, staged);
+                                }
+                                cx.notify();
+                            }))
+                            .child("Open changed file")
+                    })
+                    .child(div().cursor_pointer().text_size(px(11.0))
+                        .text_color(t.accent_primary)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                            this.open_visual_git_graph_tab();
+                            cx.notify();
+                        }))
+                        .child("Refresh")),
             ),
     );
-    for c in commits.iter().take(120) {
+    let connections = git_ui::graph::graph_row_connections(commits);
+    let graph_width = (commits.iter().map(|commit| commit.lane).max().unwrap_or(0) + 1).min(16) as f32 * 14.0 + 8.0;
+    if commits.is_empty() {
+        rows = rows.child(div().py(px(24.0)).text_size(px(12.0))
+            .text_color(t.text_muted).child("No commits found in this repository."));
+    }
+    for (index, c) in commits.iter().enumerate() {
         let dot_col = theme_core::parse_hex_rgba(&c.color_hex).unwrap_or(t.accent_primary);
-        let sha_click = c.short_sha.clone();
-        let lane_pad = (c.lane.min(5) as f32) * 10.0;
+        let sha_click = c.sha.clone();
+        let lane = c.lane.min(15) as f32;
+        let mut graph = div().relative().w(px(graph_width)).h(px(28.0)).flex_shrink_0();
+        for &rail_lane in &connections[index].rails {
+            if rail_lane >= 16 { continue; }
+            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[rail_lane % 6])
+                .unwrap_or(t.accent_primary);
+            graph = graph.child(div().absolute().left(px(rail_lane as f32 * 14.0 + 6.0))
+                .top(px(0.0)).w(px(2.0)).h_full().bg(color));
+        }
+        for &(from, to) in &connections[index].bridges {
+            if from >= 16 || to >= 16 { continue; }
+            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[from % 6])
+                .unwrap_or(t.accent_primary);
+            graph = graph.child(div().absolute().left(px(from.min(to) as f32 * 14.0 + 7.0))
+                .top(px(13.0)).w(px(from.abs_diff(to) as f32 * 14.0))
+                .h(px(2.0)).bg(color));
+        }
+        graph = graph.child(div().absolute().left(px(lane * 14.0 + 2.0)).top(px(9.0))
+            .size(px(10.0)).rounded(px(5.0)).bg(dot_col));
+        let mut refs = h_flex().gap(px(4.0)).flex_shrink_0();
+        for reference in c.refs.iter().take(3) {
+            refs = refs.child(div().px(px(5.0)).rounded(px(3.0))
+                .bg(t.bg_elevated).text_size(px(10.0))
+                .text_color(t.accent_emerald).child(reference.clone()));
+        }
         rows = rows.child(
             h_flex()
                 .h(px(28.0))
                 .px(px(8.0))
                 .gap(px(10.0))
-                .rounded(px(4.0))
-                .bg(t.bg_panel)
-                .border_1()
+                .border_b_1()
                 .border_color(t.border_hairline)
                 .cursor_pointer()
-                .hover(|s| s.border_color(t.accent_primary).bg(t.bg_elevated))
+                .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
@@ -4427,12 +4539,7 @@ fn render_git_graph_viewer(
                         cx.notify();
                     }),
                 )
-                .child(
-                    h_flex()
-                        .pl(px(lane_pad))
-                        .items_center()
-                        .child(div().size(px(10.0)).rounded(px(5.0)).bg(dot_col)),
-                )
+                .child(graph)
                 .child(
                     div()
                         .font_family("JetBrains Mono")
@@ -4440,6 +4547,7 @@ fn render_git_graph_viewer(
                         .text_color(t.accent_secondary)
                         .child(c.short_sha.clone()),
                 )
+                .child(refs)
                 .child(
                     div()
                         .flex_1()
@@ -6534,7 +6642,7 @@ pub fn render_extension_webview_viewer(
     panel_id: &str,
     title: &str,
     url: &str,
-    html_preview: &str,
+    _html_preview: &str,
     edge_launched: bool,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
@@ -6587,7 +6695,7 @@ pub fn render_extension_webview_viewer(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(t.text_muted)
-                                                .child(format!("Panel ID: {panel_id} · Bridge: {url}")),
+                                                .child(i18n::tr("Extension view opens in its own window")),
                                         ),
                                 )
                                 .child(
@@ -6609,9 +6717,9 @@ pub fn render_extension_webview_viewer(
                                             palette.primary
                                         })
                                         .child(if edge_launched {
-                                            "Edge WebView2 Running"
+                                            "Extension window open"
                                         } else {
-                                            "Bridge Ready (0 MB Browser)"
+                                            "Extension ready"
                                         }),
                                 ),
                         )
@@ -6637,7 +6745,7 @@ pub fn render_extension_webview_viewer(
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(i18n::tr("Launch / Focus Edge WebView2 Window")),
+                                        .child(i18n::tr("Open extension window")),
                                 )
                                 .child(
                                     div()
@@ -6657,7 +6765,7 @@ pub fn render_extension_webview_viewer(
                                                 this.open_external_url(&url_open);
                                             }),
                                         )
-                                        .child(i18n::tr("Open Bridge URL ↗")),
+                                        .child(i18n::tr("Open in browser ↗")),
                                 )
                                 .child(
                                     div()
@@ -6682,35 +6790,16 @@ pub fn render_extension_webview_viewer(
                                 ),
                         )
                         .child(
-                            v_flex()
+                            div()
                                 .w_full()
                                 .p(px(14.0))
                                 .rounded(px(8.0))
                                 .bg(t.bg_panel)
                                 .border_1()
                                 .border_color(t.border_hairline)
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_muted)
-                                        .child(i18n::tr("WEBVIEW PAYLOAD PREVIEW (bidirectional acquireVsCodeApi() active)")),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .font_family(crate::resolved_mono_font(&ws.settings.editor_font_family))
-                                        .text_size(px(11.5))
-                                        .line_height(px(18.0))
-                                        .text_color(t.text_secondary)
-                                        .child(if html_preview.trim().is_empty() {
-                                            "(Waiting for HTML payload from Node Extension Host...)"
-                                                .to_string()
-                                        } else {
-                                            html_preview.to_string()
-                                        }),
-                                ),
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .child(i18n::tr("Extension web content opens in a separate window.")),
                         ),
                 ),
         )

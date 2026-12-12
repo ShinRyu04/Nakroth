@@ -121,3 +121,66 @@ pub fn load_commit_graph(repo_root: &Path, limit: usize) -> Result<Vec<CommitGra
     }
     Ok(assign_swimlanes(nodes))
 }
+
+/// Rails occupy each row from a child to its parent; bridges join different lanes
+/// on the parent's row. The same geometry serves the sidebar and full graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphRowConnections {
+    pub rails: Vec<usize>,
+    pub bridges: Vec<(usize, usize)>,
+}
+
+pub fn graph_row_connections(commits: &[CommitGraphNode]) -> Vec<GraphRowConnections> {
+    let positions: std::collections::HashMap<&str, usize> = commits.iter().enumerate()
+        .map(|(index, commit)| (commit.sha.as_str(), index)).collect();
+    let mut rows = vec![GraphRowConnections::default(); commits.len()];
+    for (index, commit) in commits.iter().enumerate() {
+        for parent in &commit.parents {
+            if let Some(&parent_index) = positions.get(parent.as_str()) {
+                if parent_index <= index { continue; }
+                for row in &mut rows[index..=parent_index] {
+                    row.rails.push(commit.lane);
+                }
+                let parent_lane = commits[parent_index].lane;
+                if commit.lane != parent_lane {
+                    rows[parent_index].rails.push(parent_lane);
+                    rows[parent_index].bridges.push((commit.lane, parent_lane));
+                }
+            }
+        }
+    }
+    for row in &mut rows {
+        row.rails.sort_unstable();
+        row.rails.dedup();
+        row.bridges.sort_unstable();
+        row.bridges.dedup();
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(sha: &str, parents: &[&str], lane: usize) -> CommitGraphNode {
+        CommitGraphNode {
+            sha: sha.into(), short_sha: sha.into(),
+            parents: parents.iter().map(|parent| (*parent).into()).collect(),
+            refs: Vec::new(), author: String::new(), relative_time: String::new(),
+            subject: String::new(), lane, color_hex: String::new(), is_merge: parents.len() > 1,
+        }
+    }
+
+    #[test]
+    fn graph_tracks_parent_rails_and_merge_bridges() {
+        let commits = [node("merge", &["main", "side"], 0), node("main", &["base"], 0),
+            node("side", &["base"], 1), node("base", &[], 0)];
+        let rows = graph_row_connections(&commits);
+        assert_eq!(rows[0].rails, vec![0]);
+        assert_eq!(rows[1].rails, vec![0]);
+        assert_eq!(rows[2].rails, vec![0, 1]);
+        assert_eq!(rows[2].bridges, vec![(0, 1)]);
+        assert_eq!(rows[3].rails, vec![0, 1]);
+        assert_eq!(rows[3].bridges, vec![(1, 0)]);
+    }
+}

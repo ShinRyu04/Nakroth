@@ -6592,35 +6592,94 @@ pub fn render_diff_review_viewer(
     let palette = ws.project_palette();
 
     if session.read_only {
-        let mut view = v_flex()
-            .id("source-control-diff-scroll")
-            .size_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .bg(t.bg_editor)
-            .p(px(16.0))
-            .gap(px(8.0))
-            .child(div().text_size(px(13.0)).text_color(t.text_primary)
-                .child(format!("Source Control · {}", session.path.display())));
-        if session.hunks.is_empty() {
-            view = view.child(div().text_size(px(12.0)).text_color(t.text_muted)
-                .child("No text changes between these snapshots."));
-        }
-        for rh in &session.hunks {
-            view = view.child(div().text_size(px(11.0)).text_color(t.text_secondary)
-                .child(format!("@@ -{},{} +{},{} @@", rh.hunk.old_start, rh.hunk.old_count,
-                    rh.hunk.new_start, rh.hunk.new_count)));
-            for line in &rh.hunk.lines {
-                let (prefix, text, color) = match line {
-                    git_ui::DiffLine::Added(text) => ("+", text, t.accent_emerald),
-                    git_ui::DiffLine::Removed(text) => ("-", text, t.accent_danger),
-                    git_ui::DiffLine::Context(text) => (" ", text, t.text_secondary),
-                };
-                view = view.child(div().text_size(px(11.5)).text_color(color)
-                    .child(format!("{prefix} {text}")));
+        let rows = git_ui::compute_diff_display_rows(&session.original_text, &session.proposed_text);
+        let split = ws.diff_side_by_side;
+        let (old_label, new_label) = if session.diff_staged {
+            ("HEAD", "Index (staged)")
+        } else {
+            ("Index", "Working tree")
+        };
+        let header = h_flex().h(px(42.0)).px(px(14.0)).items_center().justify_between()
+            .bg(t.bg_panel).border_b_1().border_color(t.border_hairline)
+            .child(div().text_size(px(12.0)).text_color(t.text_primary)
+                .child(format!("{}  ·  {} changes", session.path.display(), rows.iter().filter(|r| r.changed).count())))
+            .child(h_flex().gap(px(8.0))
+                .child(div().text_size(px(11.0)).text_color(t.text_muted)
+                    .child(format!("{old_label} → {new_label}")))
+                .child(div().px(px(8.0)).py(px(4.0)).rounded(px(4.0))
+                    .bg(t.bg_elevated).cursor_pointer().text_size(px(11.0)).text_color(t.text_primary)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.diff_side_by_side = !this.diff_side_by_side;
+                        cx.notify();
+                    }))
+                    .child(i18n::tr(if split { "Inline" } else { "Side by Side" }))));
+        let mut visual_indices = Vec::with_capacity(rows.len() * if split { 1 } else { 2 });
+        for (index, row) in rows.iter().enumerate() {
+            if split {
+                visual_indices.push((index, false));
+            } else if row.changed {
+                if row.old_text.is_some() { visual_indices.push((index, true)); }
+                if row.new_text.is_some() { visual_indices.push((index, false)); }
+            } else {
+                visual_indices.push((index, false));
             }
         }
-        return v_flex().size_full().min_h_0().child(view);
+        let has_line_ending_change = session.original_text != session.proposed_text
+            && !rows.iter().any(|row| row.changed);
+        let is_empty = rows.is_empty();
+        let rows = std::sync::Arc::new(rows);
+        let text_primary = t.text_primary;
+        let text_muted = t.text_muted;
+        let accent_danger = t.accent_danger;
+        let accent_emerald = t.accent_emerald;
+        let bg_editor = t.bg_editor;
+        let border_hairline = t.border_hairline;
+        let list = gpui::uniform_list("source-control-diff-rows", visual_indices.len(), move |range, _, _| {
+            let side = |number: Option<usize>, text: Option<&str>, changed: bool, original: bool| {
+                let color = if changed {
+                    if original { accent_danger } else { accent_emerald }
+                } else { text_primary };
+                h_flex().min_w_0().flex_1().h(px(22.0)).items_center()
+                    .bg(if changed && text.is_some() {
+                        if original { rgba(0xef44441b) } else { rgba(0x10b9811b) }
+                    } else { bg_editor })
+                    .child(div().w(px(48.0)).flex_shrink_0().pr(px(10.0))
+                        .text_size(px(11.0)).text_color(text_muted)
+                        .child(number.map(|n| n.to_string()).unwrap_or_default()))
+                    .child(div().min_w_0().flex_1().overflow_hidden()
+                        .font_family("JetBrains Mono").text_size(px(11.5))
+                        .text_color(color).whitespace_nowrap()
+                        .child(text.unwrap_or(" ").to_owned()))
+            };
+            range.map(|visual_index| {
+                let (index, original) = visual_indices[visual_index];
+                let row = &rows[index];
+                if split {
+                    h_flex().w_full().h(px(22.0))
+                        .child(side(row.old_line, row.old_text.as_deref(), row.changed, true)
+                            .border_r_1().border_color(border_hairline))
+                        .child(side(row.new_line, row.new_text.as_deref(), row.changed, false))
+                } else if original {
+                    side(row.old_line, row.old_text.as_deref(), row.changed, true)
+                } else {
+                    side(row.new_line, row.new_text.as_deref(), row.changed, false)
+                }
+            }).collect::<Vec<_>>()
+        });
+        let mut view = v_flex().size_full().min_h_0().child(header);
+        if split {
+            view = view.child(h_flex().h(px(26.0)).items_center().bg(t.bg_elevated)
+                .child(div().flex_1().pl(px(12.0)).text_size(px(11.0)).text_color(t.text_secondary).child(old_label))
+                .child(div().flex_1().pl(px(12.0)).text_size(px(11.0)).text_color(t.text_secondary).child(new_label)));
+        }
+        if has_line_ending_change {
+            view = view.child(div().p(px(10.0)).text_size(px(11.0)).text_color(t.text_muted)
+                .child(i18n::tr("Only line endings or the final newline changed.")));
+        } else if is_empty {
+            view = view.child(div().p(px(10.0)).text_size(px(11.0)).text_color(t.text_muted)
+                .child(i18n::tr("Both snapshots are empty.")));
+        }
+        return view.child(list.flex_1().min_h_0().w_full());
     }
 
     let mut col = v_flex()
