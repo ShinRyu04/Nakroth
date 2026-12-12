@@ -1887,7 +1887,11 @@ impl PersistentCliProtocol {
                 }
                 if let Some(mv) = m {
                     args.push("-m".into());
-                    args.push(mv);
+                    args.push(mv.clone());
+                    if let Some(window) = acp_client::sync::codex_extended_window_for_model(&mv) {
+                        args.push("-c".into());
+                        args.push(format!("model_context_window={window}"));
+                    }
                 }
                 args.push(prompt.into());
             }
@@ -2877,6 +2881,11 @@ impl PersistentProtocolWorker {
                                 continue;
                             }
                             turn_finished_emitted = true;
+                            // Kybern requests provider-reported occupancy after each completed turn.
+                            if let Ok(mut stdin) = stdin_reply.lock() {
+                                let _ = stdin.write_all(b"{\"type\":\"get_session_stats\"}\n")
+                                    .and_then(|_| stdin.flush());
+                            }
                         }
                         if tx_out.send(Ok(ev)).is_err() {
                             alive_out.store(false, Ordering::SeqCst);
@@ -3001,8 +3010,11 @@ impl PersistentProtocolWorker {
             // Replace positional prompt with `-` and deliver the exact UTF-8 prompt via piped stdin
             // so Windows `cmd.exe /C codex.CMD` never mangles newlines, quotes, `&`, `|`, or long context.
             if args.pop().is_some() {
-                if self.autopilot || computer_use::is_global_computer_use_allowed() {
-                    args.push("--full-auto".into());
+                // This Codex CLI supports `--approve-for-me` for new exec turns;
+                // `exec resume` inherits its approval settings and accepts neither
+                // `--approve-for-me` nor the obsolete `--full-auto` flag.
+                if !had_resume_sid && self.autopilot {
+                    args.push("--approve-for-me".into());
                 }
                 if let Some(ref eff) = self.effort {
                     args.push("-c".into());
@@ -3441,8 +3453,11 @@ impl FleetWorkerRunner {
                 cmd.arg("exec");
                 if let Some(m) = clean_model {
                     cmd.args(["-m", m]);
+                    if let Some(window) = acp_client::sync::codex_extended_window_for_model(m) {
+                        cmd.args(["-c", &format!("model_context_window={window}")]);
+                    }
                 }
-                cmd.args(["--full-auto", &prompt]);
+                cmd.args(["--approve-for-me", &prompt]);
             }
             "opencode" => {
                 cmd.arg("run");
@@ -5037,10 +5052,37 @@ Add PTY resize test</tool_call>
         let resp2 = format_acp_permission_response("42", false);
         assert!(resp2.contains(r#""optionId":"reject_once""#));
 
+        let extended_astra = acp_client::sync::codex_extended_window_for_model("gpt-6.2-astra")
+            .map(|window| vec!["-c".to_string(), format!("model_context_window={window}")])
+            .unwrap_or_default();
+        let mut expected_resume = vec!["exec", "--json", "resume", "s1", "-m", "gpt-6.2-astra"]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        expected_resume.extend(extended_astra.clone());
+        expected_resume.push("hi".into());
         assert_eq!(
             PersistentCliProtocol::CodexAppServer.build_turn_args("hi", Some("gpt-6.2-astra (codex config)"), Some("s1")),
-            vec!["exec", "--json", "resume", "s1", "-m", "gpt-6.2-astra", "hi"]
+            expected_resume
         );
+        let mut expected_new = vec!["exec", "--json", "-m", "gpt-6.2-astra"]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        expected_new.extend(extended_astra);
+        expected_new.push("hi".into());
+        assert_eq!(
+            PersistentCliProtocol::CodexAppServer.build_turn_args("hi", Some("gpt-6.2-astra"), None),
+            expected_new
+        );
+        for model in ["gpt-6-astra", "gpt-6.1-astra"] {
+            let mut expected = vec!["exec", "--json", "-m", model]
+                .into_iter().map(str::to_string).collect::<Vec<_>>();
+            if let Some(window) = acp_client::sync::codex_extended_window_for_model(model) {
+                expected.extend(["-c".to_string(), format!("model_context_window={window}")]);
+            }
+            expected.push("hi".into());
+            assert_eq!(
+                PersistentCliProtocol::CodexAppServer.build_turn_args("hi", Some(model), None),
+                expected
+            );
+        }
         assert_eq!(
             sanitize_cli_model_arg(Some("gpt-6.2-astra (codex config)")),
             Some("gpt-6.2-astra".into())

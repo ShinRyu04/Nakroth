@@ -1261,13 +1261,6 @@ pub fn encode_terminal_keystroke_with_mode(
                 "\r".into()
             });
         }
-        // Legacy control bytes cannot distinguish Ctrl+Shift from Ctrl. Kitty's
-        // disambiguation mode preserves the modifiers for printable keys.
-        if ctrl && shift && key.len() == 1 {
-            if let Some(ch) = key.chars().next().filter(|ch| !ch.is_control()) {
-                return Some(format!("\x1b[{};{modifier}u", ch.to_ascii_lowercase() as u32));
-            }
-        }
     }
     encode_terminal_keystroke(key, key_char, ctrl, shift, alt, app_cursor)
 }
@@ -1378,21 +1371,6 @@ pub fn encode_terminal_keystroke(
         | "scrolllock" => None,
         _ => {
             let typed = key_char.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))?;
-            // On Windows some key layouts report the unshifted key_char even while
-            // Caps Lock is active. Correct only matching ASCII letters; preserve
-            // composed characters and non-US layouts exactly as GPUI supplies them.
-            #[cfg(windows)]
-            if !alt && k.len() == 1 && typed.len() == 1
-                && k.eq_ignore_ascii_case(typed)
-                && k.as_bytes()[0].is_ascii_alphabetic()
-            {
-                #[link(name = "user32")]
-                unsafe extern "system" { fn GetKeyState(virtual_key: i32) -> i16; }
-                let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
-                let ch = k.as_bytes()[0];
-                return Some(if caps ^ shift { ch.to_ascii_uppercase() } else { ch.to_ascii_lowercase() }
-                    .to_string());
-            }
             if alt {
                 Some(format!("\x1b{typed}"))
             } else {

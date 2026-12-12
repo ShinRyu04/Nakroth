@@ -2647,6 +2647,20 @@ pub fn fetch_provider_models(
     api_key: &str,
     api_format: &str,
 ) -> Result<Vec<String>, String> {
+    fetch_provider_models_with_context(base_url, api_key, api_format).map(|models| models.ids)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderModels {
+    pub ids: Vec<String>,
+    pub context_windows: std::collections::BTreeMap<String, u64>,
+}
+
+pub fn fetch_provider_models_with_context(
+    base_url: &str,
+    api_key: &str,
+    api_format: &str,
+) -> Result<ProviderModels, String> {
     let raw_base = base_url.trim().trim_end_matches('/');
     if raw_base.is_empty() {
         return Err("Base URL is empty".to_string());
@@ -2734,9 +2748,9 @@ pub fn fetch_provider_models(
                     };
                     continue;
                 }
-                let parsed = parse_models_json_payload(&body);
+                let parsed = parse_models_with_context(&body);
                 match parsed {
-                    Ok(models) if !models.is_empty() => return Ok(models),
+                    Ok(models) if !models.ids.is_empty() => return Ok(models),
                     Ok(_) => {
                         last_err = format!("Endpoint returned 0 models ({url})");
                     }
@@ -2754,6 +2768,10 @@ pub fn fetch_provider_models(
 }
 
 pub fn parse_models_json_payload(body: &str) -> Result<Vec<String>, String> {
+    parse_models_with_context(body).map(|models| models.ids)
+}
+
+pub fn parse_models_with_context(body: &str) -> Result<ProviderModels, String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err("Empty response body".to_string());
@@ -2772,11 +2790,15 @@ pub fn parse_models_json_payload(body: &str) -> Result<Vec<String>, String> {
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut models: Vec<String> = Vec::new();
-    let mut push_id = |raw: &str| {
+    let mut context_windows = std::collections::BTreeMap::new();
+    let mut push_item = |item: &Value, raw: &str| {
         let cleaned = raw.trim().trim_start_matches("models/").to_string();
-        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
-            models.push(cleaned);
-        }
+        if cleaned.is_empty() { return; }
+        if seen.insert(cleaned.clone()) { models.push(cleaned.clone()); }
+        let window = ["context_length", "context_window", "contextWindow", "inputTokenLimit"]
+            .iter()
+            .find_map(|key| item.get(*key).and_then(Value::as_u64).filter(|value| *value > 0));
+        if let Some(window) = window { context_windows.insert(cleaned, window); }
     };
 
     // OpenAI / Anthropic / OpenRouter / DeepSeek / Z.ai / Qwen / Kimi / MiniMax: { "data": [ { "id": "..." } ] }
@@ -2787,9 +2809,9 @@ pub fn parse_models_json_payload(body: &str) -> Result<Vec<String>, String> {
                 .or_else(|| item.get("name"))
                 .and_then(Value::as_str)
             {
-                push_id(id);
+                push_item(item, id);
             } else if let Some(s) = item.as_str() {
-                push_id(s);
+                push_item(item, s);
             }
         }
     }
@@ -2802,9 +2824,9 @@ pub fn parse_models_json_payload(body: &str) -> Result<Vec<String>, String> {
                 .or_else(|| item.get("model"))
                 .and_then(Value::as_str)
             {
-                push_id(id);
+                push_item(item, id);
             } else if let Some(s) = item.as_str() {
-                push_id(s);
+                push_item(item, s);
             }
         }
     }
@@ -2816,15 +2838,15 @@ pub fn parse_models_json_payload(body: &str) -> Result<Vec<String>, String> {
                 .or_else(|| item.get("name"))
                 .and_then(Value::as_str)
             {
-                push_id(id);
+                push_item(item, id);
             } else if let Some(s) = item.as_str() {
-                push_id(s);
+                push_item(item, s);
             }
         }
     }
 
     models.sort();
-    Ok(models)
+    Ok(ProviderModels { ids: models, context_windows })
 }
 
 fn push_mcp_from_json_map(
@@ -3318,6 +3340,8 @@ pub struct CodexCachedModel {
     pub slug: String,
     pub display_name: String,
     pub reasoning_levels: Vec<String>,
+    #[serde(default)]
+    pub context_window: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3476,6 +3500,7 @@ pub fn parse_codex_models_cache_json(raw: &str) -> Vec<CodexCachedModel> {
             slug: slug.to_string(),
             display_name,
             reasoning_levels: levels,
+            context_window: item.get("context_window").and_then(Value::as_u64).unwrap_or(0),
         });
     }
     out
@@ -3499,6 +3524,155 @@ pub fn codex_reasoning_levels_for_model(slug: &str) -> Vec<String> {
         .find(|m| m.slug.eq_ignore_ascii_case(slug.trim()))
         .map(|m| m.reasoning_levels)
         .unwrap_or_default()
+}
+
+/// Read the explicit root-level Codex window override; section values do not apply globally.
+pub fn parse_codex_root_context_window(toml_raw: &str) -> Option<u64> {
+    for line in toml_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') { break; }
+        if trimmed.starts_with('#') { continue; }
+        if let Some(value) = trimmed.strip_prefix("model_context_window")
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .and_then(|rhs| rhs.split('#').next())
+            .and_then(|rhs| rhs.trim().replace('_', "").parse::<u64>().ok())
+            .filter(|&n| n > 0)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn codex_context_window_in_models(models: &[CodexCachedModel], label: &str) -> u64 {
+    let slug = label.trim().strip_suffix(" (codex config)").unwrap_or(label.trim());
+    models.iter()
+        .find(|m| m.slug.eq_ignore_ascii_case(slug) || m.display_name.eq_ignore_ascii_case(slug))
+        .map(|m| m.context_window)
+        .unwrap_or(0)
+}
+
+/// Nakroth enables the 1M Codex window for GPT-6 Astra variants unless
+/// the user has chosen an explicit root-level window in Codex config.
+fn codex_extended_window_override(slug: &str, configured: Option<u64>) -> Option<u64> {
+    let slug = slug.trim().strip_suffix(" (codex config)").unwrap_or(slug.trim());
+    (configured.is_none() && ["gpt-6-astra", "gpt-6.1-astra", "gpt-6.2-astra"]
+        .iter().any(|variant| slug.eq_ignore_ascii_case(variant)))
+        .then_some(1_000_000)
+}
+
+fn codex_uses_official_provider(config: &str) -> bool {
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') { break; }
+        if let Some(value) = line.strip_prefix("model_provider")
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+        {
+            return value.split('#').next().unwrap_or("").trim().trim_matches('"') == "openai";
+        }
+    }
+    true
+}
+
+fn codex_configured_context_window() -> Option<u64> {
+    let home = user_home()?;
+    let config = fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+    parse_codex_root_context_window(&config)
+}
+
+/// CLI override required to make the displayed extended window effective.
+pub fn codex_extended_window_for_model(slug: &str) -> Option<u64> {
+    let config = user_home().and_then(|home| fs::read_to_string(home.join(".codex").join("config.toml")).ok());
+    if !config.as_deref().map(codex_uses_official_provider).unwrap_or(true) {
+        return None;
+    }
+    codex_extended_window_override(slug, config.as_deref().and_then(parse_codex_root_context_window))
+}
+
+/// Resolve the actual Codex window: user setting, Nakroth's launched override,
+/// then Codex's advertised default for the model.
+pub fn codex_context_window_for_model(slug: &str) -> u64 {
+    if let Some(window) = codex_configured_context_window() {
+        return window;
+    }
+    if let Some(window) = codex_extended_window_for_model(slug) {
+        return window;
+    }
+    let Some(home) = user_home() else { return 0; };
+    let models = parse_codex_models_cache_file(&home.join(".codex").join("models_cache.json"));
+    codex_context_window_in_models(&models, slug)
+}
+
+/// The default capacity of a Codex-backed model in another agent's model picker.
+/// A wrapper's own live usage notification always overrides this fallback.
+fn codex_backed_context_window(model: &str, models: &[CodexCachedModel]) -> u64 {
+    let Some(slug) = model.trim().strip_prefix("codex/") else { return 0; };
+    let slug = slug.split(':').next().unwrap_or(slug);
+    codex_context_window_in_models(models, slug)
+}
+
+fn catalog_context_window(catalog: &Value, model: &str) -> u64 {
+    let Some((provider, id)) = model.split_once('/') else { return 0; };
+    let Some(models) = catalog.get("providers").unwrap_or(catalog)
+        .get(provider).and_then(|v| v.get("models")) else { return 0; };
+    let entry = models.as_array().and_then(|items| items.iter().find(|item| {
+        item.get("id").and_then(Value::as_str) == Some(id)
+    })).or_else(|| models.get(id));
+    entry.map(|item| ["contextWindow", "context_window"].iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_u64).filter(|v| *v > 0))
+        .unwrap_or(0)).unwrap_or(0)
+}
+
+fn installed_pi_context_window(model: &str, omp: bool) -> u64 {
+    let Some(home) = user_home() else { return 0; };
+    let mut paths = Vec::new();
+    if omp {
+        for name in ["models.yml", "models.yaml", "models.json"] {
+            paths.push(home.join(".omp").join("agent").join(name));
+        }
+    }
+    paths.push(home.join(".pi").join("agent").join("models.json"));
+    for path in paths {
+        let Ok(raw) = fs::read_to_string(&path) else { continue; };
+        let parsed: Option<Value> = if path.extension().and_then(|v| v.to_str()) == Some("json") {
+            serde_json::from_str(&raw).ok()
+        } else { serde_yaml::from_str(&raw).ok() };
+        if let Some(value) = parsed {
+            let limit = catalog_context_window(&value, model);
+            if limit > 0 { return limit; }
+        }
+    }
+    0
+}
+
+/// Resolve an effective default from the active agent and its model identifier.
+/// Unknown custom gateways retain zero until the agent supplies a session limit.
+pub fn context_window_for_provider_model(provider: &AgentProviderKind, model: &str) -> u64 {
+    if matches!(provider, AgentProviderKind::NativeCustomOpenAiCompatible { .. }) {
+        return 0;
+    }
+    if matches!(provider, AgentProviderKind::PiCli | AgentProviderKind::OmpCli) {
+        let configured = installed_pi_context_window(model, *provider == AgentProviderKind::OmpCli);
+        if configured > 0 { return configured; }
+    }
+    if *provider == AgentProviderKind::CodexCli {
+        return codex_context_window_for_model(model);
+    }
+    if matches!(provider, AgentProviderKind::ClaudeCodeCli | AgentProviderKind::AntigravityCli
+        | AgentProviderKind::OmpCli | AgentProviderKind::PiCli | AgentProviderKind::OpenCodeCli)
+        && model.trim().starts_with("codex/")
+    {
+        if let Some(home) = user_home() {
+            let models = parse_codex_models_cache_file(&home.join(".codex").join("models_cache.json"));
+            let capacity = codex_backed_context_window(model, &models);
+            if capacity > 0 { return capacity; }
+        }
+    }
+    if *provider == AgentProviderKind::ClaudeCodeCli {
+        crate::infer_context_window_for_model(model)
+    } else {
+        0
+    }
 }
 
 /// Returns custom `[model_providers.*]` defined in `~/.codex/config.toml`.
@@ -3834,6 +4008,9 @@ base_url = "https://modelrouter.id/v1"
 "gpt-6.1-sol" = 4
 "#;
         assert_eq!(parse_codex_root_model(toml).as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(parse_codex_root_context_window(toml), None);
+        assert_eq!(parse_codex_root_context_window("model_context_window = 1_000_000\n[profiles.large]\nmodel_context_window = 272000"), Some(1_000_000));
+        assert_eq!(parse_codex_root_context_window("[profiles.large]\nmodel_context_window = 1_000_000"), None);
         let provs = parse_codex_custom_providers(toml);
         assert_eq!(provs.len(), 1);
         assert_eq!(provs[0].id, "modelrouter");
@@ -3841,13 +4018,28 @@ base_url = "https://modelrouter.id/v1"
 
         let cache = r#"{
             "models": [
-                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","supported_reasoning_levels":["low","medium","high"]},
+                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","context_window":500000,"supported_reasoning_levels":["low","medium","high"]},
                 {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide"}
             ]
         }"#;
         let parsed = parse_codex_models_cache_json(cache);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].slug, "gpt-6.2-sol");
+        assert_eq!(parsed[0].context_window, 500_000);
+        assert_eq!(codex_context_window_in_models(&parsed, "gpt-6.2-sol (codex config)"), 500_000);
+        assert_eq!(codex_context_window_in_models(&parsed, "GPT-6.2-Sol"), 500_000);
+        assert_eq!(codex_backed_context_window("codex/gpt-6.2-sol:high", &parsed), 500_000);
+        assert_eq!(codex_backed_context_window("openai/gpt-6.2-sol", &parsed), 0);
+        assert_eq!(codex_backed_context_window("codex/unknown", &parsed), 0);
+        assert_eq!(codex_extended_window_override("gpt-6.2-astra", None), Some(1_000_000));
+        assert_eq!(codex_extended_window_override("gpt-6.2-astra (codex config)", None), Some(1_000_000));
+        assert_eq!(codex_extended_window_override("gpt-6.2-astra", Some(272_000)), None);
+        assert_eq!(codex_extended_window_override("gpt-6-astra", None), Some(1_000_000));
+        assert_eq!(codex_extended_window_override("gpt-6.1-astra", None), Some(1_000_000));
+        assert_eq!(codex_extended_window_override("gpt-6.2-sol", None), None);
+        assert!(!codex_uses_official_provider("model_provider = \"router\"\nmodel = \"gpt-6.2-astra\""));
+        assert!(codex_uses_official_provider("model_provider = \"openai\"\nmodel = \"gpt-6.2-astra\""));
+        assert!(codex_uses_official_provider("model = \"gpt-6.2-astra\""));
         assert_eq!(parsed[0].reasoning_levels, vec!["low", "medium", "high"]);
     }
 
@@ -3917,6 +4109,40 @@ base_url = "https://modelrouter.id/v1"
         assert_eq!(turns.len(), 2);
         assert_eq!(tok, 750);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn reads_pi_and_omp_catalog_context_without_cross_provider_leakage() {
+        let json = serde_json::json!({"providers": {
+            "one": {"models": [{"id":"shared", "contextWindow":64000}, {"id":"zero-first", "contextWindow":0, "context_window":96000}]},
+            "two": {"models": {"shared": {"contextWindow":128000}}}
+        }});
+        assert_eq!(catalog_context_window(&json, "one/shared"), 64000);
+        assert_eq!(catalog_context_window(&json, "one/zero-first"), 96000);
+        assert_eq!(catalog_context_window(&json, "two/shared"), 128000);
+        assert_eq!(catalog_context_window(&json, "shared"), 0);
+    }
+
+    #[test]
+    fn retains_provider_reported_context_per_model() {
+        let payload = r#"{"data":[{"id":"shared","context_length":131072},{"id":"unknown","max_output_tokens":8192},{"id":"bad","context_window":0}],"models":[{"name":"models/gemini-x","inputTokenLimit":1048576}]}"#;
+        let models = parse_models_with_context(payload).unwrap();
+        assert_eq!(models.context_windows.get("shared"), Some(&131072));
+        assert_eq!(models.context_windows.get("gemini-x"), Some(&1048576));
+        assert!(!models.context_windows.contains_key("unknown"));
+        assert!(!models.context_windows.contains_key("bad"));
+        assert_eq!(models.ids.len(), 4);
+        let zero_then_valid = parse_models_with_context(r#"{"data":[{"id":"fallback","context_length":0,"contextWindow":64000}]}"#).unwrap();
+        assert_eq!(zero_then_valid.context_windows.get("fallback"), Some(&64000));
+    }
+
+    #[test]
+    fn custom_gateway_does_not_inherit_named_model_context() {
+        let provider = AgentProviderKind::NativeCustomOpenAiCompatible {
+            base_url: "conn-1".to_string(),
+        };
+        assert_eq!(context_window_for_provider_model(&provider, "claude-sonnet-4"), 0);
+        assert_eq!(context_window_for_provider_model(&AgentProviderKind::OpenCodeCli, "claude-sonnet-5"), 0);
     }
 
     #[test]

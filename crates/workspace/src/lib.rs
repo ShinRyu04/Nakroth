@@ -758,7 +758,9 @@ pub struct NakrothRootWindow {
     pub conn_draft_key: String,
     pub conn_draft_key_visible: bool,
     pub conn_draft_fetched_models: Vec<String>,
+    pub conn_draft_context_windows: std::collections::BTreeMap<String, u64>,
     pub conn_fetch_in_flight: bool,
+    pub conn_fetch_generation: u64,
     pub conn_fetch_status: String,
 
     // 20-Item VS Code / Nakroth / FluxCode Parity Upgrades
@@ -1405,8 +1407,13 @@ impl NakrothRootWindow {
                 .map(|m| m.label.clone())
                 .unwrap_or_else(|| "Default (recommended)".to_string())
         };
-        initial_thread.meter.max_tokens =
-            acp_client::infer_context_window_for_model(&initial_thread.model_id);
+        let initial_model_id = synced_models.iter()
+            .find(|model| model.label == initial_thread.model_id || model.id == initial_thread.model_id)
+            .map(|model| model.id.as_str())
+            .unwrap_or(&initial_thread.model_id);
+        initial_thread.meter.max_tokens = acp_client::sync::context_window_for_provider_model(
+            &initial_thread.provider, initial_model_id,
+        );
         let mut initial_chat_thread = AgentThread::new("chat-1", "New chat", "Chat");
         initial_chat_thread.provider = initial_thread.provider.clone();
         initial_chat_thread.policy = initial_thread.policy;
@@ -1716,7 +1723,9 @@ impl NakrothRootWindow {
             conn_draft_key: String::new(),
             conn_draft_key_visible: false,
             conn_draft_fetched_models: Vec::new(),
+            conn_draft_context_windows: Default::default(),
             conn_fetch_in_flight: false,
+            conn_fetch_generation: 0,
             conn_fetch_status: String::new(),
             project_color_custom: false,
             settings_open: false,
@@ -2003,6 +2012,7 @@ impl NakrothRootWindow {
                 .min(ws.chat_threads.len() - 1);
             ws.active_chat_thread = ws.chat_threads[ws.active_chat_thread_idx].clone();
         }
+        ws.hydrate_current_context_meter();
         ws.project_threads.entry(ws.project_path.clone()).or_insert_with(|| {
             session_ipc::SavedProjectThreads {
                 active_idx: ws.active_thread_idx,
@@ -2291,7 +2301,9 @@ impl NakrothRootWindow {
         self.conn_draft_format_open = false;
         self.conn_draft_full_url = false;
         self.conn_draft_fetched_models.clear();
+        self.conn_draft_context_windows.clear();
         self.conn_fetch_in_flight = false;
+        self.conn_fetch_generation = self.conn_fetch_generation.wrapping_add(1);
         self.conn_fetch_status.clear();
         self.input_target = InputTarget::None;
     }
@@ -2305,7 +2317,9 @@ impl NakrothRootWindow {
         self.conn_draft_format_open = false;
         self.conn_draft_full_url = false;
         self.conn_draft_fetched_models.clear();
+        self.conn_draft_context_windows.clear();
         self.conn_fetch_in_flight = false;
+        self.conn_fetch_generation = self.conn_fetch_generation.wrapping_add(1);
         self.conn_fetch_status.clear();
         self.input_target = InputTarget::ConnApiKey;
     }
@@ -2334,7 +2348,9 @@ impl NakrothRootWindow {
                 .unwrap_or_default();
             self.conn_draft_key_visible = false;
             self.conn_draft_fetched_models = conn.fetched_models;
+            self.conn_draft_context_windows = conn.fetched_context_windows;
             self.conn_fetch_in_flight = false;
+            self.conn_fetch_generation = self.conn_fetch_generation.wrapping_add(1);
             self.conn_fetch_status = if self.conn_draft_fetched_models.is_empty() {
                 String::new()
             } else {
@@ -2363,27 +2379,46 @@ impl NakrothRootWindow {
         let url = self.conn_draft_url.trim().to_string();
         let key = self.conn_draft_key.trim().to_string();
         let fmt = self.conn_draft_format.clone();
+        let requested_id = self.conn_editing_id.clone();
+        let requested_url = url.clone();
+        let requested_fmt = fmt.clone();
+        let requested_key = key.clone();
         if url.is_empty() {
             self.conn_fetch_status = "Enter a Request URL first.".to_string();
             cx.notify();
             return;
         }
         self.conn_fetch_in_flight = true;
+        self.conn_fetch_generation = self.conn_fetch_generation.wrapping_add(1);
+        let fetch_generation = self.conn_fetch_generation;
         self.conn_fetch_status = "Fetching models from provider endpoint…".to_string();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { acp_client::sync::fetch_provider_models(&url, &key, &fmt) })
+                .spawn(async move { acp_client::sync::fetch_provider_models_with_context(&url, &key, &fmt) })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.conn_fetch_generation != fetch_generation { return; }
                 ws.conn_fetch_in_flight = false;
+                if !ws.conn_modal_open || ws.conn_editing_id != requested_id {
+                    return;
+                }
+                if ws.conn_draft_url.trim() != requested_url
+                    || ws.conn_draft_format != requested_fmt
+                    || ws.conn_draft_key.trim() != requested_key
+                {
+                    ws.conn_fetch_status = "Connection changed; fetch models again.".into();
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(models) => {
                         ws.conn_fetch_status =
-                            format!("Detected {} models from endpoint.", models.len());
-                        ws.conn_draft_fetched_models = models;
+                            format!("Detected {} models from endpoint.", models.ids.len());
+                        ws.conn_draft_fetched_models = models.ids;
+                        ws.conn_draft_context_windows = models.context_windows;
                     }
                     Err(e) => {
                         ws.conn_fetch_status = format!("Fetch failed: {e}");
@@ -2411,6 +2446,8 @@ impl NakrothRootWindow {
             .map(|s| s.to_string())
             .unwrap_or_default();
         self.conn_fetch_in_flight = true;
+        self.conn_fetch_generation = self.conn_fetch_generation.wrapping_add(1);
+        let fetch_generation = self.conn_fetch_generation;
         self.conn_fetch_status = format!("Fetching models for {}…", conn.name);
         cx.notify();
 
@@ -2419,22 +2456,32 @@ impl NakrothRootWindow {
             let fmt = conn.api_format.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { acp_client::sync::fetch_provider_models(&url, &key, &fmt) })
+                .spawn(async move { acp_client::sync::fetch_provider_models_with_context(&url, &key, &fmt) })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.conn_fetch_generation != fetch_generation { return; }
                 ws.conn_fetch_in_flight = false;
                 match result {
                     Ok(models) => {
-                        let count = models.len();
-                        if let Some(target) = ws
-                            .settings
-                            .saved_connections
-                            .iter_mut()
-                            .find(|c| c.id == conn_id)
-                        {
-                            target.fetched_models = models;
-                        }
+                        let count = models.ids.len();
+                        let Some(target) = ws.settings.saved_connections.iter_mut()
+                            .find(|c| c.id == conn_id && c.base_url == conn.base_url && c.api_format == conn.api_format)
+                        else {
+                            ws.conn_fetch_status = "Connection changed; fetch models again.".into();
+                            cx.notify();
+                            return;
+                        };
+                        target.fetched_models = models.ids;
+                        target.fetched_context_windows = models.context_windows;
                         let _ = ws.settings.save_to(&paths::settings_file());
+                        if ws.current_thread().meter.used_tokens == 0 {
+                            let provider = ws.current_thread().provider.clone();
+                            let model = ws.current_thread().model_id.clone();
+                            if matches!(&provider, AgentProviderKind::NativeCustomOpenAiCompatible { base_url } if base_url == &conn_id) {
+                                let capacity = ws.context_window_for_selection(&provider, &model);
+                                ws.current_thread_mut().meter.max_tokens = capacity;
+                            }
+                        }
                         ws.conn_fetch_status =
                             format!("Detected {count} models for {}.", conn.name);
                     }
@@ -2503,6 +2550,11 @@ impl NakrothRootWindow {
             key_last4: last4,
             setup_guide_url: guide,
             fetched_models: self.conn_draft_fetched_models.clone(),
+            fetched_context_windows: self.conn_draft_context_windows.clone(),
+            context_window_overrides: self.settings.saved_connections.iter()
+                .find(|c| c.id == id)
+                .map(|c| c.context_window_overrides.clone())
+                .unwrap_or_default(),
         };
         if let Some(slot) = self
             .settings
@@ -2515,8 +2567,17 @@ impl NakrothRootWindow {
             self.settings.saved_connections.push(saved);
         }
         let _ = self.settings.save_to(&paths::settings_file());
+        if self.current_thread().meter.used_tokens == 0 {
+            let provider = self.current_thread().provider.clone();
+            let model = self.current_thread().model_id.clone();
+            if matches!(&provider, AgentProviderKind::NativeCustomOpenAiCompatible { base_url } if base_url == &id) {
+                let capacity = self.context_window_for_selection(&provider, &model);
+                self.current_thread_mut().meter.max_tokens = capacity;
+            }
+        }
         self.conn_draft_key.clear();
         self.conn_draft_fetched_models.clear();
+        self.conn_draft_context_windows.clear();
         self.conn_editing_id = None;
         self.conn_modal_open = false;
         self.conn_modal_step = 0;
@@ -4429,7 +4490,14 @@ impl NakrothRootWindow {
                     match bin {
                         "codex" => {
                             args.push("exec".into());
-                            if let Some(m) = clean_model { args.push("-m".into()); args.push(m); }
+                            if let Some(m) = clean_model {
+                                args.push("-m".into());
+                                args.push(m.clone());
+                                if let Some(window) = acp_client::sync::codex_extended_window_for_model(&m) {
+                                    args.push("-c".into());
+                                    args.push(format!("model_context_window={window}"));
+                                }
+                            }
                             args.push(prompt_bg.clone());
                         }
                         "opencode" => {
@@ -8125,6 +8193,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
+    fn hydrate_current_context_meter(&mut self) {
+        if self.current_thread().meter.max_tokens > 0 {
+            return;
+        }
+        let provider = self.current_thread().provider.clone();
+        let model = self.current_thread().model_id.clone();
+        let options = self.models_for_provider(&provider);
+        let id = options.iter().find(|option| option.id == model || option.label == model)
+            .map(|option| option.id.as_str()).unwrap_or(&model);
+        let capacity = self.context_window_for_selection(&provider, id);
+        if capacity > 0 {
+            self.current_thread_mut().meter.max_tokens = capacity;
+        }
+    }
+
     pub fn create_new_chat_thread(&mut self, custom_title: Option<&str>) {
         if let Some(slot) = self.chat_threads.get_mut(self.active_chat_thread_idx) {
             *slot = self.active_chat_thread.clone();
@@ -8141,6 +8224,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.chat_threads.push(thread.clone());
         self.active_chat_thread_idx = self.chat_threads.len() - 1;
         self.active_chat_thread = thread;
+        self.hydrate_current_context_meter();
         self.transcript_scroll = 0;
         self.input_target = InputTarget::AiComposer;
     }
@@ -8154,7 +8238,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
         self.active_chat_thread_idx = idx;
         self.active_chat_thread = self.chat_threads[idx].clone();
-        self.synced_models = sync_models_for_provider(&self.active_chat_thread.provider);
+        self.hydrate_current_context_meter();
+        self.synced_models = self.models_for_provider(&self.active_chat_thread.provider);
         self.effort_level = self.active_chat_thread.effort_preset.clone();
         self.transcript_scroll = 0;
     }
@@ -8184,7 +8269,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.active_chat_thread = self.chat_threads[next].clone();
         }
         if self.is_chat_pool_active() {
-            self.synced_models = sync_models_for_provider(&self.active_chat_thread.provider);
+            self.hydrate_current_context_meter();
+            self.synced_models = self.models_for_provider(&self.active_chat_thread.provider);
             self.effort_level = self.active_chat_thread.effort_preset.clone();
         }
     }
@@ -8272,7 +8358,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.active_thread = fresh;
         }
         self.synced_past_sessions = scan_past_sessions(&root, 45);
-        self.synced_models = sync_models_for_provider(&self.active_thread.provider);
+        self.hydrate_current_context_meter();
+        self.synced_models = self.models_for_provider(&self.active_thread.provider);
         self.effort_level = self.active_thread.effort_preset.clone();
         self.transcript_scroll = 0;
 
@@ -8421,6 +8508,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.ai_threads.push(thread.clone());
         self.active_thread_idx = self.ai_threads.len() - 1;
         self.active_thread = thread;
+        self.hydrate_current_context_meter();
         self.sync_active_thread_to_pool();
         self.chat_mode.new_chat(&title);
         self.transcript_scroll = 0;
@@ -8467,6 +8555,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.creator_model_dropdown_open = false;
         self.fleet_captain_picker_open = false;
         self.mode = target;
+        self.hydrate_current_context_meter();
     }
 
     pub fn switch_ai_thread(&mut self, idx: usize) {
@@ -8476,6 +8565,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.sync_active_thread_to_pool();
         self.active_thread_idx = idx;
         self.active_thread = self.ai_threads[idx].clone();
+        self.hydrate_current_context_meter();
         self.active_thread.mark_read();
         self.sync_active_thread_to_pool();
         self.synced_models = self.models_for_provider(&self.active_thread.provider);
@@ -8535,9 +8625,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn sync_provider_environment(&mut self, provider: AgentProviderKind) {
         let caps = provider_capabilities(&provider);
-        let models = sync_models_for_provider(&provider);
+        let models = self.models_for_provider(&provider);
         let next_model = models
-            .get(1)
+            .get(if matches!(provider, AgentProviderKind::NativeCustomOpenAiCompatible { .. }) { 0 } else { 1 })
             .or_else(|| models.first())
             .map(|m| m.label.clone())
             .unwrap_or_else(|| "Default (recommended)".to_string());
@@ -8560,8 +8650,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
             th.effort_preset = next_effort;
             th.model_id = next_model;
+            th.meter.used_tokens = 0;
+            th.meter.max_tokens = 0;
         }
         self.synced_models = models;
+        let selected = self.current_thread().model_id.clone();
+        self.current_thread_mut().meter.max_tokens = self.synced_context_window(&selected);
         self.composer_popup = None;
         self.composer_model_scroll = 0;
         self.prewarm_pending = true;
@@ -8854,10 +8948,29 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
+    fn context_window_for_selection(&self, provider: &AgentProviderKind, model: &str) -> u64 {
+        if let AgentProviderKind::NativeCustomOpenAiCompatible { base_url } = provider {
+            return self.settings.saved_connections.iter()
+                .find(|conn| conn.id == *base_url || conn.base_url == *base_url)
+                .map(|conn| conn.context_window_for(model))
+                .unwrap_or(0);
+        }
+        acp_client::sync::context_window_for_provider_model(provider, model)
+    }
+
+    fn synced_context_window(&self, label: &str) -> u64 {
+        let model_id = self.synced_models.iter()
+            .find(|model| model.label == label || model.id == label)
+            .map(|model| model.id.as_str())
+            .unwrap_or(label);
+        self.context_window_for_selection(&self.current_thread().provider, model_id)
+    }
+
     pub fn select_synced_model(&mut self, label: &str) {
+        let capacity = self.synced_context_window(label);
         self.current_thread_mut().model_id = label.to_string();
-        self.current_thread_mut().meter.max_tokens =
-            acp_client::infer_context_window_for_model(label);
+        self.current_thread_mut().meter.used_tokens = 0;
+        self.current_thread_mut().meter.max_tokens = capacity;
         self.composer_popup = None;
         self.model_picker_search.clear();
         self.input_target = InputTarget::AiComposer;
@@ -8928,6 +9041,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             } else {
                 Some(found.id.clone())
             }
+        } else if self.current_thread().provider == AgentProviderKind::CodexCli {
+            Some(cur.strip_suffix(" (codex config)").unwrap_or(cur).to_string())
         } else {
             Some(cur.to_string())
         }
@@ -8938,7 +9053,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.synced_past_sessions = scan_past_sessions(&root, 45);
         self.synced_providers = discover_synced_providers();
         let cur_prov = self.current_thread().provider.clone();
-        self.synced_models = sync_models_for_provider(&cur_prov);
+        self.synced_models = self.models_for_provider(&cur_prov);
     }
 
     pub fn open_thread_history(&mut self) {
@@ -13721,10 +13836,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 let bin_name = bin.to_string();
                 let mut prompt_text = composed_prompt;
                 if self.current_thread().resume_session_id_for_current_provider().is_none() {
-                    if let Some(TranscriptBlock::AssistantMarkdown { message_id, text }) = self.current_thread().blocks.first() {
-                        if message_id.starts_with("compact-summary-") {
-                            prompt_text = format!("Previous conversation handoff:\n{text}\n\nCurrent user request:\n{prompt_text}");
-                        }
+                    let history = self.current_thread().provider_handoff_context();
+                    if !history.is_empty() {
+                        prompt_text = format!("Previous conversation:\n{history}\n\nCurrent user request:\n{prompt_text}");
                     }
                 }
                 let raw_model = self.raw_model_id_for_active_thread();
@@ -14204,6 +14318,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     let mut cmd = persistent_agent::build_cli_command(&bin_path);
                     let mut args: Vec<String> = Vec::new();
                     let mut is_stream_json = false;
+                    let codex_stdin_prompt = (bg_bin == "codex").then(|| bg_prompt.clone());
                     match bg_bin.as_str() {
                         "claude" => {
                             is_stream_json = true;
@@ -14270,6 +14385,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             if let Some(m) = &raw_model {
                                 args.push("-m".into());
                                 args.push(m.clone());
+                                if let Some(window) = acp_client::sync::codex_extended_window_for_model(m) {
+                                    args.push("-c".into());
+                                    args.push(format!("model_context_window={window}"));
+                                }
                             }
                             if !effort_now.is_empty() && !effort_now.eq_ignore_ascii_case("default") {
                                 args.push("-c".into());
@@ -14278,7 +14397,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     effort_now.to_ascii_lowercase()
                                 ));
                             }
-                            args.push(bg_prompt);
+                            args.push("-".into());
                         }
                         "opencode" => {
                             args.push("run".into());
@@ -14453,7 +14572,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                     cmd.args(&args)
                         .current_dir(&cwd)
-                        .stdin(Stdio::null())
+                        .stdin(if codex_stdin_prompt.is_some() { Stdio::piped() } else { Stdio::null() })
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
                     #[cfg(windows)]
@@ -14464,6 +14583,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                     match cmd.spawn() {
                         Ok(mut child) => {
+                            if let (Some(prompt), Some(mut stdin)) = (codex_stdin_prompt, child.stdin.take()) {
+                                std::thread::spawn(move || {
+                                    use std::io::Write;
+                                    let _ = stdin.write_all(prompt.as_bytes());
+                                });
+                            }
                             cancel_pid_ref.store(child.id(), std::sync::atomic::Ordering::SeqCst);
                             // Drain stderr concurrently on its own thread so >4KB stderr NEVER deadlocks stdout!
                             let stderr_handle = child.stderr.take().map(|mut se| {
@@ -14728,6 +14853,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         t if t.contains("ollama") => "llama3.2".to_string(),
                         _ => "gpt-4o-mini".to_string(),
                     });
+                self.current_thread_mut().meter.max_tokens = conn.context_window_for(&raw_model);
                 let prompt_text = composed_prompt;
                 let bg_images: Vec<(String, String)> = attached_image_paths
                     .iter()
@@ -15623,7 +15749,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                     input_tokens: inp,
                                                     output_tokens: outp,
                                                     cache_read_tokens: cached,
-                                                    context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                                    context_window_max: bg_conn.context_window_for_usage(&bg_model, u),
                                                     is_cumulative_turn_total: false,
                                                 }));
                                             }
@@ -15743,7 +15869,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             input_tokens: inp,
                                             output_tokens: outp,
                                             cache_read_tokens: cached,
-                                            context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                            context_window_max: bg_conn.context_window_for_usage(&bg_model, u),
                                             is_cumulative_turn_total: false,
                                         }));
                                     }
@@ -16184,7 +16310,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         input_tokens: inp_tok + cache_tok,
                                         output_tokens: out_tok,
                                         cache_read_tokens: cache_read_tok,
-                                        context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                        context_window_max: bg_conn.context_window_for(&bg_model),
                                         is_cumulative_turn_total: false,
                                     }));
                                 }
@@ -16307,7 +16433,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let created = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                                         let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {input_tokens:inp+cache+created,
                                             output_tokens:outp,cache_read_tokens:cache,
-                                            context_window_max:acp_client::infer_context_window_for_model(&bg_model),
+                                            context_window_max:bg_conn.context_window_for_usage(&bg_model, u),
                                             is_cumulative_turn_total:false}));
                                     }
                                     if step == 10 && anth_blocks.iter().any(|b|
@@ -16450,7 +16576,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     + u.get("thoughtsTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
                                 if inp + outp > 0 {
                                     let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {input_tokens:inp,output_tokens:outp,
-                                        cache_read_tokens:0, context_window_max:acp_client::infer_context_window_for_model(&bg_model),
+                                        cache_read_tokens:0, context_window_max:bg_conn.context_window_for_usage(&bg_model, u),
                                         is_cumulative_turn_total:false}));
                                 }
                             }
@@ -16636,7 +16762,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 input_tokens: inp,
                                                 output_tokens: outp,
                                                 cache_read_tokens: 0,
-                                                context_window_max: acp_client::infer_context_window_for_model(&bg_model),
+                                                context_window_max: bg_conn.context_window_for_usage(&bg_model, u),
                                                 is_cumulative_turn_total: false,
                                             }));
                                         }
@@ -17799,9 +17925,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             } else {
                 self.interactive_pty.as_ref().map(|p| p.keyboard_flags()).unwrap_or(0)
             };
+            // Resolve printable text the same way as the editor. On Windows GPUI can
+            // report an unshifted key_char even when Caps Lock is active.
+            let typed_char = if !ctrl && !alt {
+                v112_features::resolve_typed_char(key, ks.key_char.as_deref(), shift)
+            } else {
+                None
+            };
             let raw_seq = pty_terminal::encode_terminal_keystroke_with_mode(
                 key,
-                ks.key_char.as_deref(),
+                typed_char.as_deref().or(ks.key_char.as_deref()),
                 ctrl,
                 shift,
                 alt,
@@ -18503,6 +18636,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 }
                                 InputTarget::ConnBaseUrl => {
                                     self.conn_draft_url.push_str(single_line.trim());
+                                    self.conn_draft_fetched_models.clear();
+                                    self.conn_draft_context_windows.clear();
                                 }
                                 InputTarget::ConnApiKey => {
                                     self.conn_draft_key.push_str(single_line.trim());
@@ -19047,6 +19182,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 } else if let Some(ch) = typed_str {
                     self.conn_draft_url.push_str(ch);
                 }
+                self.conn_draft_fetched_models.clear();
+                self.conn_draft_context_windows.clear();
                 cx.notify();
             }
             InputTarget::ConnApiKey => {

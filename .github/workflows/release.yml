@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.11)"
+        description: "Release version (e.g. 1.1.12)"
         required: false
-        default: "1.1.11"
+        default: "1.1.12"
       target_os:
         description: "Which OS to build (all, windows, linux, macos)"
         required: false
@@ -134,8 +134,8 @@ jobs:
           retention-days: 30
 
   publish-release:
-    name: Publish verified 1.1.11 update
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v1.1.11'
+    name: Publish verified 1.1.12 update
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v1.1.12'
     needs: stage-release
     runs-on: ubuntu-latest
     permissions:
@@ -153,4 +153,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" release-assets/* \
             --verify-tag --latest \
             --title "Nakroth $GITHUB_REF_NAME" \
-            --notes-file docs/releases/v1.1.11.md
+            --notes-file docs/releases/v1.1.12.md

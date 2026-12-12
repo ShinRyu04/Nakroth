@@ -313,6 +313,9 @@ impl AgentThread {
             self.provider = provider;
             self.external_session_id = None;
             self.external_session_provider = None;
+            self.meter.used_tokens = 0;
+            self.meter.max_tokens = 0;
+            self.saw_step_usage_this_turn = false;
         }
     }
 
@@ -329,6 +332,37 @@ impl AgentThread {
         }
     }
 
+    /// A new provider cannot resume another CLI's private session. Supply the visible
+    /// conversation in chronological order, bounded by total size instead of 12 short snippets.
+    pub fn provider_handoff_context(&self) -> String {
+        let mut recent = Vec::new();
+        let mut remaining = 64_000usize;
+        let mut skipped_current_user = false;
+        for block in self.blocks.iter().rev() {
+            let (role, text) = match block {
+                TranscriptBlock::UserBubble { text, .. } if !skipped_current_user => {
+                    skipped_current_user = true;
+                    continue;
+                }
+                TranscriptBlock::UserBubble { text, .. } => ("User", text.as_str()),
+                TranscriptBlock::AssistantMarkdown { message_id, text }
+                    if !message_id.starts_with("compact-summary-") => ("Assistant", text.as_str()),
+                _ => continue,
+            };
+            if remaining <= role.len() + 4 || recent.len() >= 100 { break; }
+            let excerpt: String = text.chars().take(remaining.min(8_000) - role.len() - 2).collect();
+            remaining -= role.len() + 2 + excerpt.chars().count();
+            recent.push(format!("{role}: {excerpt}"));
+        }
+        recent.reverse();
+        if let Some(TranscriptBlock::AssistantMarkdown { message_id, text }) = self.blocks.first() {
+            if message_id.starts_with("compact-summary-") {
+                recent.insert(0, format!("Earlier context: {}", text.chars().take(6_000).collect::<String>()));
+            }
+        }
+        recent.join("\n\n")
+    }
+
     /// Stateless reducer applying any `AcpStreamEvent` to the live transcript & mascot.
     pub fn apply_event(&mut self, event: AcpStreamEvent, animator: &mut MascotAnimator) {
         match event {
@@ -342,7 +376,7 @@ impl AgentThread {
                     self.external_session_provider = Some(self.provider.clone());
                 }
                 if !model.trim().is_empty() {
-                    let inferred = acp_client::infer_context_window_for_model(&model);
+                    let inferred = acp_client::sync::context_window_for_provider_model(&self.provider, &model);
                     if inferred > 0 {
                         self.meter.max_tokens = inferred;
                     }
@@ -1016,6 +1050,22 @@ pub fn render_right_ai_panel(
 #[cfg(test)]
 mod tests {
     use super::{AgentThread, TranscriptBlock};
+
+    #[test]
+    fn provider_handoff_preserves_earlier_instructions_and_long_messages() {
+        let mut th = AgentThread::new("thread-1", "Work", "Nakroth");
+        th.push_user_message(format!("{}REMEMBER-THIS", "x".repeat(1200)));
+        for i in 0..13 {
+            th.blocks.push(TranscriptBlock::AssistantMarkdown {
+                message_id: format!("m-{i}"), text: format!("answer {i}"),
+            });
+            th.push_user_message(format!("next {i}"));
+        }
+        let handoff = th.provider_handoff_context();
+        assert!(handoff.contains("REMEMBER-THIS"));
+        assert!(handoff.contains("answer 12"));
+        assert!(!handoff.contains("next 12"));
+    }
 
     #[::core::prelude::v1::test]
     fn chat_thread_supports_fulltext_search_match_counting_and_markdown_export() {

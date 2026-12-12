@@ -78,10 +78,23 @@ pub struct ToolDiffHunk {
 pub fn infer_context_window_for_model(model: &str) -> u64 {
     let m = model.trim().to_ascii_lowercase();
     if m.contains("[1m]") || m.contains("[1000k]") {
-        1_000_000
-    } else {
-        0
+        return 1_000_000;
     }
+    // Claude Code's documented effective defaults, before result.modelUsage arrives.
+    // Unknown gateway IDs must remain unknown; their model name does not prove a limit.
+    if m.starts_with("claude-") {
+        if m.starts_with("claude-sonnet-5")
+            || m.starts_with("claude-opus-4-7")
+            || m.starts_with("claude-haiku-5-5")
+            || m.starts_with("claude-fable-")
+        {
+            return 1_000_000;
+        }
+        if m.starts_with("claude-sonnet-4-6") || m.starts_with("claude-opus-4-6") {
+            return 200_000;
+        }
+    }
+    0
 }
 
 fn extract_context_window_from_json(val: &serde_json::Value) -> u64 {
@@ -94,23 +107,21 @@ fn extract_context_window_from_json(val: &serde_json::Value) -> u64 {
     {
         return cw;
     }
-    // Claude Code `result` event `modelUsage.<model>.contextWindow` (authoritative API capacity!)
+    // Claude can report several models in one result. Only use the active model,
+    // or the sole entry; choosing the first map entry assigns another model's limit.
     if let Some(mu) = val.get("modelUsage").and_then(|v| v.as_object()) {
-        for (model_key, entry) in mu {
-            if let Some(cw) = entry
-                .get("contextWindow")
+        let active = val.get("model")
+            .or_else(|| val.pointer("/message/model"))
+            .and_then(|v| v.as_str());
+        let matching = active.and_then(|model| mu.get(model).map(|entry| (model, entry)));
+        let sole = (mu.len() == 1).then(|| mu.iter().next()).flatten()
+            .map(|(model, entry)| (model.as_str(), entry));
+        if let Some((model, entry)) = matching.or(sole) {
+            let cw = entry.get("contextWindow")
                 .or_else(|| entry.get("context_window"))
-                .and_then(|v| v.as_u64())
-                .filter(|&n| n > 0)
-            {
-                return cw;
-            }
-            if !model_key.is_empty() {
-                let inf = infer_context_window_for_model(model_key);
-                if inf > 0 {
-                    return inf;
-                }
-            }
+                .and_then(|v| v.as_u64()).unwrap_or(0);
+            if cw > 0 { return cw; }
+            return infer_context_window_for_model(model);
         }
     }
     if let Some(cw) = val
@@ -813,13 +824,13 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                             }
                             "usage_update" => {
                                 let used = upd.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let size = upd.get("size").and_then(|v| v.as_u64()).unwrap_or(1_000_000);
-                                if used > 0 {
+                                let size = upd.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                                if used > 0 || size > 0 {
                                     events.push(AcpStreamEvent::TokenUsageUpdated {
                                         input_tokens: used,
                                         output_tokens: 0,
                                         cache_read_tokens: 0,
-                                        context_window_max: size.max(1),
+                                        context_window_max: size,
                                         is_cumulative_turn_total: false,
                                     });
                                 }
@@ -856,7 +867,19 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         }
                     }
                 }
-                // Codex app-server JSON-RPC 2.0 streaming notifications
+                // Codex app-server reports the live window and last request occupancy.
+                "thread/tokenUsage/updated" => {
+                    if let Some(usage) = params.get("tokenUsage") {
+                        let used = usage.pointer("/last/totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let size = usage.get("modelContextWindow").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if used > 0 || size > 0 {
+                            events.push(AcpStreamEvent::TokenUsageUpdated {
+                                input_tokens: used, output_tokens: 0, cache_read_tokens: 0,
+                                context_window_max: size, is_cumulative_turn_total: false,
+                            });
+                        }
+                    }
+                }
                 "item/agentMessage/delta" => {
                     let delta = params
                         .get("delta")
@@ -942,7 +965,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                             input_tokens: effective_inp,
                             output_tokens: outp,
                             cache_read_tokens: cached,
-                            context_window_max: 1_000_000,
+                            context_window_max: extract_context_window_from_json(usage),
                             is_cumulative_turn_total: true,
                         });
                     }
@@ -1029,7 +1052,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                 input_tokens: effective_inp,
                                 output_tokens,
                                 cache_read_tokens: cache_read,
-                                context_window_max: 1_000_000,
+                                context_window_max: extract_context_window_from_json(usage),
                                 is_cumulative_turn_total: false,
                             });
                         }
@@ -1167,7 +1190,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                 input_tokens: effective_inp,
                                 output_tokens,
                                 cache_read_tokens: cache_read,
-                                context_window_max: 1_000_000,
+                                context_window_max: extract_context_window_from_json(usage),
                                 is_cumulative_turn_total: true,
                             });
                         }
@@ -1937,7 +1960,9 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
         "response" => {
             let cmd_name = val.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let ok = val.get("success").and_then(|v| v.as_bool()).unwrap_or(true);
-            if !ok {
+            if !ok && cmd_name == "get_session_stats" {
+                // Older OMP/Pi builds may not implement this read-only query.
+            } else if !ok {
                 let err_msg = val
                     .get("error")
                     .and_then(|v| v.as_str())
@@ -1953,7 +1978,29 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         total_duration_ms: 0,
                     });
                 }
+            } else if cmd_name == "get_session_stats" {
+                if let Some(usage) = val.pointer("/data/contextUsage") {
+                    let tokens = usage.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let window = usage.get("contextWindow").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if tokens > 0 || window > 0 {
+                        events.push(AcpStreamEvent::TokenUsageUpdated {
+                            input_tokens: tokens,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            context_window_max: window,
+                            is_cumulative_turn_total: false,
+                        });
+                    }
+                }
             } else if cmd_name == "get_state" {
+                let window = val.pointer("/data/model/contextWindow")
+                    .and_then(|v| v.as_u64()).unwrap_or(0);
+                if window > 0 {
+                    events.push(AcpStreamEvent::TokenUsageUpdated {
+                        input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
+                        context_window_max: window, is_cumulative_turn_total: false,
+                    });
+                }
                 if let Some(sid) = val
                     .get("data")
                     .and_then(|d| d.get("sessionId").or_else(|| d.get("session_id")))
@@ -2192,6 +2239,14 @@ mod tests {
     }
 
     #[test]
+    fn omp_rpc_stats_report_actual_context_usage() {
+        let state = parse_acp_jsonl_line(r#"{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1","model":{"id":"custom","contextWindow":200000}}}"#);
+        assert!(state.iter().any(|e| matches!(e, AcpStreamEvent::TokenUsageUpdated { context_window_max: 200000, .. })));
+        let stats = parse_acp_jsonl_line(r#"{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":51000,"contextWindow":200000}}}"#);
+        assert!(stats.iter().any(|e| matches!(e, AcpStreamEvent::TokenUsageUpdated { input_tokens: 51000, context_window_max: 200000, is_cumulative_turn_total: false, .. })));
+    }
+
+    #[test]
     fn parses_real_antigravity_agy_stream_json_events() {
         let lines = [
             r#"{"event":"init","conversation_id":"conv-agy-1","init":{"cwd":"D:\\Nakroth","tools":["view_file"]}}"#,
@@ -2205,7 +2260,7 @@ mod tests {
         }
         assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::SessionStarted { session_id, .. } if session_id == "conv-agy-1")));
         assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::MessageDelta { text_delta, .. } if text_delta == "Hello ")));
-        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::TokenUsageUpdated { cache_read_tokens: 900, context_window_max: 1_000_000, .. })));
+        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::TokenUsageUpdated { cache_read_tokens: 900, context_window_max: 0, .. })));
         assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::TurnCompleted { total_duration_ms: 4200, .. })));
     }
 
@@ -2243,11 +2298,33 @@ mod tests {
     }
 
     #[test]
+    fn context_capacity_uses_active_model_and_live_protocol_values() {
+        let multi = serde_json::json!({"model":"claude-z", "modelUsage": {
+            "claude-a": {"contextWindow": 200000}, "claude-z": {"contextWindow": 1000000}
+        }});
+        assert_eq!(extract_context_window_from_json(&multi), 1000000);
+        let unknown = serde_json::json!({"modelUsage": {
+            "claude-a": {"contextWindow": 200000}, "claude-z": {"contextWindow": 1000000}
+        }});
+        assert_eq!(extract_context_window_from_json(&unknown), 0);
+        let codex = parse_acp_jsonl_line(r#"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"totalTokens":51000},"modelContextWindow":1000000}}}"#);
+        assert!(codex.iter().any(|e| matches!(e, AcpStreamEvent::TokenUsageUpdated {
+            input_tokens: 51000, context_window_max: 1000000, is_cumulative_turn_total: false, ..
+        })));
+        let acp = parse_acp_jsonl_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":51000}}}"#);
+        assert!(!acp.iter().any(|e| matches!(e, AcpStreamEvent::TokenUsageUpdated { context_window_max: 1000000, .. })));
+    }
+
+    #[test]
     fn parses_claude_model_usage_real_context_window_and_infers_model_capacities() {
         assert_eq!(infer_context_window_for_model("claude-opus-4-6[1m]"), 1_000_000);
+        assert_eq!(infer_context_window_for_model("claude-opus-4-6"), 200_000);
+        assert_eq!(infer_context_window_for_model("claude-sonnet-4-6"), 200_000);
+        assert_eq!(infer_context_window_for_model("claude-haiku-5-5"), 1_000_000);
+        assert_eq!(infer_context_window_for_model("claude-sonnet-5"), 1_000_000);
         assert_eq!(infer_context_window_for_model("gemini-2.5-pro"), 0);
         assert_eq!(infer_context_window_for_model("gpt-5.4-codex"), 0);
-        assert_eq!(infer_context_window_for_model("claude-sonnet-4-6"), 0);
+        assert_eq!(infer_context_window_for_model("claude-sonnet-4-5"), 0);
         assert_eq!(infer_context_window_for_model("deepseek-chat"), 0);
 
         let result_line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":12000,"output_tokens":800,"cache_read_input_tokens":4000},"modelUsage":{"claude-opus-4-6[1m]":{"inputTokens":12000,"outputTokens":800,"contextWindow":1000000}}}"#;

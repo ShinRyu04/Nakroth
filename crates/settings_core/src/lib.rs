@@ -23,6 +23,24 @@ pub struct SavedApiConnection {
     pub setup_guide_url: String,
     #[serde(default)]
     pub fetched_models: Vec<String>,
+    #[serde(default)]
+    pub fetched_context_windows: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub context_window_overrides: std::collections::BTreeMap<String, u64>,
+}
+
+impl SavedApiConnection {
+    pub fn context_window_for_usage(&self, _model: &str, usage: &serde_json::Value) -> u64 {
+        ["contextWindow", "context_window", "context_window_max"]
+            .iter().find_map(|key| usage.get(*key).and_then(serde_json::Value::as_u64).filter(|v| *v > 0))
+            .unwrap_or(0)
+    }
+
+    pub fn context_window_for(&self, model: &str) -> u64 {
+        self.context_window_overrides.get(model).copied().filter(|v| *v > 0)
+            .or_else(|| self.fetched_context_windows.get(model).copied().filter(|v| *v > 0))
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -590,6 +608,25 @@ impl NakrothSettings {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn connection_context_is_scoped_and_backward_compatible() {
+        let old = r#"{"id":"a","template_id":"custom","name":"A","api_format":"openai","base_url":"https://a","key_last4":"none","setup_guide_url":"","fetched_models":["shared"]}"#;
+        let old: SavedApiConnection = serde_json::from_str(old).unwrap();
+        assert_eq!(old.context_window_for("shared"), 0);
+        let mut a = old.clone();
+        a.fetched_context_windows.insert("shared".into(), 200000);
+        a.context_window_overrides.insert("shared".into(), 100000);
+        assert_eq!(a.context_window_for("shared"), 100000);
+        let usage = serde_json::json!({"contextWindow": 240000});
+        assert_eq!(a.context_window_for_usage("shared", &usage), 240000);
+        assert_eq!(a.context_window_for_usage("shared", &serde_json::json!({"contextWindow": 0, "context_window": 300000})), 300000);
+        assert_eq!(a.context_window_for_usage("shared", &serde_json::json!({"contextWindow": 0})), 0);
+        let mut b = old;
+        b.fetched_context_windows.insert("shared".into(), 32000);
+        assert_eq!(b.context_window_for("shared"), 32000);
+        assert_eq!(serde_json::from_str::<SavedApiConnection>(&serde_json::to_string(&a).unwrap()).unwrap().context_window_for("shared"), 100000);
+    }
 
     #[test]
     fn roundtrips_settings_json() {

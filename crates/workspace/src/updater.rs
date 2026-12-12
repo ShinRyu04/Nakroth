@@ -63,6 +63,16 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
         (
+            "v1.1.12",
+            "2026-12-12",
+            "Provider-aware context limits for agent sessions and BYOK connections, Codex session fixes, and targeted terminal input fixes.",
+            vec![
+                "Context capacity uses active session and model metadata when available; BYOK limits remain scoped to the selected connection.",
+                "Codex Astra 6, 6.1, and 6.2 request a 1M window unless the user configures another limit; live provider support still needs validation.",
+                "Codex fallback prompts use stdin, and terminal Ctrl+Shift and Caps Lock paths received targeted corrections.",
+            ],
+        ),
+        (
             "v1.1.11",
             "2026-12-11",
             "Update Center, project-scoped prompt queue and /compact handoff, edit tool activity, Fleet BYOK file tools, and terminal input fixes.",
