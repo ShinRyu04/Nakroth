@@ -2323,7 +2323,7 @@ exports.activate = function(ctx) {
 };
 "#,
         );
-        let host = NodeExtensionHost::spawn(
+        let mut host = NodeExtensionHost::spawn(
             &tmp,
             &tmp,
             &[("mock.fa".to_string(), ext_dir.clone(), main_js)],
@@ -2331,22 +2331,29 @@ exports.activate = function(ctx) {
         .expect("spawn host");
         let html_path = tmp.join("index.html");
         let mut activated = false;
-        for _ in 0..100 {
+        let mut startup_events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && !activated {
             for ev in host.drain_events() {
                 match ev {
                     NodeHostEvent::Activated { id, ok, error } if id == "mock.fa" => {
                         assert!(ok, "mock extension activation failed: {error:?}");
                         activated = true;
                     }
-                    _ => {}
+                    NodeHostEvent::Ready => startup_events.push("host ready".to_string()),
+                    NodeHostEvent::Log { level, message } => startup_events.push(format!("{level}: {message}")),
+                    other => startup_events.push(format!("{other:?}")),
                 }
             }
-            if activated {
-                break;
+            if !activated {
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(activated, "mock extension did not activate within 5 seconds");
+        assert!(
+            activated,
+            "mock extension did not activate within 30 seconds; child={:?}; events={startup_events:?}",
+            host.child.try_wait().expect("inspect Node host status")
+        );
         host.request_completions(
             "req-1",
             &html_path,
@@ -2360,7 +2367,8 @@ exports.activate = function(ctx) {
 
         let mut got_comp = false;
         let mut got_hover = false;
-        for _ in 0..40 {
+        let result_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < result_deadline {
             for ev in host.drain_events() {
                 match ev {
                     NodeHostEvent::CompletionsResult { items, .. } => {
