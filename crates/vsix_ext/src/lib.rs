@@ -87,6 +87,49 @@ pub struct InstalledVsixExtension {
     pub contributions: VsixContributions,
 }
 
+fn valid_vsix_manifest_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
+/// Returns one complete installation per extension ID, choosing the newest numeric version.
+/// Interrupted install/replace directories must never become active extensions.
+pub(crate) fn installed_extension_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut chosen = std::collections::HashMap::<String, (String, PathBuf)>::new();
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || entry.file_name().to_string_lossy().starts_with(".nakroth-") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join("package.json")) else { continue };
+        let Ok(pkg) = serde_json::from_str::<Value>(&raw) else { continue };
+        let publisher = pkg.get("publisher").and_then(Value::as_str).unwrap_or("local");
+        let name = pkg.get("name").and_then(Value::as_str).unwrap_or("ext");
+        let version = pkg.get("version").and_then(Value::as_str).unwrap_or("0.0.0");
+        let id = format!("{publisher}.{name}").to_ascii_lowercase();
+        let numeric = |v: &str| v.split(['.', '-']).take(3)
+            .map(|s| s.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+        let replace = chosen.get(&id).is_none_or(|(old, _)| {
+            let new_core = numeric(version);
+            let old_core = numeric(old);
+            new_core > old_core || (new_core == old_core && {
+                let new_stable = !version.contains('-');
+                let old_stable = !old.contains('-');
+                new_stable > old_stable || (new_stable == old_stable && version > old.as_str())
+            })
+        });
+        if replace { chosen.insert(id, (version.to_string(), dir)); }
+    }
+    let mut dirs: Vec<_> = chosen.into_values().map(|(_, dir)| dir).collect();
+    dirs.sort();
+    dirs
+}
+
 /// Extracts a local `.vsix` package (ZIP with `extension/package.json`) into `extensions_root`
 /// and parses `contributes` natively in Rust without Node.js!
 pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<InstalledVsixExtension> {
@@ -106,29 +149,63 @@ pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<In
     let name = pkg_json.get("name").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
     let publisher = pkg_json.get("publisher").and_then(|v| v.as_str()).unwrap_or("local").to_string();
     let version = pkg_json.get("version").and_then(|v| v.as_str()).unwrap_or("0.0.1").to_string();
+    if ![&name, &publisher, &version].into_iter().all(|part| valid_vsix_manifest_component(part)) {
+        anyhow::bail!("VSIX manifest contains an invalid publisher, name, or version");
+    }
     let id = format!("{publisher}.{name}");
     let install_dir = extensions_root.join(format!("{id}-{version}"));
-    fs::create_dir_all(&install_dir)?;
+    fs::create_dir_all(extensions_root)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let staging_dir = extensions_root.join(format!(".nakroth-staging-{id}-{nonce}"));
+    let backup_dir = extensions_root.join(format!(".nakroth-backup-{id}-{nonce}"));
+    fs::create_dir(&staging_dir)?;
 
-    // Extract all `extension/*` files safely (preventing zip-slip)
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        let Some(rel) = file.name().strip_prefix("extension/") else {
-            continue;
-        };
-        if rel.is_empty() || rel.contains("..") {
-            continue;
-        }
-        let target = install_dir.join(rel);
-        if file.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+    let extraction = (|| -> Result<()> {
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let Some(rel) = file.name().strip_prefix("extension/") else {
+                continue;
+            };
+            if rel.is_empty()
+                || !Path::new(rel).components().all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                continue;
             }
-            let mut out = File::create(&target)?;
-            std::io::copy(&mut file, &mut out)?;
+            let target = staging_dir.join(rel);
+            if file.is_dir() {
+                fs::create_dir_all(&target)?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&target)?;
+                std::io::copy(&mut file, &mut out)?;
+            }
         }
+        Ok(())
+    })();
+    if let Err(error) = extraction {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(error);
+    }
+    let had_previous = install_dir.exists();
+    if had_previous {
+        if let Err(error) = fs::rename(&install_dir, &backup_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(error.into());
+        }
+    }
+    if let Err(error) = fs::rename(&staging_dir, &install_dir) {
+        if had_previous {
+            let _ = fs::rename(&backup_dir, &install_dir);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(error.into());
+    }
+    if had_previous {
+        let _ = fs::remove_dir_all(&backup_dir);
     }
 
     let mut contributions = VsixContributions::default();
@@ -205,6 +282,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn rejects_manifest_path_components_before_install() {
+        for bad in ["", ".", "..", "../elsewhere", "nested/name", "C:\\evil", "name:version"] {
+            assert!(!valid_vsix_manifest_component(bad), "accepted {bad:?}");
+        }
+        for good in ["rust-lang", "rust-analyzer", "1.2.0-beta+1"] {
+            assert!(valid_vsix_manifest_component(good), "rejected {good:?}");
+        }
+    }
+
+    #[test]
     fn installs_local_vsix_parses_contributes_and_uninstalls_cleanly() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let tmp = std::env::temp_dir().join(format!("nakroth-vsix-{nanos}"));
@@ -239,6 +326,18 @@ mod tests {
         assert_eq!(installed.contributions.themes, vec!["./themes/crimson.json"]);
         assert_eq!(installed.contributions.snippets, vec!["./snippets/rs.json"]);
         assert!(installed.install_dir.join("themes/crimson.json").is_file());
+
+        // Installing a replacement of the same version must not retain deleted files.
+        let replacement = tmp.join("replacement.vsix");
+        {
+            let f = File::create(&replacement).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("extension/package.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"{"name":"abyssal-pack","publisher":"nakroth","version":"1.2.0"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        install_local_vsix(&replacement, &ext_root).unwrap();
+        assert!(!installed.install_dir.join("themes/crimson.json").exists());
 
         uninstall_extension(&installed).unwrap();
         assert!(!installed.install_dir.exists());

@@ -1,0 +1,22 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main, v1.1.9-public]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Check application and core tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Nakroth
+        run: cargo check --release -j 2 -p nakroth
+      - name: Test extension, language, and agent integrations
+        run: cargo test --release -j 2 -p vsix_ext -p lang -p acp_client -p git_ui --lib

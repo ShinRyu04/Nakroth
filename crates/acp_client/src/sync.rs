@@ -3802,6 +3802,14 @@ impl CliAuthState {
     }
 }
 
+fn github_hosts_has_token(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let Some(token) = line.trim().strip_prefix("oauth_token:") else { return false };
+        let token = token.trim();
+        !token.is_empty() && !matches!(token, "''" | "\"\"" | "null" | "~")
+    })
+}
+
 /// Detects local sign-in status for OAuth CLI agents without spawning any subprocesses.
 pub fn detect_cli_auth_status(kind: &AgentProviderKind) -> CliAuthState {
     let Some(home) = user_home() else {
@@ -3865,13 +3873,21 @@ pub fn detect_cli_auth_status(kind: &AgentProviderKind) -> CliAuthState {
             CliAuthState::NotSignedIn
         }
         AgentProviderKind::GitHubCopilotCli => {
-            let candidates = [
-                home.join(".config").join("gh").join("hosts.yml"),
-                home.join("AppData").join("Roaming").join("GitHub CLI").join("hosts.yml"),
-            ];
+            if ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|key|
+                std::env::var(key).is_ok_and(|value| !value.trim().is_empty())) {
+                return CliAuthState::SignedIn("GitHub CLI environment".into());
+            }
+            let candidates = if let Some(config_dir) = std::env::var_os("GH_CONFIG_DIR").filter(|path| !path.is_empty()) {
+                vec![PathBuf::from(config_dir).join("hosts.yml")]
+            } else {
+                vec![
+                    home.join(".config").join("gh").join("hosts.yml"),
+                    home.join("AppData").join("Roaming").join("GitHub CLI").join("hosts.yml"),
+                ]
+            };
             for p in candidates {
                 if let Ok(raw) = fs::read_to_string(&p) {
-                    if raw.contains("oauth_token") || raw.contains("user:") {
+                    if github_hosts_has_token(&raw) {
                         return CliAuthState::SignedIn("GitHub CLI".into());
                     }
                 }
@@ -4162,6 +4178,13 @@ base_url = "https://modelrouter.id/v1"
             parse_models_json_payload(gemini).unwrap(),
             vec!["gemini-2.5-pro".to_string()]
         );
+    }
+
+    #[test]
+    fn github_hosts_without_token_are_not_signed_in() {
+        assert!(!github_hosts_has_token("github.com:\n  user: sample\n"));
+        assert!(!github_hosts_has_token("github.com:\n  user: sample\n  oauth_token: ''\n"));
+        assert!(github_hosts_has_token("github.com:\n  user: sample\n  oauth_token: gh_example\n"));
     }
 
     #[test]

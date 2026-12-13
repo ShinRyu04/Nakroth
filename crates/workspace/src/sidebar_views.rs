@@ -7,6 +7,64 @@ use i18n::Locale;
 use theme_core::ProjectIdentityColor;
 use ui::{h_flex, v_flex, AnimatedSceneKind};
 
+enum ScmNode<'a> {
+    Folder(std::collections::BTreeMap<String, ScmNode<'a>>),
+    File(&'a git_ui::GitStatusEntry),
+}
+
+struct ScmRow<'a> {
+    name: String,
+    path: String,
+    depth: usize,
+    entry: Option<&'a git_ui::GitStatusEntry>,
+}
+
+fn scm_tree_rows<'a>(
+    entries: &[&'a git_ui::GitStatusEntry],
+    section: &str,
+    collapsed: &std::collections::HashSet<String>,
+) -> Vec<ScmRow<'a>> {
+    let mut root = std::collections::BTreeMap::new();
+    for entry in entries {
+        let parts: Vec<_> = entry.path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        let mut dir = &mut root;
+        for (i, part) in parts.iter().enumerate() {
+            if i + 1 == parts.len() {
+                dir.insert((*part).to_string(), ScmNode::File(entry));
+            } else {
+                dir = match dir.entry((*part).to_string()).or_insert_with(|| ScmNode::Folder(Default::default())) {
+                    ScmNode::Folder(children) => children,
+                    ScmNode::File(_) => break,
+                };
+            }
+        }
+    }
+    fn visit<'a>(
+        nodes: &std::collections::BTreeMap<String, ScmNode<'a>>,
+        prefix: &str,
+        section: &str,
+        depth: usize,
+        collapsed: &std::collections::HashSet<String>,
+        rows: &mut Vec<ScmRow<'a>>,
+    ) {
+        for (name, node) in nodes {
+            let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            match node {
+                ScmNode::Folder(children) => {
+                    rows.push(ScmRow { name: name.clone(), path: path.clone(), depth, entry: None });
+                    if !collapsed.contains(&format!("{section}:{path}")) {
+                        visit(children, &path, section, depth + 1, collapsed, rows);
+                    }
+                }
+                ScmNode::File(entry) => rows.push(ScmRow { name: name.clone(), path, depth, entry: Some(entry) }),
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    visit(&root, "", section, 0, collapsed, &mut rows);
+    rows
+}
+
 /// Renders the active Left Sidebar panel with real data & interactive controls for every activity.
 pub fn render_left_sidebar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
     let t = &ws.theme;
@@ -1248,20 +1306,6 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                     .gap(px(6.0))
                     .items_center()
                     .child(
-                        svg()
-                            .path("fluxicon/git-branch.svg")
-                            .size(px(12.0))
-                            .text_color(palette.primary),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(86.0))
-                            .overflow_hidden()
-                            .text_size(px(11.0))
-                            .text_color(t.text_muted)
-                            .child(ws.git_branch.clone()),
-                    )
-                    .child(
                         div()
                             .px(px(4.0))
                             .rounded(px(4.0))
@@ -1276,7 +1320,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                                     cx.notify();
                                 }),
                             )
-                            .child("PR"),
+                            .child("Graph"),
                     )
                     .child(
                         h_flex()
@@ -1289,7 +1333,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.run_terminal_command_async("git add -A".to_string(), cx);
+                                    this.run_terminal_command_async("git add -A -- .".to_string(), cx);
                                     cx.notify();
                                 }),
                             )
@@ -1496,22 +1540,32 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    if let Some(first) = this.git_changes.first().map(|g| g.path.clone()) {
-                                        this.open_git_diff_review(&first);
-                                    } else {
-                                        this.open_visual_git_graph_tab();
+                                    if let Some((path, staged)) = this.git_changes.iter()
+                                        .find_map(|change| change.working.as_ref().map(|_| (change.path.clone(), false))
+                                            .or_else(|| change.staged.as_ref().map(|_| (change.path.clone(), true))))
+                                    {
+                                        this.open_git_diff_review(&path, staged);
                                     }
+                                    this.open_visual_git_graph_tab();
                                     cx.notify();
                                 }),
                             )
-                            .child(i18n::tr("⇄ Diff")),
+                            .child(i18n::tr("⇄ Diff + Graph")),
                     ),
             )
+            .child(div().cursor_pointer().text_size(px(11.0)).text_color(palette.primary)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                    this.run_terminal_command_async("gh pr create --web".to_string(), cx);
+                    cx.notify();
+                })).child("New pull request"))
             .child({
                 let mut row = h_flex().w_full().gap(px(4.0)).items_center();
-                let branches = git_ui::git_list_branches(std::path::Path::new(&ws.project_path));
-                for br in branches.into_iter().take(3) {
-                    let is_cur = br == ws.git_branch;
+                for br in std::iter::once(&ws.git_branch)
+                    .chain(ws.git_branches.iter().filter(|br| *br != &ws.git_branch))
+                    .filter(|br| !br.is_empty())
+                    .take(3)
+                {
+                    let is_cur = br == &ws.git_branch;
                     let br_click = br.clone();
                     row = row.child(
                         div()
@@ -1536,7 +1590,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                                     }
                                 }),
                             )
-                            .child(br),
+                            .child(br.clone()),
                     );
                 }
                 row.child(div().flex_1())
@@ -1669,10 +1723,30 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                     ),
             );
         if ws.git_staged_open {
-            for entry in staged_entries.iter().take(12) {
+            for row in scm_tree_rows(&staged_entries, "staged", &ws.git_collapsed_folders) {
+                let Some(entry) = row.entry else {
+                    let key = format!("staged:{}", row.path);
+                    let open = !ws.git_collapsed_folders.contains(&key);
+                    staged_box = staged_box.child(
+                        h_flex().h(px(24.0)).pl(px(4.0 + 12.0 * row.depth as f32))
+                            .gap(px(5.0)).items_center().cursor_pointer()
+                            .hover(|s| s.bg(t.bg_elevated))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                if !this.git_collapsed_folders.insert(key.clone()) {
+                                    this.git_collapsed_folders.remove(&key);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().text_size(px(11.0)).text_color(t.text_muted).child(if open { "▾" } else { "▸" }))
+                            .child(div().text_size(px(12.0)).text_color(t.text_secondary).child(row.name))
+                    );
+                    continue;
+                };
                 let rel = entry.path.clone();
                 let rel_unstage = entry.path.clone();
                 let (st_ch, st_col) = match entry.staged {
+                    Some(git_ui::GitFileStatus::Conflicted) => ("!", t.accent_danger),
+                    Some(git_ui::GitFileStatus::Renamed) => ("R", t.accent_secondary),
                     Some(git_ui::GitFileStatus::Deleted) => ("D", t.accent_danger),
                     Some(git_ui::GitFileStatus::Added) => ("A", t.accent_emerald),
                     _ => ("M", t.accent_secondary),
@@ -1680,7 +1754,8 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                 staged_box = staged_box.child(
                     h_flex()
                         .h(px(24.0))
-                        .px(px(4.0))
+                        .pl(px(16.0 + 12.0 * row.depth as f32))
+                        .pr(px(4.0))
                         .gap(px(6.0))
                         .items_center()
                         .rounded(px(4.0))
@@ -1697,11 +1772,11 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _ev, _win, cx| {
-                                        this.open_git_diff_review(&rel);
+                                        this.open_git_diff_review(&rel, true);
                                         cx.notify();
                                     }),
                                 )
-                                .child(entry.path.clone()),
+                                .child(row.name),
                         )
                         .child(
                             div()
@@ -1785,7 +1860,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
-                                this.run_terminal_command_async("git add -A".to_string(), cx);
+                                this.run_terminal_command_async("git add -A -- .".to_string(), cx);
                                 cx.notify();
                             }),
                         )
@@ -1793,24 +1868,63 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                 ),
         );
 
+    if let Some(pending) = &ws.git_discard_pending {
+        let confirmed = pending.clone();
+        changes_box = changes_box.child(
+            v_flex().p(px(7.0)).gap(px(5.0)).rounded(px(4.0)).bg(t.bg_elevated)
+                .child(div().text_size(px(11.0)).text_color(t.text_primary).child(format!("Discard changes in {pending}? This cannot be undone.")))
+                .child(h_flex().gap(px(12.0))
+                    .child(div().cursor_pointer().text_size(px(11.0)).text_color(t.text_secondary)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                            this.git_discard_pending = None;
+                            cx.notify();
+                        })).child("Cancel"))
+                    .child(div().cursor_pointer().text_size(px(11.0)).text_color(t.accent_danger)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                            this.git_discard_file(&confirmed);
+                            cx.notify();
+                        })).child("Discard")))
+        );
+    }
     if ws.git_changes_open {
-        for entry in unstaged_entries.iter().take(14) {
+        for row in scm_tree_rows(&unstaged_entries, "working", &ws.git_collapsed_folders) {
+            let Some(entry) = row.entry else {
+                let key = format!("working:{}", row.path);
+                let open = !ws.git_collapsed_folders.contains(&key);
+                changes_box = changes_box.child(
+                    h_flex().h(px(24.0)).pl(px(4.0 + 12.0 * row.depth as f32))
+                        .gap(px(5.0)).items_center().cursor_pointer()
+                        .hover(|s| s.bg(t.bg_elevated))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                            if !this.git_collapsed_folders.insert(key.clone()) {
+                                this.git_collapsed_folders.remove(&key);
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().text_size(px(11.0)).text_color(t.text_muted).child(if open { "▾" } else { "▸" }))
+                        .child(div().text_size(px(12.0)).text_color(t.text_secondary).child(row.name))
+                );
+                continue;
+            };
             let rel = entry.path.clone();
             let rel_stage = entry.path.clone();
             let rel_discard = entry.path.clone();
             let (st_ch, st_col) = match (entry.staged, entry.working) {
+                (Some(git_ui::GitFileStatus::Conflicted), _)
+                | (_, Some(git_ui::GitFileStatus::Conflicted)) => ("!", t.accent_danger),
+                (Some(git_ui::GitFileStatus::Renamed), _)
+                | (_, Some(git_ui::GitFileStatus::Renamed)) => ("R", t.accent_secondary),
                 (Some(git_ui::GitFileStatus::Deleted), _)
                 | (_, Some(git_ui::GitFileStatus::Deleted)) => ("D", t.accent_danger),
-                (Some(git_ui::GitFileStatus::Untracked), _)
-                | (_, Some(git_ui::GitFileStatus::Untracked))
-                | (Some(git_ui::GitFileStatus::Added), _)
-                | (_, Some(git_ui::GitFileStatus::Added)) => ("U", t.accent_emerald),
+                (_, Some(git_ui::GitFileStatus::Untracked)) => ("U", t.accent_emerald),
+                (_, Some(git_ui::GitFileStatus::Added)) => ("A", t.accent_emerald),
                 _ => ("M", t.accent_secondary),
             };
             changes_box = changes_box.child(
                 h_flex()
                     .h(px(24.0))
-                    .px(px(4.0))
+                    .pl(px(16.0 + 12.0 * row.depth as f32))
+                    .pr(px(4.0))
                     .gap(px(5.0))
                     .items_center()
                     .rounded(px(4.0))
@@ -1827,11 +1941,11 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
-                                    this.open_git_diff_review(&rel);
+                                    this.open_git_diff_review(&rel, false);
                                     cx.notify();
                                 }),
                             )
-                            .child(entry.path.clone()),
+                            .child(row.name),
                     )
                     .child(
                         div()
@@ -1844,7 +1958,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
-                                    this.git_discard_file(&rel_discard);
+                                    this.git_discard_pending = Some(rel_discard.clone());
                                     cx.notify();
                                 }),
                             )
@@ -1891,52 +2005,57 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                 .pb(px(4.0))
                 .text_size(px(11.5))
                 .text_color(t.text_secondary)
-                .child(i18n::tr("History")),
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                    this.git_history_open = !this.git_history_open;
+                    cx.notify();
+                }))
+                .child(format!("{} History ({})", if ws.git_history_open { "▾" } else { "▸" }, ws.git_history_commits.len())),
         );
 
     let lane_colors = [t.accent_primary, t.accent_emerald, t.accent_secondary];
-    for (ci, c) in ws.git_history_commits.iter().take(16).enumerate() {
+    let visible_count = if ws.git_history_open { ws.git_history_commits.len().min(8) } else { 0 };
+    let visible_commits = &ws.git_history_commits[..visible_count];
+    let connections = git_ui::graph::graph_row_connections(visible_commits);
+    for (ci, c) in visible_commits.iter().enumerate() {
         let dot_col = theme_core::parse_hex_rgba(&c.color_hex)
             .unwrap_or(lane_colors[c.lane % lane_colors.len()]);
-        let is_head = ci == 0;
+        let is_head = c.refs.iter().any(|reference| reference == &format!("HEAD -> {}", ws.git_branch));
+        let sha_click = c.sha.clone();
+        let mut rails = div().relative().w(px(50.0)).h(px(24.0)).flex_shrink_0();
+        for &lane in &connections[ci].rails {
+            if lane >= 3 { continue; }
+            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[lane % 6])
+                .unwrap_or(t.accent_primary);
+            rails = rails.child(div().absolute().left(px(lane as f32 * 14.0 + 6.0))
+                .top(px(0.0)).w(px(2.0)).h_full().bg(color));
+        }
+        for &(from, to) in &connections[ci].bridges {
+            if from >= 3 || to >= 3 { continue; }
+            rails = rails.child(div().absolute().left(px(from.min(to) as f32 * 14.0 + 7.0))
+                .top(px(11.0)).w(px(from.abs_diff(to) as f32 * 14.0)).h(px(2.0)).bg(dot_col));
+        }
+        if c.lane < 3 {
+            rails = rails.child(div().absolute().left(px(c.lane as f32 * 14.0 + 2.0))
+                .top(px(7.0)).size(px(10.0)).rounded(px(5.0)).bg(dot_col));
+        }
         history_box = history_box.child(
             h_flex()
-                .h(px(22.0))
+                .h(px(24.0))
                 .w_full()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .items_center()
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.open_visual_git_graph_tab();
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.open_git_commit_inspect(&sha_click);
                         cx.notify();
                     }),
                 )
-                .child(
-                    // Swimlane rail + circular commit node
-                    h_flex()
-                        .w(px(22.0))
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .w(px(2.0))
-                                .h_full()
-                                .bg(t.accent_primary),
-                        )
-                        .child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(4.0))
-                                .bg(dot_col),
-                        ),
-                )
+                .child(rails)
                 .child(if is_head {
                     h_flex()
                         .flex_1()
@@ -1959,7 +2078,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                                 .overflow_hidden()
                                 .text_size(px(11.0))
                                 .text_color(t.text_primary)
-                                .child(c.subject.chars().take(24).collect::<String>()),
+                                .child(c.subject.clone()),
                         )
                 } else {
                     h_flex().flex_1().overflow_hidden().child(
@@ -1967,7 +2086,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                             .overflow_hidden()
                             .text_size(px(11.0))
                             .text_color(t.text_secondary)
-                            .child(c.subject.chars().take(30).collect::<String>()),
+                            .child(c.subject.clone()),
                     )
                 })
                 .child(
@@ -1977,6 +2096,14 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                         .child(c.short_sha.clone()),
                 ),
         );
+    }
+    if ws.git_history_open && ws.git_history_commits.len() > visible_count {
+        history_box = history_box.child(div().py(px(5.0)).cursor_pointer()
+            .text_size(px(11.0)).text_color(palette.primary)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                this.open_visual_git_graph_tab();
+                cx.notify();
+            })).child("Open full Git Graph…"));
     }
     scroll_body = scroll_body.child(history_box);
     col.child(scroll_body)
@@ -3242,14 +3369,20 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                     .iter()
                     .any(|ins| ins.id.eq_ignore_ascii_case(&item.id));
                 let is_busy = ws.ext_installing_id.as_deref() == Some(item.id.as_str());
+                let offline_unavailable = item.version == "latest" && item.vsix_url.is_none();
                 let item_open = item.clone();
                 let item_dl = item.clone();
                 let id_uninst = item.id.clone();
                 let installs_s = vsix_ext::market::format_install_count(item.installs);
                 let ver_badge = if item.verified { " ✓" } else { "" };
                 let meta_line = format!(
-                    "{}{ver_badge} · ↓ {installs_s}",
-                    item.publisher_display
+                    "{}{ver_badge}{}{}",
+                    item.publisher_display,
+                    if item.installs > 0 { format!(" · ↓ {installs_s}") } else { String::new() },
+                    item.rating.map_or_else(String::new, |rating| {
+                        let count = vsix_ext::market::format_install_count(item.rating_count);
+                        format!(" · ★ {rating:.1} ({count})")
+                    }),
                 );
 
                 let icon_el = if let Some(icon_p) = &item.local_icon_path {
@@ -3347,6 +3480,8 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                                                         cx.stop_propagation();
                                                         if is_installed {
                                                             this.uninstall_extension_id(&id_uninst);
+                                                        } else if offline_unavailable {
+                                                            this.fetch_marketplace_async(cx);
                                                         } else if !is_busy {
                                                             this.install_marketplace_item_async(
                                                                 item_dl.clone(),
@@ -3360,6 +3495,8 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                                                     "Installing…"
                                                 } else if is_installed {
                                                     "Installed"
+                                                } else if offline_unavailable {
+                                                    "Retry"
                                                 } else {
                                                     "Install"
                                                 }),

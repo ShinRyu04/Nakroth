@@ -19,10 +19,17 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
     let mut tab_strip = h_flex()
         .h(px(36.0))
         .w_full()
+        .min_w_0()
         .bg(t.bg_panel)
         .border_b_1()
         .border_color(t.border_hairline)
         .overflow_hidden();
+    let mut tab_list = h_flex()
+        .id("editor-tab-list")
+        .h_full()
+        .flex_1()
+        .min_w_0()
+        .overflow_scroll();
 
     for (idx, tab) in ws.open_tabs.iter().enumerate() {
         let active = ws.active_tab_idx == Some(idx);
@@ -62,6 +69,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
         };
         let mut tab_el = h_flex()
             .h_full()
+            .flex_shrink_0()
             .px(px(12.0))
             .gap(px(7.0))
             .bg(bg)
@@ -74,6 +82,13 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _win, cx| {
                     this.drag_tab_idx = Some(idx);
+                    if this.split_focused_right && this.split_tab_idx.is_some()
+                        && matches!(this.open_tabs[idx].kind, OpenDocumentKind::Code(_)) {
+                        this.split_tab_idx = Some(idx);
+                    } else if this.split_tab_idx.is_some() {
+                        this.primary_tab_idx = Some(idx);
+                        this.split_focused_right = false;
+                    }
                     this.active_tab_idx = Some(idx);
                     this.sync_status_from_active_tab();
                     cx.notify();
@@ -87,6 +102,14 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                         if from < len && idx < len && from != idx {
                             let moved = this.open_tabs.remove(from);
                             this.open_tabs.insert(idx, moved);
+                            let remap = |position: usize| {
+                                if position == from { idx }
+                                else if from < idx && position > from && position <= idx { position - 1 }
+                                else if idx < from && position >= idx && position < from { position + 1 }
+                                else { position }
+                            };
+                            this.primary_tab_idx = this.primary_tab_idx.map(remap);
+                            this.split_tab_idx = this.split_tab_idx.map(remap);
                             this.active_tab_idx = Some(idx);
                             this.sync_status_from_active_tab();
                             cx.notify();
@@ -97,6 +120,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _ev, _win, cx| {
+                    cx.stop_propagation();
                     this.close_tab_at(idx);
                     cx.notify();
                 }),
@@ -179,13 +203,15 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.drag_tab_idx = None;
                         this.close_tab_at(idx);
                         cx.notify();
                     }),
                 )
                 .child(svg().path("fluxicon/x.svg").size(px(12.0)).text_color(t.text_muted)),
         );
-        tab_strip = tab_strip.child(tab_el);
+        tab_list = tab_list.child(tab_el);
     }
 
     // Check if the active tab supports Preview | Source toggle (Markdown, HTML, SVG, JSON)
@@ -206,7 +232,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
 
     // Clean VS Code-style Tab Bar Right Cluster: Web Preview + optional [Preview | Source] + Split icon
     let mut tab_actions = h_flex()
-        .ml_auto()
+        .flex_shrink_0()
         .pr(px(8.0))
         .gap(px(6.0))
         .items_center()
@@ -224,7 +250,33 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.toggle_embedded_web_preview(None, cx);
+                        cx.stop_propagation();
+                        if this.web_preview_split.open {
+                            this.web_preview_split.open = false;
+                        } else {
+                            let root = std::path::PathBuf::from(&this.project_path);
+                            let html_path = this.active_open_path().and_then(|p| {
+                                let ext = p.extension()?.to_str()?;
+                                if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+                                    p.strip_prefix(&root).ok().map(|rel| rel.to_string_lossy().into_owned())
+                                } else { None }
+                            });
+                            let started_server = html_path.is_some() && this.live_server.is_none();
+                            if started_server {
+                                this.toggle_live_server();
+                            }
+                            if started_server && this.live_server.is_none() {
+                                cx.notify();
+                                return;
+                            }
+                            let url = this.live_server.as_ref()
+                                .map(|srv| srv.url_for(html_path.as_deref()))
+                                .unwrap_or_else(|| this.web_preview_split.url.clone());
+                            this.toggle_embedded_web_preview(Some(url.clone()), cx);
+                            if this.live_server.is_some() && !started_server {
+                                this.open_external_url(&url);
+                            }
+                        }
                         cx.notify();
                     }),
                 )
@@ -443,6 +495,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
                     this.toggle_split_editor();
                     cx.notify();
                 }),
@@ -458,12 +511,15 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                     }),
             ),
     );
-    tab_strip = tab_strip.child(tab_actions);
+    tab_strip = tab_strip.child(tab_list).child(tab_actions);
 
     let Some(active_idx) = ws.active_tab_idx else {
         return render_empty_welcome(ws, cx);
     };
-    let Some(tab) = ws.open_tabs.get(active_idx) else {
+    let displayed_idx = if ws.split_tab_idx.is_some() {
+        ws.primary_tab_idx.unwrap_or(active_idx)
+    } else { active_idx };
+    let Some(tab) = ws.open_tabs.get(displayed_idx) else {
         return render_empty_welcome(ws, cx);
     };
 
@@ -499,7 +555,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             if ws.preview_mode_tabs.contains(&tab.path) {
                 render_code_document_preview(ws, ed, &tab.path, cx)
             } else {
-                render_code_editor(ws, ed, &tab.path, active_idx, cx)
+                render_code_editor(ws, ed, &tab.path, displayed_idx, false, cx)
             }
         }
         OpenDocumentKind::Sqlite { tables, selected_table, headers, rows } => {
@@ -693,10 +749,15 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
 
     // Optional Side-by-Side Split Editor Pane
     if let Some(split_idx) = ws.split_tab_idx {
+        let split_width = ((ws.last_viewport_w - 50.0
+            - if ws.docks.left_visible { ws.docks.left_width } else { 0.0 }
+            - if ws.docks.right_visible { ws.docks.right_width } else { 0.0 }) / 2.0).max(200.0);
         if let Some(split_tab) = ws.open_tabs.get(split_idx) {
             if let OpenDocumentKind::Code(split_ed) = &split_tab.kind {
                 let split_pane = v_flex()
-                    .flex_1()
+                    .w(px(split_width))
+                    .min_w_0()
+                    .flex_shrink_0()
                     .h_full()
                     .border_l_1()
                     .border_color(t.border_hairline)
@@ -728,13 +789,15 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, _win, cx| {
                                             this.split_tab_idx = None;
+                                            this.primary_tab_idx = None;
+                                            this.split_focused_right = false;
                                             cx.notify();
                                         }),
                                     )
                                     .child(svg().path("fluxicon/x.svg").size(px(11.0)).text_color(t.text_muted)),
                             ),
                     )
-                    .child(render_code_editor(ws, split_ed, &split_tab.path, split_idx, cx));
+                    .child(render_code_editor(ws, split_ed, &split_tab.path, split_idx, true, cx));
                 return stage.child(
                     div()
                         .flex()
@@ -742,7 +805,8 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                         .flex_1()
                         .size_full()
                         .overflow_hidden()
-                        .child(content)
+                        .child(div().w(px(split_width)).h_full().min_w_0().flex_shrink_0()
+                            .overflow_hidden().child(content))
                         .child(split_pane),
                 );
             }
@@ -1798,9 +1862,11 @@ fn render_code_editor(
     ed: &editor_view::EditorViewState,
     path: &std::path::Path,
     tab_idx: usize,
+    right_pane: bool,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
-    let t = &ws.theme;
+    let split_same_tab = right_pane && ws.primary_tab_idx == ws.split_tab_idx;
+    let viewport = if split_same_tab { &ws.split_viewport } else { &ed.viewport };    let t = &ws.theme;
     let palette = ws.project_palette();
     let lang = LanguageId::from_path(path);
     let is_large_file = ed.buffer.len_bytes() >= crate::v112_features::LARGE_FILE_GUARD_BYTES;
@@ -1833,8 +1899,16 @@ fn render_code_editor(
     let editor_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
     let cursor_style = ws.settings.editor_cursor_style.as_str();
     let visible_rows = ws.editor_visible_rows();
-    let max_first_row = total_lines.saturating_sub(visible_rows);
-    let first_row = ((ed.viewport.scroll_offset_y / line_h).floor() as usize).min(max_first_row);
+    let available_width = ws.last_viewport_w - 50.0
+        - if ws.docks.left_visible { ws.docks.left_width } else { 0.0 }
+        - if ws.docks.right_visible { ws.docks.right_width } else { 0.0 }
+        - if ws.web_preview_split.open { 420.0 } else { 0.0 };
+    let pane_width = if ws.split_tab_idx.is_some() { available_width / 2.0 } else { available_width };
+    let editor_width = (pane_width - 90.0
+        - if ws.settings.minimap_enabled && !is_large_file { 84.0 } else { 0.0 }).max(120.0);
+    let max_y = (total_lines as f32 - visible_rows as f32).max(0.0) * line_h;
+    let first_row = ((viewport.scroll_offset_y.min(max_y) / line_h).floor() as usize)
+        .min(total_lines.saturating_sub(1));
     let end_row = (first_row + visible_rows + 2).min(total_lines);
     let focused_editor = ws.input_target == InputTarget::Editor;
 
@@ -1849,26 +1923,41 @@ fn render_code_editor(
         .overflow_hidden()
         .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
             let line_h = this.editor_line_height_px();
-            let vis_rows = this.editor_visible_rows();
+            let visible_rows = this.editor_visible_rows();
             let dy = ev.delta.pixel_delta(px(line_h)).y;
             let delta_f: f32 = dy.into();
+            let dx: f32 = ev.delta.pixel_delta(px(line_h)).x.into();
+            let horizontal = if ev.modifiers.shift && dx.abs() < 0.5 { delta_f } else { dx };
             if let Some(crate::OpenTab {
                 kind: crate::OpenDocumentKind::Code(ed_mut),
                 ..
             }) = this.open_tabs.get_mut(tab_idx)
             {
-                ed_mut.viewport.line_height_px = line_h;
                 let total = ed_mut.buffer.len_lines();
-                let max_y = (total.saturating_sub(vis_rows) as f32) * line_h;
-                ed_mut.viewport.scroll_offset_y =
-                    (ed_mut.viewport.scroll_offset_y - delta_f).clamp(0.0, max_y.max(0.0));
+                let longest = if !this.settings.word_wrap { ed_mut.longest_line_columns() } else { 0 };
+                let viewport = if split_same_tab { &mut this.split_viewport }
+                    else { &mut ed_mut.viewport };
+                viewport.line_height_px = line_h;
+                viewport.viewport_height_px = visible_rows as f32 * line_h;
+                let max_y = viewport.max_vertical_scroll(total);
+                if !ev.modifiers.shift || dx.abs() >= 0.5 {
+                    viewport.scroll_offset_y =
+                        (viewport.scroll_offset_y - delta_f).clamp(0.0, max_y);
+                }
+                if !this.settings.word_wrap && horizontal.abs() >= 0.5 {
+                    let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
+                        longest, (this.settings.editor_font_size * 0.60).max(5.5), editor_width,
+                    );
+                    viewport.scroll_offset_x =
+                        (viewport.scroll_offset_x - horizontal).clamp(0.0, max_x);
+                }
                 cx.notify();
             }
         }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, _win, cx| {
-                this.active_tab_idx = Some(tab_idx);
+                this.focus_editor_pane(tab_idx, right_pane);
                 this.input_target = InputTarget::Editor;
                 this.input_all_selected = false;
                 this.active_context_menu = None;
@@ -2039,12 +2128,14 @@ fn render_code_editor(
 
         let row_line_len = text.len();
         let mut code_row = h_flex()
-            .flex_1()
-            .min_w_0()
+            .w(px((text.chars().count() as f32 * (font_sz * 0.60).max(5.5) + 24.0)
+                .max(editor_width + viewport.scroll_offset_x)))
+            .flex_shrink_0()
+            .relative()
+            .left(px(-viewport.scroll_offset_x))
             .pl(px(10.0))
             .pr(px(12.0))
             .items_center()
-            .overflow_hidden()
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, _cx| {
                 if !this.lsp_popup_completions.is_empty() || row_line_len == 0 {
                     return;
@@ -2056,7 +2147,11 @@ fn render_code_editor(
                     44.0
                 } + 62.0;
                 let char_w = font_sz.max(10.0) * 0.60;
-                let col_est = (((mx - left_off) / char_w).round().max(0.0) as usize)
+                let col_est = (((mx - left_off + this.open_tabs.get(tab_idx).and_then(|tab| {
+                    if split_same_tab { Some(this.split_viewport.scroll_offset_x) }
+                    else if let OpenDocumentKind::Code(ed) = &tab.kind { Some(ed.viewport.scroll_offset_x) }
+                    else { None }
+                }).unwrap_or(0.0)) / char_w).round().max(0.0) as usize)
                     .min(row_line_len.saturating_sub(1));
                 let same_cell = this
                     .editor_hover_pending
@@ -2278,7 +2373,7 @@ fn render_code_editor(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
-                    this.active_tab_idx = Some(tab_idx);
+                    this.focus_editor_pane(tab_idx, right_pane);
                     this.input_target = InputTarget::Editor;
                     this.input_all_selected = false;
                     this.active_context_menu = None;
@@ -2358,7 +2453,9 @@ fn render_code_editor(
                     ),
             );
         }
-        lines_col = lines_col.child(row_el.child(code_row));
+        lines_col = lines_col.child(row_el.child(
+            div().flex_1().min_w_0().overflow_hidden().child(code_row)
+        ));
     }
 
     // VS Code-style Floating Caret-Anchored IntelliSense, SVG Icon Preview, Hover, Signature Help & Quick Fix
@@ -2370,7 +2467,8 @@ fn render_code_editor(
         let caret_vis_row = active_pt.row.saturating_sub(first_row);
         let sticky_off = if ws.settings.sticky_scroll_enabled && first_row > 0 { 22.0 } else { 0.0 };
         let caret_y = sticky_off + (caret_vis_row as f32 + 1.0) * line_h + 4.0;
-        let caret_x = (60.0 + (active_pt.column as f32) * (font_sz * 0.60)).clamp(58.0, 440.0);
+        let caret_x = (60.0 + (active_pt.column as f32) * (font_sz * 0.60)
+            - viewport.scroll_offset_x).clamp(58.0, 440.0);
         let flip_up = caret_vis_row + 10 > visible_rows && caret_y > 240.0;
 
         let mut lsp_overlay = v_flex()
@@ -2793,7 +2891,7 @@ fn render_code_editor(
         .flex()
         .flex_row()
         .flex_1()
-        .size_full()
+        .w_full()
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
@@ -2837,7 +2935,40 @@ fn render_code_editor(
         body = body.child(mm);
     }
 
-    body
+    if ws.settings.word_wrap {
+        return body;
+    }
+    let mut scrollbar = h_flex()
+        .h(px(14.0)).w_full().flex_shrink_0()
+        .bg(t.bg_panel).border_t_1().border_color(t.border_hairline);
+    let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
+        (0..total_lines).map(|row| ed.buffer.line_text(row).trim_end_matches(['\r', '\n']).chars().count())
+            .max().unwrap_or(0),
+        (font_sz * 0.60).max(5.5), editor_width);
+    let thumb_position = if max_x > 0.0 {
+        (viewport.scroll_offset_x / max_x * 19.0).round() as usize
+    } else { 0 };
+    for segment in 0..20 {
+        let selected = segment >= thumb_position && segment < thumb_position + 3;
+        scrollbar = scrollbar.child(div().flex_1().h_full().cursor_pointer()
+            .bg(if selected { t.border_subtle } else { t.bg_panel })
+            .hover(|s| s.bg(t.bg_elevated))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                let current = if split_same_tab { this.split_viewport.scroll_offset_x }
+                    else { this.open_tabs.get(tab_idx).and_then(|tab| match &tab.kind {
+                        OpenDocumentKind::Code(editor) => Some(editor.viewport.scroll_offset_x),
+                        _ => None,
+                    }).unwrap_or(0.0) };
+                if split_same_tab {
+                    this.split_viewport.scroll_offset_x = max_x * segment as f32 / 19.0;
+                } else {
+                    this.scroll_editor_horizontal(tab_idx, max_x * segment as f32 / 19.0 - current, editor_width);
+                }
+                cx.notify();
+            })));
+    }
+    v_flex().flex_1().size_full().min_h_0().min_w_0()
+        .child(body).child(scrollbar)
 }
 
 fn render_sqlite_viewer(
@@ -3222,6 +3353,7 @@ pub fn render_extension_detail_viewer(
         .iter()
         .any(|ins| ins.id.eq_ignore_ascii_case(&item.id));
     let is_busy = ws.ext_installing_id.as_deref() == Some(item.id.as_str());
+    let offline_unavailable = item.version == "latest" && item.vsix_url.is_none();
     let item_install = item.clone();
     let id_uninst = item.id.clone();
     let market_url = item.marketplace_url.clone();
@@ -3266,6 +3398,15 @@ pub fn render_extension_detail_viewer(
             .text_color(t.text_secondary)
             .child(txt)
     };
+    if item.installs > 0 {
+        meta_pills = meta_pills.child(pill(format!("↓ {installs_s}")));
+    }
+    if let Some(rating) = item.rating {
+        meta_pills = meta_pills.child(pill(format!(
+            "★ {rating:.1} ({} ratings)",
+            vsix_ext::market::format_install_count(item.rating_count)
+        )));
+    }
     meta_pills = meta_pills.child(pill(format!("v{}", item.version)));
     if !item.last_updated.is_empty() {
         meta_pills = meta_pills.child(pill(format!("Updated {}", item.last_updated)));
@@ -3347,6 +3488,8 @@ pub fn render_extension_detail_viewer(
                                                     cx.listener(move |this, _ev, _win, cx| {
                                                         if is_installed {
                                                             this.uninstall_extension_id(&id_uninst);
+                                                        } else if offline_unavailable {
+                                                            this.fetch_marketplace_async(cx);
                                                         } else if !is_busy {
                                                             this.install_marketplace_item_async(
                                                                 item_install.clone(),
@@ -3360,6 +3503,8 @@ pub fn render_extension_detail_viewer(
                                                     "Installing…"
                                                 } else if is_installed {
                                                     "Uninstall"
+                                                } else if offline_unavailable {
+                                                    "Retry online"
                                                 } else {
                                                     "Install"
                                                 }),
@@ -4379,85 +4524,271 @@ fn render_git_graph_viewer(
     let t = &ws.theme;
     let mut rows = v_flex()
         .id("visual-git-graph-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p(px(12.0))
-        .gap(px(4.0));
-    rows = rows.child(
-        h_flex()
-            .pb(px(6.0))
-            .justify_between()
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(t.accent_primary)
-                    .child(format!(
-                        "Visual Git Commit Graph ({} commits · Click any commit for diff)",
-                        commits.len()
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(t.text_muted)
-                    .child(format!("Branch: {}", ws.git_branch)),
-            ),
-    );
-    for c in commits.iter().take(120) {
+        .flex_1().min_h_0().overflow_y_scroll();
+    let mut toolbar = h_flex().h(px(36.0)).w_full().px(px(10.0)).gap(px(8.0))
+        .items_center().bg(t.bg_panel).border_b_1().border_color(t.border_hairline)
+        .text_size(px(11.0)).text_color(t.text_secondary)
+        .child(h_flex().gap(px(5.0)).items_center().flex_shrink_0()
+            .child("Repo:")
+            .child(div().min_w(px(76.0)).px(px(8.0)).py(px(3.0))
+                .bg(t.bg_editor).border_1().border_color(t.border_subtle)
+                .child(std::path::Path::new(&ws.project_path)
+                    .file_name().and_then(|name| name.to_str()).unwrap_or("Repository").to_string())));
+    toolbar = toolbar.child(h_flex().gap(px(5.0)).items_center().flex_shrink_0()
+        .child("Branches:")
+        .child(div().min_w(px(90.0)).px(px(8.0)).py(px(3.0))
+            .bg(t.bg_editor).border_1().border_color(t.border_subtle)
+            .cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+            this.git_graph_current_branch_only = !this.git_graph_current_branch_only;
+            cx.notify();
+        })).child(if ws.git_graph_current_branch_only {
+            "Current ▾" } else { "Show All ▾" })));
+
+    let authors: Vec<String> = commits.iter().map(|c| c.author.clone())
+        .fold(Vec::new(), |mut names, name| {
+            if !names.contains(&name) { names.push(name); }
+            names
+        });
+    let next_authors = authors.clone();
+    toolbar = toolbar.child(h_flex().gap(px(5.0)).items_center().flex_shrink_0()
+        .child("Authors:")
+        .child(div().min_w(px(76.0)).max_w(px(130.0)).overflow_hidden()
+            .px(px(8.0)).py(px(3.0)).bg(t.bg_editor)
+            .border_1().border_color(t.border_subtle)
+            .cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                let next = this.git_graph_author_filter.as_ref()
+                    .and_then(|author| next_authors.iter().position(|name| name == author))
+                    .map(|index| index + 1).unwrap_or(0);
+                this.git_graph_author_filter = next_authors.get(next).cloned();
+                cx.notify();
+            }))
+            .child(format!("{} ▾", ws.git_graph_author_filter.as_deref().unwrap_or("All")))));
+    toolbar = toolbar.child(div().flex_shrink_0().px(px(5.0)).cursor_pointer()
+        .hover(|s| s.bg(t.bg_elevated))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+            this.git_graph_show_remote = !this.git_graph_show_remote;
+            cx.notify();
+        }))
+        .child(if ws.git_graph_show_remote { "☑ Remote" } else { "□ Remote" }));
+    toolbar = toolbar.child(div().ml_auto().flex_shrink_0().px(px(5.0)).cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+            this.git_graph_search_open = !this.git_graph_search_open;
+            this.input_target = if this.git_graph_search_open { InputTarget::GitGraphSearch }
+                else { InputTarget::None };
+            cx.notify();
+        })).child("⌕"));
+    toolbar = toolbar.child(div().flex_shrink_0().px(px(5.0)).cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+            this.git_graph_show_stats = !this.git_graph_show_stats;
+            cx.notify();
+        })).child("▥"));
+    toolbar = toolbar.child(div().flex_shrink_0().px(px(5.0)).cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+            this.open_visual_git_graph_tab();
+            cx.notify();
+        })).child("↻"));
+    if ws.git_graph_search_open {
+        toolbar = toolbar.child(div().w(px(180.0)).px(px(6.0)).border_1()
+            .border_color(t.border_subtle).cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                this.input_target = InputTarget::GitGraphSearch;
+                cx.notify();
+            })).child(if ws.git_graph_search.is_empty() {
+                "Find commits...".to_string()
+            } else { ws.git_graph_search.clone() }));
+    }
+    let columns = h_flex().h(px(26.0)).w_full().px(px(8.0))
+        .items_center().border_b_1().border_color(t.border_hairline)
+        .bg(t.bg_elevated).text_color(t.text_secondary).text_size(px(10.5))
+        .child(div().w(px(86.0)).flex_shrink_0().child("Graph"))
+        .child(div().flex_1().min_w_0().child("Description"))
+        .child(div().w(px(116.0)).flex_shrink_0().child("Date"))
+        .child(div().w(px(132.0)).flex_shrink_0().child("Author"))
+        .child(div().w(px(72.0)).flex_shrink_0().child("Commit"));
+    let visible = commits.len().min(ws.git_graph_visible_rows);
+    let reachable = if ws.git_graph_current_branch_only || !ws.git_graph_show_remote {
+        let by_sha: std::collections::HashMap<&str, &git_ui::graph::CommitGraphNode> = commits.iter()
+            .map(|commit| (commit.sha.as_str(), commit)).collect();
+        let mut reachable = std::collections::HashSet::new();
+        let mut pending: Vec<&str> = commits.iter()
+            .filter(|commit| commit.refs.iter().any(|reference| {
+                if ws.git_graph_current_branch_only { reference.contains("HEAD") }
+                else { !reference.starts_with("origin/") && !reference.starts_with("upstream/") }
+            }))
+            .map(|commit| commit.sha.as_str()).collect();
+        while let Some(sha) = pending.pop() {
+            if reachable.insert(sha) {
+                if let Some(commit) = by_sha.get(sha) {
+                    pending.extend(commit.parents.iter().map(String::as_str));
+                }
+            }
+        }
+        Some(reachable)
+    } else { None };
+    let filtered: Vec<_> = commits.iter().take(visible)
+        .filter(|commit| reachable.as_ref().is_none_or(|set| set.contains(commit.sha.as_str())))
+        .cloned().collect();
+    let connections = git_ui::graph::graph_row_connections(&filtered);
+    let graph_width = 86.0;
+    if commits.is_empty() {
+        rows = rows.child(div().py(px(24.0)).text_size(px(12.0))
+            .text_color(t.text_muted).child("No commits found in this repository."));
+    }
+    for (index, c) in filtered.iter().enumerate() {
+        let query = ws.git_graph_search.trim();
+        if ws.git_graph_author_filter.as_ref().is_some_and(|author| &c.author != author)
+            || (!query.is_empty() && ![c.subject.as_str(), c.sha.as_str(), c.author.as_str()]
+                .iter().any(|field| field.to_lowercase().contains(&query.to_lowercase()))) {
+            continue;
+        }
+        let selected = ws.git_graph_selected_sha.as_deref() == Some(c.sha.as_str());
         let dot_col = theme_core::parse_hex_rgba(&c.color_hex).unwrap_or(t.accent_primary);
-        let sha_click = c.short_sha.clone();
-        let lane_pad = (c.lane.min(5) as f32) * 10.0;
+        let sha_click = c.sha.clone();
+        let lane = c.lane.min(15) as f32;
+        let mut graph = div().relative().w(px(graph_width)).h(px(24.0)).flex_shrink_0();
+        for &rail_lane in &connections[index].rails {
+            if rail_lane >= 16 { continue; }
+            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[rail_lane % 6])
+                .unwrap_or(t.accent_primary);
+            graph = graph.child(div().absolute().left(px(rail_lane as f32 * 14.0 + 6.0))
+                .top(px(0.0)).w(px(2.0)).h_full().bg(color));
+        }
+        for &(from, to) in &connections[index].bridges {
+            if from >= 16 || to >= 16 { continue; }
+            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[from % 6])
+                .unwrap_or(t.accent_primary);
+            graph = graph.child(div().absolute().left(px(from.min(to) as f32 * 14.0 + 7.0))
+                .top(px(13.0)).w(px(from.abs_diff(to) as f32 * 14.0))
+                .h(px(2.0)).bg(color));
+        }
+        graph = graph.child(div().absolute().left(px(lane * 14.0 + 2.0)).top(px(7.0))
+            .size(px(9.0)).rounded(px(5.0)).bg(dot_col));
+        let mut refs = h_flex().gap(px(4.0)).flex_shrink_0();
+        for reference in c.refs.iter().filter(|reference| ws.git_graph_show_remote
+            || !reference.contains("origin/")).take(2) {
+            refs = refs.child(div().max_w(px(90.0)).overflow_hidden().px(px(5.0)).rounded(px(3.0))
+                .bg(t.bg_elevated).text_size(px(10.0))
+                .text_color(t.accent_emerald).child(reference.clone()));
+        }
+        if c.refs.len() > 2 {
+            refs = refs.child(div().text_size(px(10.0)).text_color(t.text_muted)
+                .child(format!("+{}", c.refs.len() - 2)));
+        }
         rows = rows.child(
             h_flex()
-                .h(px(28.0))
+                .h(px(24.0)).w_full()
                 .px(px(8.0))
-                .gap(px(10.0))
-                .rounded(px(4.0))
-                .bg(t.bg_panel)
-                .border_1()
+                .items_center()
+                .border_b_1()
                 .border_color(t.border_hairline)
+                .bg(if selected { t.bg_elevated } else { t.bg_editor })
                 .cursor_pointer()
-                .hover(|s| s.border_color(t.accent_primary).bg(t.bg_elevated))
+                .hover(|s| s.bg(t.bg_elevated))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
-                        this.open_git_commit_inspect(&sha_click);
+                        this.select_git_graph_commit(&sha_click);
                         cx.notify();
                     }),
                 )
-                .child(
-                    h_flex()
-                        .pl(px(lane_pad))
-                        .items_center()
-                        .child(div().size(px(10.0)).rounded(px(5.0)).bg(dot_col)),
-                )
-                .child(
-                    div()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(11.5))
-                        .text_color(t.accent_secondary)
-                        .child(c.short_sha.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_size(px(12.5))
-                        .text_color(t.text_primary)
-                        .child(c.subject.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(t.text_muted)
-                        .child(format!("{} · {}", c.author, c.relative_time)),
-                ),
+                .child(graph)
+                .child(h_flex().flex_1().min_w_0().gap(px(5.0)).items_center()
+                    .child(refs)
+                    .child(div().flex_1().min_w_0().overflow_hidden()
+                        .text_size(px(11.5)).text_color(t.text_primary)
+                        .child(c.subject.clone())))
+                .child(div().w(px(116.0)).flex_shrink_0().overflow_hidden()
+                    .text_size(px(10.5)).text_color(t.text_muted)
+                    .child(c.date.clone()))
+                .child(div().w(px(132.0)).flex_shrink_0().overflow_hidden()
+                    .text_size(px(10.5)).text_color(t.text_secondary)
+                    .child(c.author.clone()))
+                .child(div().w(px(72.0)).flex_shrink_0().font_family("JetBrains Mono")
+                    .text_size(px(10.5)).text_color(t.text_muted)
+                    .child(c.short_sha.clone())),
         );
+        if selected {
+            let sha = c.sha.as_str();
+            let inspect_sha = c.sha.clone();
+            let mut files = v_flex().gap(px(3.0))
+                .child(div().text_size(px(10.5)).text_color(t.text_secondary).child("Changed files"));
+            for line in ws.git_graph_selected_detail.lines().filter(|line| line.contains(" | ")).take(32) {
+                files = files.child(div().text_size(px(10.5)).text_color(t.text_primary)
+                    .child(line.trim().to_string()));
+            }
+            let summary = ws.git_graph_selected_detail.split("\n\n").take(2)
+                .collect::<Vec<_>>().join("\n\n");
+            rows = rows.child(v_flex().id("git-graph-inline-detail").w_full().h(px(188.0)).flex_shrink_0().overflow_y_scroll()
+                .border_b_1().border_color(t.border_hairline).bg(t.bg_panel)
+                .child(h_flex().h(px(28.0)).px(px(12.0)).justify_between().items_center()
+                    .child(div().text_size(px(11.0)).text_color(t.text_primary)
+                        .child(format!("Commit {}", &sha[..sha.len().min(12)])))
+                    .child(div().cursor_pointer().text_size(px(10.5)).text_color(t.accent_primary)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                            this.open_git_commit_inspect(&inspect_sha);
+                            cx.notify();
+                        })).child("Open full diff")))
+                .child(h_flex().w_full().p(px(12.0)).gap(px(12.0)).items_start()
+                    .child(div().flex_1().min_w_0().font_family("JetBrains Mono")
+                        .text_size(px(10.5)).text_color(t.text_secondary).child(summary))
+                    .child(div().w(px(300.0)).flex_shrink_0().border_l_1()
+                        .border_color(t.border_hairline).pl(px(12.0)).child(files))));
+        }
     }
-    v_flex().flex_1().h_full().min_h_0().overflow_hidden().child(rows)
+    if visible < commits.len() || ws.git_graph_has_more {
+        rows = rows.child(div().py(px(10.0)).cursor_pointer()
+            .text_size(px(12.0)).text_color(t.accent_primary)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                this.load_more_git_graph_rows();
+                cx.notify();
+            }))
+            .child(format!("Load older commits (showing {visible} of {})", commits.len())));
+    }
+    let mut viewer = v_flex().relative().flex_1().h_full().min_h_0().overflow_hidden()
+        .child(toolbar).child(columns).child(rows);
+    if ws.git_graph_show_stats {
+        use chrono::{Datelike, Timelike};
+        let mut activity = [[0usize; 12]; 7];
+        for commit in commits {
+            if let Some(date) = chrono::DateTime::<chrono::Utc>::from_timestamp(commit.unix_time, 0) {
+                activity[date.weekday().num_days_from_sunday() as usize][date.hour() as usize / 2] += 1;
+            }
+        }
+        let peak = activity.iter().flatten().copied().max().unwrap_or(1).max(1);
+        let mut stats = v_flex().absolute().right(px(18.0)).top(px(68.0))
+            .w(px(350.0)).p(px(12.0)).gap(px(8.0)).bg(t.bg_panel)
+            .border_1().border_color(t.border_subtle).shadow_lg()
+            .child(h_flex().justify_between().items_center()
+                .child(div().text_size(px(12.0)).text_color(t.text_primary).child("Statistics"))
+                .child(div().cursor_pointer().text_color(t.text_muted)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                        this.git_graph_show_stats = false;
+                        cx.notify();
+                    })).child("×")))
+            .child(div().text_size(px(10.5)).text_color(t.text_secondary)
+                .child(format!("{} commits   ·   {} contributors   ·   peak {}", commits.len(), authors.len(), peak)))
+            .child(div().text_size(px(10.5)).text_color(t.text_secondary).child("Commit Activity"));
+        for (day, label) in ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].iter().enumerate() {
+            let mut weekday = h_flex().gap(px(3.0)).items_center()
+                .child(div().w(px(30.0)).text_size(px(9.0)).text_color(t.text_muted).child(*label));
+            for count in activity[day] {
+                weekday = weekday.child(div().w(px(21.0)).h(px(8.0)).rounded(px(2.0))
+                    .bg(if count == 0 { t.bg_elevated } else { t.accent_primary }));
+            }
+            stats = stats.child(weekday);
+        }
+        stats = stats.child(div().text_size(px(10.5)).text_color(t.text_secondary)
+            .child("Commits by Author"));
+        for author in authors.iter().take(3) {
+            let authored = commits.iter().filter(|commit| &commit.author == author).count();
+            stats = stats.child(h_flex().justify_between().text_size(px(10.5))
+                .text_color(t.text_secondary).child(author.clone()).child(authored.to_string()));
+        }
+        viewer = viewer.child(stats);
+    }
+    viewer
 }
 
 fn render_empty_welcome(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
@@ -5716,8 +6047,8 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     .child(crate::workspace_ui_helpers::RecordedBounds::new(pane, term_bounds))
             };
 
-            // Nakroth-style CLI quick-launcher bar inside terminal (1-click launch claude/omp/opencode/agy/codex or restart shell)
-            let cli_chip = |lbl: &'static str, cmd: &'static str, cx: &mut Context<NakrothRootWindow>| {
+            // Show only CLI agents discovered on this machine; the full inventory also lives in AI Agents settings.
+            let cli_chip = |lbl: String, cmd: String, cx: &mut Context<NakrothRootWindow>| {
                 div()
                     .px(px(7.0))
                     .py(px(1.5))
@@ -5734,27 +6065,49 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
                             cx.stop_propagation();
-                            this.launch_cli_in_terminal(cmd);
+                            if let Err(error) = this.launch_cli_in_terminal(&cmd) {
+                                this.settings_status_toast = format!("CLI launch failed: {error}");
+                            }
                             cx.notify();
                         }),
                     )
                     .child(lbl)
             };
 
-            let quick_bar = h_flex()
-                .h(px(24.0))
+            let installed_agents: Vec<_> = ws.synced_providers.iter()
+                .filter(|entry| entry.installed && entry.binary_path.is_some())
+                .collect();
+            let mut quick_bar = h_flex()
+                .min_h(px(24.0))
                 .w_full()
                 .px(px(8.0))
                 .gap(px(5.0))
                 .items_center()
+                .flex_wrap()
                 .border_b_1()
                 .border_color(t.border_hairline)
-                .child(div().text_size(px(10.0)).text_color(t.text_muted).child("CLI:"))
-                .child(cli_chip("claude", "claude", cx))
-                .child(cli_chip("omp", "omp", cx))
-                .child(cli_chip("opencode", "opencode", cx))
-                .child(cli_chip("agy", "agy", cx))
-                .child(cli_chip("codex", "codex", cx))
+                .child(div().text_size(px(10.0)).text_color(t.text_muted)
+                    .child(format!("CLI ({} detected):", installed_agents.len())));
+            for entry in installed_agents {
+                let path = entry.binary_path.as_ref().unwrap();
+                let raw_path = path.to_string_lossy();
+                let command = match ws.terminal_shell_profile.as_str() {
+                    "cmd" => format!("\"{}\"", raw_path.replace('"', "\"\"")),
+                    "git-bash" => {
+                        let unix_path = raw_path.replace('\\', "/");
+                        let unix_path = if unix_path.as_bytes().get(1) == Some(&b':') {
+                            format!("/{}{}", unix_path[..1].to_ascii_lowercase(), &unix_path[2..])
+                        } else { unix_path };
+                        format!("'{}'", unix_path.replace('\'', "'\\''"))
+                    }
+                    _ => format!("& '{}'", raw_path.replace('\'', "''")),
+                };
+                let command = if matches!(entry.kind, acp_client::AgentProviderKind::GitHubCopilotCli) {
+                    format!("{command} copilot")
+                } else { command };
+                quick_bar = quick_bar.child(cli_chip(entry.display_name.clone(), command, cx));
+            }
+            let quick_bar = quick_bar
                 .child(
                     div()
                         .px(px(7.0))
@@ -6035,8 +6388,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
             if ws.debug_console_lines.is_empty() {
                 dbg_scroll = dbg_scroll.child(div().text_size(px(12.0)).text_color(t.text_muted).child("Debug Console cleared."));
             } else {
-                let start = ws.debug_console_lines.len().saturating_sub(200);
-                for line in &ws.debug_console_lines[start..] {
+                for line in &ws.debug_console_lines {
                     dbg_scroll = dbg_scroll.child(
                         div()
                             .font_family(crate::resolved_mono_font(&ws.settings.terminal_font_family))
@@ -6233,9 +6585,15 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
             let lines = ws.output_channels.lines(&active_ch);
             let all_out = lines.join("\n");
             let clear_ch = active_ch.clone();
-            let mut ch_pills = h_flex().gap(px(4.0)).items_center();
-            for ch_name in ["Nakroth", "LSP", "Extensions", "BYOK Tool"] {
-                let is_sel = active_ch.eq_ignore_ascii_case(ch_name);
+            let mut channels = vec!["Nakroth".to_string(), "LSP".to_string(), "Extensions".to_string(), "BYOK Tool".to_string()];
+            for name in ws.output_channels.channel_names() {
+                if !channels.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                    channels.push(name.to_string());
+                }
+            }
+            let mut ch_pills = h_flex().gap(px(4.0)).items_center().flex_wrap();
+            for ch_name in channels {
+                let is_sel = active_ch.eq_ignore_ascii_case(&ch_name);
                 let ch_c = ch_name.to_string();
                 ch_pills = ch_pills.child(
                     div()
@@ -6327,8 +6685,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 .w_full()
                 .gap(px(2.0))
                 .overflow_y_scroll();
-            let start = lines.len().saturating_sub(250);
-            for l in &lines[start..] {
+            for l in lines {
                 out_scroll = out_scroll.child(
                     div()
                         .font_family(crate::resolved_mono_font(&ws.settings.terminal_font_family))
@@ -6534,7 +6891,7 @@ pub fn render_extension_webview_viewer(
     panel_id: &str,
     title: &str,
     url: &str,
-    html_preview: &str,
+    _html_preview: &str,
     edge_launched: bool,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
@@ -6587,7 +6944,7 @@ pub fn render_extension_webview_viewer(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(t.text_muted)
-                                                .child(format!("Panel ID: {panel_id} · Bridge: {url}")),
+                                                .child(i18n::tr("Extension view opens in its own window")),
                                         ),
                                 )
                                 .child(
@@ -6609,9 +6966,9 @@ pub fn render_extension_webview_viewer(
                                             palette.primary
                                         })
                                         .child(if edge_launched {
-                                            "Edge WebView2 Running"
+                                            "Extension window open"
                                         } else {
-                                            "Bridge Ready (0 MB Browser)"
+                                            "Extension ready"
                                         }),
                                 ),
                         )
@@ -6637,7 +6994,7 @@ pub fn render_extension_webview_viewer(
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(i18n::tr("Launch / Focus Edge WebView2 Window")),
+                                        .child(i18n::tr("Open extension window")),
                                 )
                                 .child(
                                     div()
@@ -6657,7 +7014,7 @@ pub fn render_extension_webview_viewer(
                                                 this.open_external_url(&url_open);
                                             }),
                                         )
-                                        .child(i18n::tr("Open Bridge URL ↗")),
+                                        .child(i18n::tr("Open in browser ↗")),
                                 )
                                 .child(
                                     div()
@@ -6682,35 +7039,16 @@ pub fn render_extension_webview_viewer(
                                 ),
                         )
                         .child(
-                            v_flex()
+                            div()
                                 .w_full()
                                 .p(px(14.0))
                                 .rounded(px(8.0))
                                 .bg(t.bg_panel)
                                 .border_1()
                                 .border_color(t.border_hairline)
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_muted)
-                                        .child(i18n::tr("WEBVIEW PAYLOAD PREVIEW (bidirectional acquireVsCodeApi() active)")),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .font_family(crate::resolved_mono_font(&ws.settings.editor_font_family))
-                                        .text_size(px(11.5))
-                                        .line_height(px(18.0))
-                                        .text_color(t.text_secondary)
-                                        .child(if html_preview.trim().is_empty() {
-                                            "(Waiting for HTML payload from Node Extension Host...)"
-                                                .to_string()
-                                        } else {
-                                            html_preview.to_string()
-                                        }),
-                                ),
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .child(i18n::tr("Extension web content opens in a separate window.")),
                         ),
                 ),
         )

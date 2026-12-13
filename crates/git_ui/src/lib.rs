@@ -105,6 +105,93 @@ pub fn compute_diff_hunks(old_text: &str, new_text: &str) -> Vec<DiffHunk> {
     hunks
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffDisplayRow {
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    pub changed: bool,
+}
+
+/// Align complete snapshots for the Source Control editor, including unchanged lines.
+/// Only the changed middle needs an LCS table; huge middle sections use linear pairing.
+pub fn compute_diff_display_rows(old_text: &str, new_text: &str) -> Vec<DiffDisplayRow> {
+    let old: Vec<&str> = old_text.lines().collect();
+    let new: Vec<&str> = new_text.lines().collect();
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let mut ops: Vec<(Option<usize>, Option<usize>)> = (0..prefix).map(|i| (Some(i), Some(i))).collect();
+    let n = old.len() - prefix - suffix;
+    let m = new.len() - prefix - suffix;
+    if n.saturating_mul(m) <= 250_000 {
+        let mut lcs = vec![0usize; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * (m + 1) + j] = if old[prefix + i] == new[prefix + j] {
+                    1 + lcs[(i + 1) * (m + 1) + j + 1]
+                } else {
+                    lcs[(i + 1) * (m + 1) + j].max(lcs[i * (m + 1) + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && old[prefix + i] == new[prefix + j] {
+                ops.push((Some(prefix + i), Some(prefix + j)));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || lcs[(i + 1) * (m + 1) + j] >= lcs[i * (m + 1) + j + 1]) {
+                ops.push((Some(prefix + i), None));
+                i += 1;
+            } else {
+                ops.push((None, Some(prefix + j)));
+                j += 1;
+            }
+        }
+    } else {
+        ops.extend((prefix..old.len() - suffix).map(|i| (Some(i), None)));
+        ops.extend((prefix..new.len() - suffix).map(|j| (None, Some(j))));
+    }
+    ops.extend((0..suffix).map(|k| (Some(old.len() - suffix + k), Some(new.len() - suffix + k))));
+
+    let mut rows = Vec::with_capacity(ops.len());
+    let mut pos = 0;
+    while pos < ops.len() {
+        if let (Some(i), Some(j)) = ops[pos] {
+            rows.push(DiffDisplayRow {
+                old_line: Some(i + 1), new_line: Some(j + 1),
+                old_text: Some(old[i].to_owned()), new_text: Some(new[j].to_owned()), changed: false,
+            });
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        while pos < ops.len() && (ops[pos].0.is_none() || ops[pos].1.is_none()) {
+            pos += 1;
+        }
+        let removed: Vec<usize> = ops[start..pos].iter().filter_map(|op| op.0).collect();
+        let added: Vec<usize> = ops[start..pos].iter().filter_map(|op| op.1).collect();
+        for k in 0..removed.len().max(added.len()) {
+            let oi = removed.get(k).copied();
+            let ni = added.get(k).copied();
+            rows.push(DiffDisplayRow {
+                old_line: oi.map(|i| i + 1), new_line: ni.map(|j| j + 1),
+                old_text: oi.map(|i| old[i].to_owned()), new_text: ni.map(|j| new[j].to_owned()),
+                changed: true,
+            });
+        }
+    }
+    rows
+}
+
 /// Formats a single `DiffHunk` into a valid unified patch for `git apply --cached`.
 pub fn format_hunk_patch(rel_path: &str, hunk: &DiffHunk) -> String {
     let mut patch = format!(
@@ -144,40 +231,117 @@ fn hidden_git() -> Command {
     cmd
 }
 
+fn git_repo_prefix(repo_root: &Path) -> Result<String> {
+    let output = hidden_git().current_dir(repo_root).args(["rev-parse", "--show-prefix"]).output()?;
+    if !output.status.success() {
+        bail!("git rev-parse failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().replace('\\', "/"))
+}
+
 pub fn git_status_porcelain(repo_root: &Path) -> Result<Vec<GitStatusEntry>> {
     let out = hidden_git()
         .current_dir(repo_root)
-        .args(["status", "--porcelain=v1"])
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."])
         .output()?;
     if !out.status.success() {
-        bail!("git status failed");
+        bail!("git status failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let prefix = git_repo_prefix(repo_root)?;
+    let mut entries = parse_git_status_porcelain(&out.stdout);
+    if !prefix.is_empty() {
+        entries.retain_mut(|entry| {
+            if let Some(relative) = entry.path.strip_prefix(&prefix) {
+                entry.path = relative.to_string();
+                true
+            } else {
+                false
+            }
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_git_status_porcelain(data: &[u8]) -> Vec<GitStatusEntry> {
+    let mut records = data.split(|b| *b == 0).filter(|record| !record.is_empty());
     let mut entries = Vec::new();
-    for line in text.lines() {
-        if line.len() < 4 {
+    while let Some(record) = records.next() {
+        if record.len() < 4 || record[2] != b' ' {
             continue;
         }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let path = line[3..].trim().to_string();
+        let x = record[0] as char;
+        let y = record[1] as char;
+        // In porcelain -z, a rename lists its destination first, then its old name.
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            records.next();
+        }
         let map_char = |c: char| match c {
-            'M' => Some(GitFileStatus::Modified),
-            'A' => Some(GitFileStatus::Added),
+            'M' | 'T' => Some(GitFileStatus::Modified),
+            'A' | 'C' => Some(GitFileStatus::Added),
             'D' => Some(GitFileStatus::Deleted),
             'R' => Some(GitFileStatus::Renamed),
             '?' => Some(GitFileStatus::Untracked),
             'U' => Some(GitFileStatus::Conflicted),
             _ => None,
         };
+        let conflicted = x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
         entries.push(GitStatusEntry {
-            path,
-            staged: if x == '?' { None } else { map_char(x) },
-            working: map_char(y),
+            path: String::from_utf8_lossy(&record[3..]).into_owned(),
+            staged: if conflicted { Some(GitFileStatus::Conflicted) } else if x == '?' { None } else { map_char(x) },
+            working: if conflicted { Some(GitFileStatus::Conflicted) } else { map_char(y) },
         });
     }
-    Ok(entries)
+    entries
+}
+
+/// Load the two sides of the exact change selected in Source Control.
+/// Staged compares HEAD with the index; working compares the index with disk.
+pub fn git_change_texts(repo_root: &Path, rel_path: &str, staged: bool) -> Result<(String, String)> {
+    let revision_path = format!("{}{}", git_repo_prefix(repo_root)?, rel_path.replace('\\', "/"));
+    let tracked_text = |revision: &str| -> Result<String> {
+        let exists = if revision == "HEAD" {
+            let head = hidden_git().current_dir(repo_root).args(["rev-parse", "--verify", "HEAD"]).output()?;
+            if !head.status.success() {
+                false // An initial repository has no HEAD snapshot.
+            } else {
+                let tree = hidden_git().current_dir(repo_root)
+                    .args(["ls-tree", "--full-tree", "-r", "--name-only", "HEAD", "--", &revision_path]).output()?;
+                if !tree.status.success() {
+                    bail!("git ls-tree failed: {}", String::from_utf8_lossy(&tree.stderr).trim());
+                }
+                !tree.stdout.is_empty()
+            }
+        } else {
+            let index = hidden_git().current_dir(repo_root)
+                .args(["ls-files", "--stage", "--", rel_path]).output()?;
+            if !index.status.success() {
+                bail!("git ls-files failed: {}", String::from_utf8_lossy(&index.stderr).trim());
+            }
+            !index.stdout.is_empty()
+        };
+        if !exists {
+            return Ok(String::new());
+        }
+        let output = hidden_git()
+            .current_dir(repo_root)
+            .args(["show", &format!("{revision}:{revision_path}")])
+            .output()?;
+        if !output.status.success() {
+            bail!("git show failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    if staged {
+        Ok((tracked_text("HEAD")?, tracked_text("")?))
+    } else {
+        let disk = repo_root.join(rel_path);
+        let working = if disk.is_file() {
+            std::fs::read_to_string(disk)?
+        } else {
+            String::new()
+        };
+        Ok((tracked_text("")?, working))
+    }
 }
 
 pub fn stage_hunk_patch(repo_root: &Path, patch: &str) -> Result<()> {
@@ -432,10 +596,27 @@ pub fn git_checkout_branch(repo_root: &Path, branch: &str) -> Result<String> {
     Ok(format!("Switched to branch `{branch}`"))
 }
 
+/// A nested workspace must not commit changes staged elsewhere in its parent repository.
+pub fn git_has_staged_changes_outside_workspace(workspace: &Path) -> Result<bool> {
+    let prefix = git_repo_prefix(workspace)?;
+    if prefix.is_empty() {
+        return Ok(false);
+    }
+    let output = hidden_git().current_dir(workspace)
+        .args(["diff", "--cached", "--no-renames", "--name-only", "-z"])
+        .output()?;
+    if !output.status.success() {
+        bail!("git diff --cached failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(output.stdout.split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .any(|path| !path.starts_with(prefix.as_bytes())))
+}
+
 pub fn git_stash_push(repo_root: &Path, msg: &str) -> Result<String> {
     let out = hidden_git()
         .current_dir(repo_root)
-        .args(["stash", "push", "-u", "-m", msg])
+        .args(["stash", "push", "-u", "-m", msg, "--", "."])
         .output()?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -455,6 +636,20 @@ pub fn git_stash_pop(repo_root: &Path) -> Result<String> {
     Ok("Popped latest git stash".to_string())
 }
 
+pub fn git_show_commit_summary(repo_root: &Path, sha: &str) -> String {
+    let Ok(out) = hidden_git()
+        .current_dir(repo_root)
+        .args(["show", "--stat", "--format=fuller", "--no-color", sha])
+        .output()
+    else {
+        return format!("Failed to inspect commit {sha}");
+    };
+    if !out.status.success() {
+        return format!("Failed to inspect commit {sha}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    String::from_utf8_lossy(&out.stdout).chars().take(8_000).collect()
+}
+
 pub fn git_show_commit_stat(repo_root: &Path, sha: &str) -> String {
     let Ok(out) = hidden_git()
         .current_dir(repo_root)
@@ -470,6 +665,132 @@ pub fn git_show_commit_stat(repo_root: &Path, sha: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn porcelain_status_lists_each_untracked_file_and_preserves_rename_target() {
+        let records = b"?? dir/a.rs\0?? dir/b.rs\0R  new name.rs\0old name.rs\0 M src/main.rs\0";
+        let entries = parse_git_status_porcelain(records);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].path, "dir/a.rs");
+        assert_eq!(entries[1].path, "dir/b.rs");
+        assert_eq!(entries[2].path, "new name.rs");
+        assert_eq!(entries[2].staged, Some(GitFileStatus::Renamed));
+        assert_eq!(entries[3].path, "src/main.rs");
+    }
+
+    #[test]
+    fn status_stays_within_opened_workspace_even_when_git_root_is_parent() {
+        let dir = std::env::temp_dir().join(format!("nakroth-git-scope-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let out = hidden_git().current_dir(&dir).args(["init", "-q"]).output().unwrap();
+        assert!(out.status.success());
+        std::fs::write(dir.join("outside.txt"), "outside").unwrap();
+        std::fs::write(dir.join("project").join("inside.txt"), "inside").unwrap();
+        let entries = git_status_porcelain(&dir.join("project")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "inside.txt");
+        let out = hidden_git().current_dir(&dir).args(["add", "project/inside.txt"]).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(git_change_texts(&dir.join("project"), "inside.txt", true).unwrap(), (String::new(), "inside".into()));
+        let out = hidden_git().current_dir(&dir).args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]).output().unwrap();
+        assert!(out.status.success());
+        std::fs::write(dir.join("project/inside.txt"), "changed").unwrap();
+        let out = hidden_git().current_dir(&dir).args(["add", "project/inside.txt"]).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(git_change_texts(&dir.join("project"), "inside.txt", true).unwrap(), ("inside".into(), "changed".into()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_changes_outside_workspace_are_detected() {
+        let dir = std::env::temp_dir().join(format!("nakroth-git-outside-stage-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let git = |args: &[&str]| {
+            let out = hidden_git().current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("outside.txt"), "outside").unwrap();
+        std::fs::write(dir.join("project/inside.txt"), "inside").unwrap();
+        git(&["add", "outside.txt", "project/inside.txt"]);
+        assert!(git_has_staged_changes_outside_workspace(&dir.join("project")).unwrap());
+        git(&["reset", "-q", "--", "outside.txt"]);
+        assert!(!git_has_staged_changes_outside_workspace(&dir.join("project")).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stash_only_captures_opened_workspace() {
+        let dir = std::env::temp_dir().join(format!("nakroth-git-stash-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let git = |args: &[&str]| {
+            let out = hidden_git().current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("outside.txt"), "old").unwrap();
+        std::fs::write(dir.join("project/inside.txt"), "old").unwrap();
+        git(&["add", "outside.txt", "project/inside.txt"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+        std::fs::write(dir.join("outside.txt"), "outside change").unwrap();
+        std::fs::write(dir.join("project/inside.txt"), "inside change").unwrap();
+        git_stash_push(&dir.join("project"), "scope test").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("outside.txt")).unwrap(), "outside change");
+        assert_eq!(std::fs::read_to_string(dir.join("project/inside.txt")).unwrap(), "old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn diff_texts_separate_index_from_working_tree() {
+        let dir = std::env::temp_dir().join(format!("nakroth-git-diff-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = hidden_git().current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "original\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+        std::fs::write(dir.join("a.txt"), "staged\n").unwrap();
+        git(&["add", "a.txt"]);
+        std::fs::write(dir.join("a.txt"), "working\n").unwrap();
+        assert_eq!(git_change_texts(&dir, "a.txt", true).unwrap(), ("original\n".into(), "staged\n".into()));
+        assert_eq!(git_change_texts(&dir, "a.txt", false).unwrap(), ("staged\n".into(), "working\n".into()));
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        assert_eq!(git_change_texts(&dir, "new.txt", false).unwrap(), (String::new(), "new\n".into()));
+        git(&["add", "new.txt"]);
+        assert_eq!(git_change_texts(&dir, "new.txt", true).unwrap(), (String::new(), "new\n".into()));
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert_eq!(git_change_texts(&dir, "a.txt", false).unwrap(), ("staged\n".into(), String::new()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn display_rows_keep_context_and_align_replacement_lines() {
+        let rows = compute_diff_display_rows("before\nold\nafter\n", "before\nnew\nafter\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].old_line, Some(1));
+        assert_eq!(rows[0].new_line, Some(1));
+        assert!(!rows[0].changed);
+        assert_eq!(rows[1].old_text.as_deref(), Some("old"));
+        assert_eq!(rows[1].new_text.as_deref(), Some("new"));
+        assert_eq!(rows[1].old_line, Some(2));
+        assert_eq!(rows[1].new_line, Some(2));
+        assert!(rows[1].changed);
+        assert_eq!(rows[2].old_text.as_deref(), Some("after"));
+        assert_eq!(rows[2].new_text.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn display_rows_preserve_unchanged_lines_around_insertions() {
+        let rows = compute_diff_display_rows("a\nb\n", "a\ninserted\nb\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].old_line, None);
+        assert_eq!(rows[1].new_line, Some(2));
+        assert_eq!(rows[2].old_line, Some(2));
+        assert_eq!(rows[2].new_line, Some(3));
+    }
 
     #[test]
     fn computes_two_separate_hunks_and_formats_unified_patch() {

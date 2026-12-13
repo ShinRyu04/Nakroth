@@ -160,6 +160,12 @@ impl OutputChannels {
         }
     }
 
+    pub fn channel_names(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.channels.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
     pub fn lines(&self, channel: &str) -> &[String] {
         self.channels.get(channel).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -174,6 +180,14 @@ impl OutputChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_channel_names_include_dynamic_sources() {
+        let mut output = OutputChannels::default();
+        output.push("Git", "staged");
+        output.push("AI Routing", "ready");
+        assert_eq!(output.channel_names(), vec!["AI Routing", "Git"]);
+    }
 
     #[test]
     fn parses_linux_ss_and_macos_lsof_ports() {

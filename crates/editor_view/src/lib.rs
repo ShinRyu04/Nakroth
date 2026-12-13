@@ -23,6 +23,7 @@ pub struct FoldRange {
 #[derive(Debug, Clone)]
 pub struct ViewportMetrics {
     pub scroll_offset_y: f32,
+    pub scroll_offset_x: f32,
     pub viewport_height_px: f32,
     pub line_height_px: f32,
     pub overscan_rows: usize,
@@ -32,6 +33,7 @@ impl Default for ViewportMetrics {
     fn default() -> Self {
         Self {
             scroll_offset_y: 0.0,
+            scroll_offset_x: 0.0,
             viewport_height_px: 720.0,
             line_height_px: 21.0,
             overscan_rows: 4,
@@ -40,6 +42,14 @@ impl Default for ViewportMetrics {
 }
 
 impl ViewportMetrics {
+    pub fn max_vertical_scroll(&self, total_rows: usize) -> f32 {
+        (total_rows as f32 * self.line_height_px - self.viewport_height_px).max(0.0)
+    }
+
+    pub fn max_horizontal_scroll(columns: usize, char_width: f32, viewport_width: f32) -> f32 {
+        (columns as f32 * char_width + 16.0 - viewport_width).max(0.0)
+    }
+
     pub fn visible_row_range(&self, total_rows: usize) -> std::ops::Range<usize> {
         if total_rows == 0 {
             return 0..0;
@@ -64,6 +74,7 @@ pub struct EditorViewState {
     pub git_gutter: HashMap<usize, GutterDiffKind>,
     pub breakpoints: HashSet<usize>,
     wrap_cache: HashMap<usize, Vec<String>>,
+    longest_line_cache: Option<(u64, usize)>,
 }
 
 impl EditorViewState {
@@ -80,6 +91,7 @@ impl EditorViewState {
             git_gutter: HashMap::new(),
             breakpoints: HashSet::new(),
             wrap_cache: HashMap::new(),
+            longest_line_cache: None,
         };
         s.recompute_basic_folds();
         s
@@ -87,6 +99,24 @@ impl EditorViewState {
 
     pub fn from_text(id: u64, text: &str) -> Self {
         Self::new(TextBuffer::from_str(BufferId(id), text))
+    }
+
+    pub fn invalidate_horizontal_extent(&mut self) {
+        self.longest_line_cache = None;
+    }
+
+    pub fn longest_line_columns(&mut self) -> usize {
+        if let Some((version, columns)) = self.longest_line_cache {
+            if version == self.buffer.version {
+                return columns;
+            }
+        }
+        let columns = self.buffer.rope.lines()
+            .map(|line| line.to_string().trim_end_matches(['\r', '\n']).chars().count())
+            .max()
+            .unwrap_or(0);
+        self.longest_line_cache = Some((self.buffer.version, columns));
+        columns
     }
 
     pub fn active_point(&self) -> Point {
@@ -306,6 +336,25 @@ pub fn render_empty_editor_watermark(theme: &NakrothTheme) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_limits_keep_the_last_line_at_the_bottom_and_allow_wide_lines() {
+        let viewport = ViewportMetrics { viewport_height_px: 200.0, line_height_px: 20.0, ..Default::default() };
+        assert_eq!(viewport.max_vertical_scroll(4), 0.0);
+        assert_eq!(viewport.max_vertical_scroll(68), 1160.0);
+        assert_eq!(ViewportMetrics::max_horizontal_scroll(300, 8.0, 400.0), 2016.0);
+        assert_eq!(ViewportMetrics::max_horizontal_scroll(20, 8.0, 400.0), 0.0);
+    }
+
+    #[test]
+    fn horizontal_extent_tracks_long_lines_outside_the_visible_rows_and_edits() {
+        let mut state = EditorViewState::from_text(11, &format!("short\n{}\n", "x".repeat(300)));
+        assert_eq!(state.longest_line_columns(), 300);
+        let before = vec![Selection::caret(0)];
+        let replacement = editor_core::TextEdit { range: 6..306, new_text: "tiny".into() };
+        assert!(state.buffer.apply_edits(vec![replacement], before.clone(), before, false));
+        assert_eq!(state.longest_line_columns(), 6);
+    }
 
     #[test]
     fn virtualized_range_bounds_100k_line_file_to_viewport_plus_overscan() {

@@ -225,7 +225,7 @@ pub fn builtin_lsp_catalog() -> &'static [LspCatalogEntry] {
             binary_name: "rust-analyzer",
             args: &[],
             install_cmd: "rustup component add rust-analyzer",
-            update_cmd: "rustup update; rustup component add rust-analyzer",
+            update_cmd: "rustup update",
             vsix_prefixes: &["rust-lang.rust-analyzer"],
         },
         LspCatalogEntry {

@@ -178,6 +178,7 @@ pub enum InputTarget {
     SearchExclude,
     TerminalInput,
     GitCommitMsg,
+    GitGraphSearch,
     TodoInput,
     NewFileName,
     ApiKeyInput,
@@ -636,6 +637,9 @@ pub struct NakrothRootWindow {
     pub editor_find_open: bool,
     pub editor_find_query: String,
     pub split_tab_idx: Option<usize>,
+    pub primary_tab_idx: Option<usize>,
+    pub split_focused_right: bool,
+    pub split_viewport: editor_view::ViewportMetrics,
     pub terminal_history: Vec<String>,
     pub terminal_history_idx: Option<usize>,
     pub terminal_scroll: usize,
@@ -646,6 +650,17 @@ pub struct NakrothRootWindow {
 
     // 1:1 Nakroth panel parity state (Images 1-14)
     pub git_history_commits: Vec<CommitGraphNode>,
+    pub git_branches: Vec<String>,
+    pub git_graph_selected_sha: Option<String>,
+    pub git_graph_search: String,
+    pub git_graph_author_filter: Option<String>,
+    pub git_graph_show_stats: bool,
+    pub git_graph_search_open: bool,
+    pub git_graph_show_remote: bool,
+    pub git_graph_current_branch_only: bool,
+    pub git_graph_selected_detail: String,
+    pub git_graph_visible_rows: usize,
+    pub git_graph_has_more: bool,
     pub threads_filter_to_check: bool,
     pub fleet_right_pane: Option<FleetRightPane>,
     pub fleet_columns: u8,
@@ -793,6 +808,9 @@ pub struct NakrothRootWindow {
     pub debug_sections_open: [bool; 4],
     pub git_staged_open: bool,
     pub git_changes_open: bool,
+    pub git_history_open: bool,
+    pub git_collapsed_folders: std::collections::HashSet<String>,
+    pub git_discard_pending: Option<String>,
     pub git_graph_open: bool,
     pub fleet_captain_picker_open: bool,
     pub installed_icon_themes: Vec<vsix_ext::icon_theme::VsCodeIconTheme>,
@@ -802,6 +820,7 @@ pub struct NakrothRootWindow {
     pub settings_status_toast: String,
     pub about_update_status: String,
     pub available_update: Option<updater::AvailableUpdate>,
+    pub release_history: Vec<updater::ReleaseChangelogEntry>,
     pub update_downloading: bool,
     pub update_changelog_open: bool,
     pub update_toast_dismissed: bool,
@@ -874,6 +893,8 @@ pub struct NakrothRootWindow {
     pub editor_mouse_selecting: bool,
     pub terminal_running_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub terminal_stream_rx: Option<std::sync::mpsc::Receiver<TerminalStreamEvent>>,
+    pub active_lsp_command: Option<(String, String, bool)>,
+    pub pending_lsp_commands: std::collections::VecDeque<(String, String, bool)>,
     pub diff_side_by_side: bool,
     pub sqlite_query_draft: String,
     pub sqlite_status_msg: String,
@@ -1178,6 +1199,11 @@ fn load_user_ssh_hosts() -> Vec<SshHostEntry> {
         .unwrap_or_default()
 }
 
+fn split_editor_target(active: Option<usize>, code_tabs: &[bool]) -> Option<usize> {
+    active.filter(|&index| code_tabs.get(index) == Some(&true))
+        .or_else(|| code_tabs.iter().position(|&code| code))
+}
+
 impl NakrothRootWindow {
     pub fn new(db: Option<StateDb>, initial_path: Option<String>, focus_handle: FocusHandle) -> Self {
         let settings = NakrothSettings::load_default().unwrap_or_default();
@@ -1335,6 +1361,7 @@ impl NakrothRootWindow {
         let git_changes = git_status_porcelain(&root_path).unwrap_or_default();
         let git_worktrees = list_git_worktrees(&root_path).unwrap_or_default();
         let git_history_commits = load_commit_graph(&root_path, 24).unwrap_or_default();
+        let git_branches = git_ui::git_list_branches(&root_path);
         let explorer = ExplorerTree::new(root_path.clone());
         let workspace_tasks = auto_detect_workspace_tasks(&root_path);
         let discovered_tests = discover_rust_tests_in_crates(&root_path.join("crates"));
@@ -1602,6 +1629,9 @@ impl NakrothRootWindow {
             editor_find_open: false,
             editor_find_query: String::new(),
             split_tab_idx: None,
+            primary_tab_idx: None,
+            split_focused_right: false,
+            split_viewport: editor_view::ViewportMetrics::default(),
             terminal_history: Vec::new(),
             terminal_history_idx: None,
             terminal_scroll: 0,
@@ -1610,6 +1640,17 @@ impl NakrothRootWindow {
             fleet_news_open: true,
             fleet_selected_worker: Some(0),
             git_history_commits,
+            git_branches,
+            git_graph_selected_sha: None,
+            git_graph_search: String::new(),
+            git_graph_author_filter: None,
+            git_graph_show_stats: false,
+            git_graph_search_open: false,
+            git_graph_show_remote: true,
+            git_graph_current_branch_only: false,
+            git_graph_selected_detail: String::new(),
+            git_graph_visible_rows: 100,
+            git_graph_has_more: false,
             threads_filter_to_check: false,
             fleet_right_pane: Some(FleetRightPane::Formation),
             fleet_columns: 2,
@@ -1758,6 +1799,9 @@ impl NakrothRootWindow {
             debug_sections_open: [true, true, true, true],
             git_staged_open: true,
             git_changes_open: true,
+            git_history_open: false,
+            git_collapsed_folders: std::collections::HashSet::new(),
+            git_discard_pending: None,
             git_graph_open: true,
             fleet_captain_picker_open: false,
             installed_icon_themes,
@@ -1767,6 +1811,7 @@ impl NakrothRootWindow {
             settings_status_toast: String::new(),
             about_update_status: format!("Current version: v{} (click Check for Updates)", env!("CARGO_PKG_VERSION")),
             available_update: None,
+            release_history: updater::builtin_release_changelog(env!("CARGO_PKG_VERSION")),
             update_downloading: false,
             update_changelog_open: false,
             update_toast_dismissed: false,
@@ -1833,6 +1878,8 @@ impl NakrothRootWindow {
             editor_mouse_selecting: false,
             terminal_running_pid: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             terminal_stream_rx: None,
+            active_lsp_command: None,
+            pending_lsp_commands: std::collections::VecDeque::new(),
             diff_side_by_side: false,
             sqlite_query_draft: String::new(),
             sqlite_status_msg: String::new(),
@@ -2043,6 +2090,7 @@ impl NakrothRootWindow {
                         if let Some(tab) = ws.open_tabs.iter_mut().find(|t| t.path == pb) {
                             if let OpenDocumentKind::Code(ed) = &mut tab.kind {
                                 ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &hot_text);
+                                ed.invalidate_horizontal_extent();
                                 tab.is_dirty = true;
                             }
                         }
@@ -2090,20 +2138,9 @@ impl NakrothRootWindow {
     }
 
     pub fn open_update_center(&mut self) {
-        let virtual_path = PathBuf::from(&self.project_path).join(".nakroth-update-center");
-        self.mode = WorkspaceMode::Editor;
-        self.update_changelog_open = false;
-        if let Some(idx) = self.open_tabs.iter().position(|tab| tab.path == virtual_path) {
-            self.active_tab_idx = Some(idx);
-            return;
-        }
-        self.open_tabs.push(OpenTab {
-            path: virtual_path,
-            title: "Update Center".into(),
-            is_dirty: false,
-            kind: OpenDocumentKind::UpdateCenter,
-        });
-        self.active_tab_idx = Some(self.open_tabs.len() - 1);
+        self.update_changelog_open = true;
+        self.v114.update_modal_pos = None;
+        self.v114.update_expanded_release = None;
     }
 
     pub fn open_diff_files(&mut self, left: PathBuf, right: PathBuf) {
@@ -2636,6 +2673,15 @@ impl NakrothRootWindow {
     pub fn ensure_lazy_node_ext_host(&mut self) {
         self.ext_commands.clear();
         for meta in &self.vsix_runtime.installed_metas {
+            if let Some(main) = &meta.main_js {
+                if !main.is_file() {
+                    self.output_channels.push(
+                        "Extensions",
+                        format!("{}: declared JS entrypoint is missing: {}", meta.id, main.display()),
+                    );
+                    continue;
+                }
+            }
             for (cid, title) in &meta.commands {
                 if !self.ext_commands.iter().any(|(c, _)| c == cid) {
                     self.ext_commands.push((cid.clone(), title.clone()));
@@ -2651,6 +2697,7 @@ impl NakrothRootWindow {
             .filter_map(|m| {
                 m.main_js
                     .clone()
+                    .filter(|main_p| main_p.is_file())
                     .map(|main_p| (m.id.clone(), m.install_dir.clone(), main_p))
             })
             .collect();
@@ -2684,13 +2731,17 @@ impl NakrothRootWindow {
     }
 
     pub fn execute_extension_command(&mut self, command_id: &str) {
+        if command_id == "git-graph.view" {
+            self.open_visual_git_graph_tab();
+            return;
+        }
         if self.node_ext_host.is_none() {
             self.ensure_lazy_node_ext_host();
         }
         if let Some(host) = &self.node_ext_host {
             host.execute_command(command_id);
             self.output_channels
-                .push("Extensions", format!("Executed command: {command_id}"));
+                .push("Extensions", format!("Command requested: {command_id}"));
         } else {
             self.settings_status_toast =
                 "Node Extension Host not running (no JS extension or node.exe missing)".to_string();
@@ -2791,7 +2842,7 @@ impl NakrothRootWindow {
         let preview: String = html.chars().take(1200).collect();
         let virtual_path = PathBuf::from(format!("nakroth://webview/{panel_id}"));
         if let Some(pos) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
-            self.open_tabs[pos].title = format!("Webview: {title}");
+            self.open_tabs[pos].title = title.to_string();
             if let OpenDocumentKind::ExtensionWebview {
                 title: t_mut,
                 url: u_mut,
@@ -2808,7 +2859,7 @@ impl NakrothRootWindow {
             self.mode = WorkspaceMode::Editor;
             self.open_tabs.push(OpenTab {
                 path: virtual_path,
-                title: format!("Webview: {title}"),
+                title: title.to_string(),
                 is_dirty: false,
                 kind: OpenDocumentKind::ExtensionWebview {
                     panel_id: panel_id.to_string(),
@@ -4078,6 +4129,7 @@ impl NakrothRootWindow {
                     if let Ok(restored) = std::fs::read_to_string(&dest) {
                         if let OpenDocumentKind::Code(ed) = &mut tab.kind {
                             ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &restored);
+                            ed.invalidate_horizontal_extent();
                             tab.is_dirty = false;
                         }
                     }
@@ -6908,6 +6960,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         if let Ok(fresh) = std::fs::read_to_string(&tab.path) {
                             if fresh != ed.buffer.rope.to_string() {
                                 ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &fresh);
+                                ed.invalidate_horizontal_extent();
                             }
                         }
                     }
@@ -7206,6 +7259,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     }
                 }
             }
+            if self.debug_console_lines.len() > 2_000 {
+                let excess = self.debug_console_lines.len() - 2_000;
+                self.debug_console_lines.drain(..excess);
+            }
         }
         if dap_request_stack {
             if let Some(dap) = self.dap_client.as_mut() {
@@ -7235,7 +7292,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        finished_code = Some(0);
+                        finished_code = Some(-1);
                         changed = true;
                         break;
                     }
@@ -7287,6 +7344,28 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
             }
             self.refresh_git_state();
+            if let Some((label, cmd, is_update)) = self.active_lsp_command.take() {
+                self.refresh_lsp_servers();
+                let action = if is_update { "Updated" } else { "Installed" };
+                if code == 0 {
+                    self.settings_status_toast = format!("{action} {label} successfully.");
+                    self.inbox.push(
+                        InboxPriority::CompletedTask,
+                        &self.project_name,
+                        "lsp",
+                        &format!("{action} {label}"),
+                        &cmd,
+                    );
+                } else {
+                    self.settings_status_toast = format!("Failed to {action} {label} (exit {code}). See Terminal.");
+                    self.terminal_lines.push(self.settings_status_toast.clone());
+                }
+                if let Some((next_label, next_cmd, next_update)) = self.pending_lsp_commands.pop_front() {
+                    self.terminal_lines.push(format!("==> {} Language Server: {next_label}", if next_update { "Updating" } else { "Installing" }));
+                    self.run_terminal_command_background(next_cmd.clone(), true);
+                    self.active_lsp_command = Some((next_label, next_cmd, next_update));
+                }
+            }
         }
         changed
     }
@@ -7313,6 +7392,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 .push(format!("^C [killed process PID {pid}]"));
             self.terminal_stream_rx = None;
             self.terminal_cmd_running = false;
+            self.active_lsp_command = None;
+            self.pending_lsp_commands.clear();
             if !self.mascot_agent_running {
                 self.mascot_animator.set_state(AgentActivityState::Idle);
             }
@@ -7611,19 +7692,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let action = if is_update { "Updating" } else { "Installing" };
         self.terminal_lines
             .push(format!("==> {action} Language Server: {label}"));
-        self.run_terminal_command(cmd.to_string());
-        self.refresh_lsp_servers();
-        self.inbox.push(
-            InboxPriority::CompletedTask,
-            &self.project_name,
-            "lsp",
-            &format!("{action} {label}"),
-            cmd,
-        );
+        self.run_terminal_command_background(cmd.to_string(), true);
+        self.active_lsp_command = Some((label.to_string(), cmd.to_string(), is_update));
+        self.settings_status_toast = format!("{action} {label}...");
     }
 
     pub fn update_all_installed_lsp_servers(&mut self) {
-        let cmds: Vec<String> = self
+        let mut commands: std::collections::VecDeque<(String, String, bool)> = self
             .discovered_lsp_servers
             .iter()
             .filter(|s| {
@@ -7634,19 +7709,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         .iter()
                         .any(|d| d == &s.binary_name)
             })
-            .map(|s| s.update_cmd.clone())
+            .map(|s| (s.label.clone(), s.update_cmd.clone(), true))
             .collect();
-        if cmds.is_empty() {
+        if commands.is_empty() {
             self.settings_status_toast =
                 "No enabled installed Language Servers to update.".to_string();
             return;
         }
-        let joined = cmds.join("; ");
-        self.install_or_update_lsp_server(
-            &format!("{} Language Servers", cmds.len()),
-            &joined,
-            true,
-        );
+        let (label, cmd, is_update) = commands.pop_front().unwrap();
+        self.install_or_update_lsp_server(&label, &cmd, is_update);
+        self.pending_lsp_commands = commands;
     }
 
     pub fn open_settings_json_file(&mut self) {
@@ -8036,9 +8108,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { updater::check_for_available_update(&cur) })
+                .spawn(async move {
+                    let update = updater::check_for_available_update(&cur);
+                    let history = match &update {
+                        Ok(Some(release)) => release.changelog.clone(),
+                        _ => updater::fetch_recent_release_changelog(&cur, ""),
+                    };
+                    (update, history)
+                })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                let (res, history) = res;
+                ws.release_history = history;
                 let cur_v = env!("CARGO_PKG_VERSION");
                 let now = chrono::Local::now().format("%H:%M:%S");
                 match res {
@@ -8078,6 +8159,30 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             });
         })
         .detach();
+    }
+
+    pub fn install_release_version(&mut self, tag: String, cx: &mut Context<Self>) {
+        if self.update_downloading { return; }
+        self.update_downloading = true;
+        self.about_update_status = format!("Loading verified package for {tag}...");
+        cx.notify();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let release = updater::fetch_release_by_tag(&tag, &current)?;
+                let path = updater::download_and_verify_update(&release)?;
+                updater::launch_verified_installer(&path)?;
+                Ok::<PathBuf, anyhow::Error>(path)
+            }).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_downloading = false;
+                ws.about_update_status = match result {
+                    Ok(path) => format!("Verified installer launched: {}", path.display()),
+                    Err(err) => format!("Release install failed: {err}"),
+                };
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
@@ -8289,6 +8394,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn switch_workspace_root(&mut self, root: PathBuf) {
+        if self.project_path != root.to_string_lossy() {
+            for index in (0..self.open_tabs.len()).rev() {
+                if matches!(self.open_tabs[index].kind, OpenDocumentKind::GitGraph { .. }) {
+                    self.close_tab_at(index);
+                }
+            }
+            self.git_graph_selected_sha = None;
+            self.git_graph_selected_detail.clear();
+            self.git_graph_visible_rows = 100;
+            self.git_graph_has_more = false;
+        }
         self.sync_active_thread_to_pool();
         if !self.project_path.is_empty() {
             self.project_threads.insert(
@@ -8306,6 +8422,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         self.project_path = root.to_string_lossy().into_owned();
+        if let Some(host) = &self.node_ext_host {
+            host.set_workspace_root(&root);
+        }
         self.project_name = root
             .file_name()
             .and_then(|n| n.to_str())
@@ -9214,13 +9333,37 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn toggle_split_editor(&mut self) {
         if self.split_tab_idx.is_some() {
             self.split_tab_idx = None;
-        } else if self.open_tabs.len() >= 2 {
-            let active = self.active_tab_idx.unwrap_or(0);
-            let other = if active == 0 { 1 } else { 0 };
-            self.split_tab_idx = Some(other);
-        } else if let Some(active) = self.active_tab_idx {
-            self.split_tab_idx = Some(active);
+            self.primary_tab_idx = None;
+            self.split_focused_right = false;
+        } else {
+            let code_tabs: Vec<bool> = self.open_tabs.iter()
+                .map(|tab| matches!(tab.kind, OpenDocumentKind::Code(_)))
+                .collect();
+            let primary = split_editor_target(self.active_tab_idx, &code_tabs);
+            self.primary_tab_idx = primary;
+            self.split_tab_idx = primary.and_then(|index| code_tabs.iter().enumerate()
+                .find(|(other, code)| *other != index && **code).map(|(other, _)| other)
+                .or(Some(index)));
+            self.split_focused_right = false;
+            if let Some(index) = self.split_tab_idx {
+                if let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.open_tabs.get(index) {
+                    self.split_viewport = ed.viewport.clone();
+                }
+            }
         }
+    }
+
+    pub fn focus_editor_pane(&mut self, tab_idx: usize, right: bool) {
+        if self.split_tab_idx.is_some() {
+            self.split_focused_right = right;
+            if self.split_focused_right {
+                self.split_tab_idx = Some(tab_idx);
+            } else {
+                self.primary_tab_idx = Some(tab_idx);
+            }
+        }
+        self.active_tab_idx = Some(tab_idx);
+        self.sync_status_from_active_tab();
     }
 
     pub fn explorer_collapse_all(&mut self) {
@@ -9241,18 +9384,41 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         else {
             return;
         };
-        let row = ed.active_point().row;
+        let point = ed.active_point();
+        let row = point.row;
+        let col = ed.buffer.line_text(row).get(..point.column)
+            .map(|s| s.chars().count()).unwrap_or(0);
         let total = ed.buffer.len_lines();
-        let max_y = (total.saturating_sub(visible_rows) as f32) * line_h;
-        let first_row = (ed.viewport.scroll_offset_y / line_h).floor() as usize;
+        let max_y = ((total as f32 * line_h) - visible_rows as f32 * line_h).max(0.0);
+        let viewport = if self.split_focused_right && self.primary_tab_idx == self.split_tab_idx {
+            &mut self.split_viewport
+        } else { &mut ed.viewport };
+        let first_row = (viewport.scroll_offset_y / line_h).floor() as usize;
         if row < first_row {
-            ed.viewport.scroll_offset_y = (row as f32 * line_h).clamp(0.0, max_y.max(0.0));
+            viewport.scroll_offset_y = (row as f32 * line_h).clamp(0.0, max_y.max(0.0));
         } else if row >= first_row + visible_rows {
-            ed.viewport.scroll_offset_y =
+            viewport.scroll_offset_y =
                 (row.saturating_sub(visible_rows.saturating_sub(3)) as f32 * line_h)
                     .clamp(0.0, max_y.max(0.0));
         } else {
-            ed.viewport.scroll_offset_y = ed.viewport.scroll_offset_y.clamp(0.0, max_y.max(0.0));
+            viewport.scroll_offset_y = viewport.scroll_offset_y.clamp(0.0, max_y.max(0.0));
+        }
+        if !self.settings.word_wrap {
+            let caret_x = col as f32 * (self.settings.editor_font_size * 0.60).max(5.5);
+            let visible_width = (self.last_viewport_w - 50.0
+                - if self.docks.left_visible { self.docks.left_width } else { 0.0 }
+                - if self.docks.right_visible { self.docks.right_width } else { 0.0 }
+                - if self.web_preview_split.open { 420.0 } else { 0.0 })
+                / if self.split_tab_idx.is_some() { 2.0 } else { 1.0 }
+                - 90.0;
+            let visible_width = visible_width.max(120.0);
+            if caret_x < viewport.scroll_offset_x {
+                viewport.scroll_offset_x = (caret_x - 20.0).max(0.0);
+            } else if caret_x > viewport.scroll_offset_x + visible_width {
+                viewport.scroll_offset_x = caret_x - visible_width + 24.0;
+            }
+        } else {
+            viewport.scroll_offset_x = 0.0;
         }
     }
 
@@ -9323,6 +9489,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn run_terminal_command_async(&mut self, cmd: String, _cx: &mut Context<Self>) {
+        self.run_terminal_command_background(cmd, false);
+    }
+
+    fn run_terminal_command_background(&mut self, cmd: String, lsp_command: bool) {
         let trimmed = cmd.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -9331,10 +9501,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.terminal_history_idx = None;
         self.docks.bottom_visible = true;
         self.docks.active_bottom_tab = BottomPanelTab::Terminal;
-        let prompt_prefix = match self.terminal_shell_profile.as_str() {
-            "cmd" => format!("{}>", self.project_path),
-            "git-bash" => format!("{}$", self.project_name),
-            _ => format!("PS {}>", self.project_path),
+        let prompt_prefix = if lsp_command {
+            format!("PS {}>", self.project_path)
+        } else {
+            match self.terminal_shell_profile.as_str() {
+                "cmd" => format!("{}>", self.project_path),
+                "git-bash" => format!("{}$", self.project_name),
+                _ => format!("PS {}>", self.project_path),
+            }
         };
         self.terminal_lines.push(format!("{prompt_prefix} {trimmed}"));
         self.terminal_scroll = 0;
@@ -9345,6 +9519,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         // Kill any previous streaming command before launching a new one
+        if self.active_lsp_command.is_some() {
+            self.active_lsp_command = None;
+            self.pending_lsp_commands.clear();
+            self.settings_status_toast = "Language Server operation interrupted.".to_string();
+        }
         if self
             .terminal_running_pid
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -9354,7 +9533,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         let cwd = self.project_path.clone();
-        let profile = self.terminal_shell_profile.clone();
+        let profile = if lsp_command {
+            "powershell".to_string()
+        } else {
+            self.terminal_shell_profile.clone()
+        };
         let pid_arc = self.terminal_running_pid.clone();
         let (tx, rx) = std::sync::mpsc::channel::<TerminalStreamEvent>();
         self.terminal_stream_rx = Some(rx);
@@ -9425,63 +9608,87 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn git_stage_file(&mut self, rel: &str) {
-        let _ = hidden_command("git")
+        match hidden_command("git")
             .args(["add", "--", rel])
             .current_dir(&self.project_path)
-            .output();
-        self.refresh_git_state();
-        self.output_channels.push("Nakroth", format!("git add {rel}"));
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", format!("Staged {rel}"));
+            }
+            Ok(output) => self.output_channels.push("Git", format!("Stage failed for {rel}: {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => self.output_channels.push("Git", format!("Stage failed for {rel}: {error}")),
+        }
     }
 
     pub fn git_unstage_file(&mut self, rel: &str) {
-        let _ = hidden_command("git")
-            .args(["reset", "HEAD", "--", rel])
+        match hidden_command("git")
+            .args(["restore", "--staged", "--", rel])
             .current_dir(&self.project_path)
-            .output();
-        self.refresh_git_state();
-        self.output_channels
-            .push("Nakroth", format!("git reset HEAD -- {rel}"));
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", format!("Unstaged {rel}"));
+            }
+            Ok(output) => self.output_channels.push("Git", format!("Unstage failed for {rel}: {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => self.output_channels.push("Git", format!("Unstage failed for {rel}: {error}")),
+        }
     }
 
     pub fn git_unstage_all(&mut self) {
-        let _ = hidden_command("git")
-            .args(["reset", "HEAD"])
+        match hidden_command("git")
+            .args(["restore", "--staged", "--", "."])
             .current_dir(&self.project_path)
-            .output();
-        self.refresh_git_state();
-        self.output_channels
-            .push("Nakroth", "Unstaged all changes".to_string());
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", "Unstaged workspace changes");
+            }
+            Ok(output) => self.output_channels.push("Git", format!("Unstage failed: {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => self.output_channels.push("Git", format!("Unstage failed: {error}")),
+        }
     }
 
     pub fn git_discard_file(&mut self, rel: &str) {
+        if self.git_discard_pending.as_deref() != Some(rel) {
+            return;
+        }
+        self.git_discard_pending = None;
+        let path = Path::new(rel);
+        if path.is_absolute() || path.components().any(|component| !matches!(component, std::path::Component::Normal(_))) {
+            self.output_channels.push("Git", format!("Invalid path: {rel}"));
+            return;
+        }
+        let Some(entry) = self.git_changes.iter().find(|entry| entry.path == rel && entry.working.is_some()) else {
+            self.output_channels.push("Git", format!("Change no longer exists: {rel}"));
+            return;
+        };
         let root = PathBuf::from(&self.project_path);
-        let is_untracked = self.git_changes.iter().any(|g| {
-            g.path == rel && matches!(g.working, Some(git_ui::GitFileStatus::Untracked))
-        });
-        if is_untracked {
-            let target = root.join(rel);
-            if target.starts_with(&root) {
-                if target.is_dir() {
-                    let _ = std::fs::remove_dir_all(&target);
-                } else {
-                    let _ = std::fs::remove_file(&target);
-                }
+        let result = if entry.working == Some(git_ui::GitFileStatus::Untracked) {
+            let target = root.join(path);
+            if target.is_file() || target.is_symlink() {
+                std::fs::remove_file(target).map_err(|e| e.to_string())
+            } else {
+                Err("Only untracked files can be discarded individually".to_string())
             }
         } else {
-            let out = hidden_command("git")
-                .args(["checkout", "--", rel])
-                .current_dir(&self.project_path)
-                .output();
-            if out.map(|o| !o.status.success()).unwrap_or(true) {
-                let target = root.join(rel);
-                if target.starts_with(&root) && target.is_file() {
-                    let _ = std::fs::remove_file(&target);
-                }
+            hidden_command("git")
+                .args(["restore", "--worktree", "--", rel])
+                .current_dir(&root)
+                .output()
+                .map_err(|e| e.to_string())
+                .and_then(|output| if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) })
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_git_state();
+                self.output_channels.push("Git", format!("Discarded changes in {rel}"));
             }
+            Err(error) => self.output_channels.push("Git", format!("Discard failed for {rel}: {error}")),
         }
-        self.refresh_git_state();
-        self.output_channels
-            .push("Nakroth", format!("Discarded changes in {rel}"));
     }
 
     pub fn git_checkout_branch_action(&mut self, branch: &str) {
@@ -9602,6 +9809,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if msg.is_empty() {
             return;
         }
+        match git_ui::git_has_staged_changes_outside_workspace(std::path::Path::new(&self.project_path)) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.output_channels.push("Git", "Commit stopped: the parent repository has staged changes outside this workspace. Commit or unstage them first.");
+                return;
+            }
+            Err(error) => {
+                self.output_channels.push("Git", format!("Commit stopped: cannot inspect staged files: {error}"));
+                return;
+            }
+        }
         self.git_commit_draft.clear();
         let has_staged = self.git_changes.iter().any(|g| g.staged.is_some());
         let cwd = self.project_path.clone();
@@ -9619,7 +9837,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         // Execute `git` directly via argv (immune to cmd.exe `;` failure and PowerShell/bash injection).
         std::thread::spawn(move || {
             if !has_staged {
-                match hidden_command("git").args(["add", "-A"]).current_dir(&cwd).output() {
+                match hidden_command("git").args(["add", "-A", "--", "."]).current_dir(&cwd).output() {
                     Ok(o) if !o.status.success() => {
                         let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         if !err.is_empty() {
@@ -9698,21 +9916,29 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.play_mascot_chime(ChimeEvent::SkillOrCompact);
     }
 
-    pub fn open_git_diff_review(&mut self, rel_path: &str) {
+    pub fn open_git_diff_review(&mut self, rel_path: &str, staged: bool) {
         let root = PathBuf::from(&self.project_path);
-        let abs = root.join(rel_path);
-        let working = std::fs::read_to_string(&abs).unwrap_or_default();
-        let head = hidden_command("git")
-            .args(["show", &format!("HEAD:{rel_path}")])
-            .current_dir(&root)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let sess = FileReviewSession::from_texts(abs.clone(), head, working);
-        let virtual_path = root.join(format!(".nakroth-diff-{rel_path}"));
-        let title = format!("Diff: {rel_path}");
+        let path = Path::new(rel_path);
+        if path.is_absolute() || path.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
+            || !self.git_changes.iter().any(|change| change.path == rel_path && if staged { change.staged.is_some() } else { change.working.is_some() })
+            || root.join(path).is_dir()
+        {
+            self.output_channels.push("Git", format!("No file change to show for {rel_path}"));
+            return;
+        }
+        let (before, after) = match git_ui::git_change_texts(&root, rel_path, staged) {
+            Ok(texts) => texts,
+            Err(err) => {
+                self.output_channels.push("Git", format!("Cannot show diff for {rel_path}: {err}"));
+                return;
+            }
+        };
+        let mut sess = FileReviewSession::from_texts(root.join(rel_path), before, after);
+        sess.read_only = true;
+        sess.diff_staged = staged;
+        let side = if staged { "staged" } else { "working" };
+        let virtual_path = root.join(format!(".nakroth-diff-{side}-{rel_path}"));
+        let title = format!("{side} diff: {rel_path}");
         if let Some(i) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[i].kind = OpenDocumentKind::DiffReview(sess);
             self.active_tab_idx = Some(i);
@@ -9762,6 +9988,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 ..
             }) = self.open_tabs.get(idx)
             {
+                if sess.read_only { return; }
                 let materialized = sess.materialize_result();
                 if std::fs::write(&sess.path, materialized).is_ok() {
                     Some(sess.path.clone())
@@ -9853,6 +10080,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.status.dirty_count = self.git_changes.len();
         self.git_worktrees = list_git_worktrees(&root).unwrap_or_default();
         self.git_history_commits = load_commit_graph(&root, 24).unwrap_or_default();
+        self.git_branches = git_ui::git_list_branches(&root);
         self.status.ram_label = format!("RAM: {} MB", sample_current_ram_mb());
     }
 
@@ -10000,6 +10228,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.palette.mru_files.truncate(24);
         if let Some(existing_idx) = self.open_tabs.iter().position(|t| t.path == path) {
             self.active_tab_idx = Some(existing_idx);
+            if self.split_tab_idx.is_some() {
+                if self.split_focused_right { self.split_tab_idx = Some(existing_idx); }
+                else { self.primary_tab_idx = Some(existing_idx); }
+            }
             if let Some(ln) = target_line {
                 let row = ln.saturating_sub(1);
                 self.move_editor_cursor_to_row(row);
@@ -10081,6 +10313,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             kind,
         });
         self.active_tab_idx = Some(self.open_tabs.len() - 1);
+        if self.split_tab_idx.is_some() {
+            if self.split_focused_right { self.split_tab_idx = self.active_tab_idx; }
+            else { self.primary_tab_idx = self.active_tab_idx; }
+        }
 
         if let Ok(rel) = path.strip_prefix(&self.project_path) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -10161,7 +10397,22 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn open_visual_git_graph_tab(&mut self) {
         let root = PathBuf::from(&self.project_path);
-        let commits = load_commit_graph(&root, 40).unwrap_or_default();
+        let commits = match load_commit_graph(&root, 400) {
+            Ok(commits) => commits,
+            Err(err) => {
+                self.settings_status_toast = format!("Git Graph failed: {err}");
+                return;
+            }
+        };
+        self.git_history_commits = commits.iter().take(24).cloned().collect();
+        self.git_graph_visible_rows = 100;
+        self.git_graph_has_more = commits.len() == 400;
+        self.git_graph_selected_sha = None;
+        self.git_graph_selected_detail.clear();
+        self.mode = WorkspaceMode::Editor;
+        self.settings_open = false;
+        self.standalone_page = StandalonePage::None;
+        self.terminal_maximized = false;
         let virtual_path = root.join(".nakroth-git-graph");
         if let Some(i) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[i].kind = OpenDocumentKind::GitGraph { commits };
@@ -10177,16 +10428,60 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.active_tab_idx = Some(self.open_tabs.len() - 1);
     }
 
+    pub fn select_git_graph_commit(&mut self, sha: &str) {
+        if self.git_graph_selected_sha.as_deref() == Some(sha) {
+            self.git_graph_selected_sha = None;
+            self.git_graph_selected_detail.clear();
+            return;
+        }
+        self.git_graph_selected_detail = git_ui::git_show_commit_summary(
+            std::path::Path::new(&self.project_path), sha,
+        );
+        self.git_graph_selected_sha = Some(sha.to_owned());
+    }
+
+    pub fn load_more_git_graph_rows(&mut self) {
+        let visible = self.git_graph_visible_rows.saturating_add(100);
+        if let Some(index) = self.active_tab_idx {
+            if let Some(OpenTab { kind: OpenDocumentKind::GitGraph { commits }, .. }) = self.open_tabs.get_mut(index) {
+                if visible > commits.len() && self.git_graph_has_more {
+                    let requested = commits.len().saturating_add(200);
+                    match load_commit_graph(std::path::Path::new(&self.project_path), requested) {
+                        Ok(older) => {
+                            self.git_graph_has_more = older.len() == requested;
+                            *commits = older;
+                        }
+                        Err(err) => self.settings_status_toast = format!("Git Graph failed: {err}"),
+                    }
+                }
+                self.git_graph_visible_rows = visible.min(commits.len());
+            }
+        }
+    }
+
     pub fn close_tab_at(&mut self, idx: usize) {
         if idx >= self.open_tabs.len() {
             return;
         }
         self.open_tabs.remove(idx);
-        if self.open_tabs.is_empty() {
-            self.active_tab_idx = None;
-        } else {
-            let next = idx.min(self.open_tabs.len() - 1);
-            self.active_tab_idx = Some(next);
+        self.active_tab_idx = match self.active_tab_idx {
+            _ if self.open_tabs.is_empty() => None,
+            Some(active) if active > idx => Some(active - 1),
+            Some(active) if active == idx => Some(idx.min(self.open_tabs.len() - 1)),
+            Some(active) => Some(active),
+            None => Some(0),
+        };
+        if let Some(split) = self.split_tab_idx {
+            self.split_tab_idx = if split == idx { None }
+                else if split > idx { Some(split - 1) } else { Some(split) };
+        }
+        if let Some(primary) = self.primary_tab_idx {
+            self.primary_tab_idx = if primary == idx { self.active_tab_idx }
+                else if primary > idx { Some(primary - 1) } else { Some(primary) };
+        }
+        if self.split_tab_idx.is_none() {
+            self.primary_tab_idx = None;
+            self.split_focused_right = false;
         }
         self.sync_status_from_active_tab();
     }
@@ -10334,7 +10629,6 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let gutter_w = if self.settings.line_numbers { 52.0 } else { 2.0 };
         let code_origin_x = rail_w + left_w + gutter_w + 10.0;
         let char_w = (self.settings.editor_font_size * 0.60).max(5.5);
-        let rel_chars = ((mouse_x - code_origin_x).max(0.0) / char_w).round() as usize;
         let Some(idx) = self.active_tab_idx else {
             return 0;
         };
@@ -10346,6 +10640,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return 0;
         };
         let line = ev.buffer.line_text(row.min(ev.buffer.len_lines().saturating_sub(1)));
+        let rel_chars = ((mouse_x - code_origin_x + ev.viewport.scroll_offset_x).max(0.0) / char_w).round() as usize;
         let mut byte_col = 0usize;
         for (i, ch) in line.chars().enumerate() {
             if i >= rel_chars {
@@ -11548,7 +11843,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
-    pub fn launch_cli_in_terminal(&mut self, cli_cmd: &str) {
+    pub fn launch_cli_in_terminal(&mut self, cli_cmd: &str) -> Result<(), String> {
         self.settings_open = false;
         self.standalone_page = StandalonePage::None;
         if self.mode != WorkspaceMode::Editor {
@@ -11563,8 +11858,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         } else {
             &mut self.interactive_pty
         };
-        if let Some(pty) = target {
-            let _ = pty.write_input(&format!("{cli_cmd}\r"));
+        match target {
+            Some(pty) => pty.write_input(&format!("{cli_cmd}\r")).map_err(|e| e.to_string()),
+            None => Err("Interactive terminal could not start.".to_string()),
         }
     }
 
@@ -12916,7 +13212,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
+    pub fn scroll_editor_horizontal(&mut self, tab_idx: usize, delta: f32, viewport_width: f32) {
+        let char_width = (self.settings.editor_font_size * 0.60).max(5.5);
+        if let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.open_tabs.get_mut(tab_idx) {
+            let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
+                ed.longest_line_columns(), char_width, viewport_width,
+            );
+            ed.viewport.scroll_offset_x = (ed.viewport.scroll_offset_x + delta).clamp(0.0, max_x);
+        }
+    }
+
     pub fn scroll_editor_to_row(&mut self, row: usize) {
+        let visible_rows = self.editor_visible_rows();
         let Some(idx) = self.active_tab_idx else {
             return;
         };
@@ -12924,7 +13231,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return;
         };
         if let OpenDocumentKind::Code(ev) = &mut tab.kind {
-            let max_row = ev.buffer.len_lines().saturating_sub(1);
+            let max_row = ev.buffer.len_lines().saturating_sub(visible_rows);
             let clamped = row.min(max_row);
             ev.viewport.scroll_offset_y = clamped as f32 * ev.viewport.line_height_px;
         }
@@ -13364,7 +13671,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                 }
                 slash_commands::SlashCommandOutcome::OpenDiffReview => {
                     if let Some(first_dirty) = self.git_changes.first().cloned() {
-                        self.open_git_diff_review(&first_dirty.path);
+                        self.open_git_diff_review(&first_dirty.path, first_dirty.working.is_none());
                     } else {
                         self.docks.left_visible = true;
                         self.docks.active_activity = panels::LeftRailActivity::SourceControl;
@@ -16021,6 +16328,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         }
                                     }
                                 }
+                                // Keep the latest visual observation without resending older screenshots
+                                // on every tool roundtrip. User-provided image attachments remain intact.
+                                messages.retain(|message| {
+                                    !message.pointer("/content/0/text")
+                                        .and_then(|text| text.as_str())
+                                        .is_some_and(|text| text.starts_with("Captured screenshot from `"))
+                                });
                                 messages.extend(screenshots);
                                 continue;
                             }
@@ -17547,6 +17861,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             InputTarget::SearchExclude => Some(&mut self.search_exclude_query),
             InputTarget::TerminalInput => Some(&mut self.terminal_input),
             InputTarget::GitCommitMsg => Some(&mut self.git_commit_draft),
+            InputTarget::GitGraphSearch => Some(&mut self.git_graph_search),
             InputTarget::TodoInput => Some(&mut self.todo_draft),
             InputTarget::NewFileName => Some(&mut self.new_file_draft),
             InputTarget::ApiKeyInput => Some(&mut self.api_key_draft),
@@ -18682,6 +18997,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         self.fleet_task_drafts.entry(tid).or_default().push_str(&txt);
                                     }
                                 }
+                                InputTarget::GitGraphSearch => {
+                                    self.git_graph_search.push_str(&single_line);
+                                }
                                 InputTarget::ChatTranscriptFind => {
                                     self.chat_find_query.push_str(&single_line);
                                     self.chat_find_match_idx = 0;
@@ -18981,6 +19299,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         }
 
         match self.input_target {
+            InputTarget::GitGraphSearch => {
+                if key == "escape" || key == "enter" {
+                    self.input_target = InputTarget::None;
+                } else if key == "backspace" {
+                    self.git_graph_search.pop();
+                } else if let Some(ch) = typed_str {
+                    self.git_graph_search.push_str(ch);
+                }
+                cx.notify();
+            }
             InputTarget::None => {
             }
             InputTarget::SettingsSearch => {
@@ -21136,6 +21464,9 @@ impl Render for NakrothRootWindow {
         if self.thread_history_open {
             root = root.child(modes_views::render_thread_history_modal(self, cx));
         }
+        if self.update_changelog_open {
+            root = root.child(update_ui::render_update_changelog_modal(self, cx));
+        }
         if let Some((ref proj_lbl, tip_y)) = self.hovered_rail_project {
             if self.rail_project_ctx.is_none() {
                 root = root.child(
@@ -21728,6 +22059,15 @@ mod tests {
             let p = ProjectColorPalette::from_kind(*c);
             assert!(p.primary.a > 0.9);
         }
+    }
+
+    #[test]
+    fn split_editor_uses_the_active_code_tab() {
+        assert_eq!(super::split_editor_target(Some(0), &[false, true, false]), Some(1));
+        assert_eq!(super::split_editor_target(Some(1), &[false, true, false]), Some(1));
+        assert_eq!(super::split_editor_target(Some(1), &[true, true]), Some(1));
+        assert_eq!(super::split_editor_target(Some(0), &[false, false]), None);
+        assert_eq!(super::split_editor_target(None, &[true]), Some(0));
     }
 
     #[test]

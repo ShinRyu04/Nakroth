@@ -614,9 +614,10 @@ pub fn render_settings_ai_agents_v2(
                             cx.listener(move |this, _ev, _win, cx| {
                                 cx.stop_propagation();
                                 this.settings_open = false;
-                                this.launch_cli_in_terminal(&cmd_s);
-                                this.settings_status_toast =
-                                    format!("Opened `{cmd_s}` for {aname_l} in interactive terminal");
+                                this.settings_status_toast = match this.launch_cli_in_terminal(&cmd_s) {
+                                    Ok(()) => format!("Opened `{cmd_s}` for {aname_l} in interactive terminal"),
+                                    Err(error) => format!("Could not open {aname_l} login: {error}"),
+                                };
                                 cx.notify();
                             }),
                         )
@@ -769,8 +770,10 @@ pub fn render_settings_ai_agents_v2(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
                                     this.settings_open = false;
-                                    this.launch_cli_in_terminal(&cmd);
-                                    this.settings_status_toast = format!("Opened `{cmd}` for {aname}");
+                                    this.settings_status_toast = match this.launch_cli_in_terminal(&cmd) {
+                                        Ok(()) => format!("Opened `{cmd}` for {aname}"),
+                                        Err(error) => format!("Could not open {aname} login: {error}"),
+                                    };
                                     cx.notify();
                                 }),
                             )
@@ -1500,9 +1503,10 @@ pub fn render_settings_connections_v2(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
                             this.settings_open = false;
-                            this.launch_cli_in_terminal(&cmd_s);
-                            this.settings_status_toast =
-                                format!("Opened `{cmd_s}` for {aname_l} in interactive terminal");
+                            this.settings_status_toast = match this.launch_cli_in_terminal(&cmd_s) {
+                                Ok(()) => format!("Opened `{cmd_s}` for {aname_l} in interactive terminal"),
+                                Err(error) => format!("Could not open {aname_l} login: {error}"),
+                            };
                             cx.notify();
                         }),
                     )

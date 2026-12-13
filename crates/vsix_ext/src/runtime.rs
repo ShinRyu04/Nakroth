@@ -84,15 +84,7 @@ pub struct VsixLanguageRuntime {
 impl VsixLanguageRuntime {
     pub fn scan_installed(extensions_root: &Path) -> Self {
         let mut rt = Self::default();
-        let Ok(rd) = fs::read_dir(extensions_root) else {
-            return rt;
-        };
-        let mut dirs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
+        let dirs = crate::installed_extension_dirs(extensions_root);
 
         for dir in dirs {
             let pkg_path = dir.join("package.json");
@@ -127,8 +119,7 @@ impl VsixLanguageRuntime {
                         }
                     }
                     p
-                })
-                .filter(|p| p.is_file());
+                });
 
             let contributes = pkg.get("contributes");
             let mut commands = Vec::new();
@@ -624,6 +615,42 @@ fn clean_snippet_tabstops(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_skips_transaction_dirs_and_duplicate_versions() {
+        let root = std::env::temp_dir().join(format!("nakroth-runtime-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (folder, version, main) in [
+            ("demo.tool-1.0.0", "1.0.0", "./missing.js"),
+            ("demo.tool-2.0.0-beta", "2.0.0-beta", "./missing.js"),
+            ("demo.tool-2.0.0", "2.0.0", "./main.js"),
+            (".nakroth-staging-demo-3", "3.0.0", "./main.js"),
+            (".nakroth-backup-demo-4", "4.0.0", "./main.js"),
+        ] {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), format!(r#"{{"publisher":"demo","name":"tool","version":"{version}","main":"{main}"}}"#)).unwrap();
+            if main == "./main.js" { fs::write(dir.join("main.js"), "module.exports = {};").unwrap(); }
+        }
+        let scan = VsixLanguageRuntime::scan_installed(&root);
+        assert_eq!(scan.installed_metas.len(), 1);
+        assert_eq!(scan.installed_metas[0].version, "2.0.0");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_declared_main_is_not_classified_as_declarative() {
+        let root = std::env::temp_dir().join(format!("nakroth-missing-main-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("demo.tool-1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package.json"), r#"{"publisher":"demo","name":"tool","version":"1.0.0","main":"./missing.js"}"#).unwrap();
+        let scan = VsixLanguageRuntime::scan_installed(&root);
+        assert_eq!(scan.installed_metas[0].capability, VsixRuntimeCapability::NodeExtensionHost);
+        assert_eq!(scan.installed_metas[0].main_js.as_ref(), Some(&dir.join("missing.js")));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn parses_language_config_comments_and_pairs() {

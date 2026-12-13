@@ -22,6 +22,10 @@ pub struct FileReviewSession {
     pub original_text: String,
     pub proposed_text: String,
     pub hunks: Vec<ReviewHunk>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub diff_staged: bool,
 }
 
 impl FileReviewSession {
@@ -40,10 +44,13 @@ impl FileReviewSession {
             original_text: original,
             proposed_text: proposed,
             hunks,
+            read_only: false,
+            diff_staged: false,
         }
     }
 
     pub fn decide_hunk(&mut self, hunk_id: usize, decision: HunkDecision) -> bool {
+        if self.read_only { return false; }
         if let Some(h) = self.hunks.iter_mut().find(|h| h.id == hunk_id) {
             h.decision = decision;
             true
@@ -53,12 +60,14 @@ impl FileReviewSession {
     }
 
     pub fn accept_all(&mut self) {
+        if self.read_only { return; }
         for h in &mut self.hunks {
             h.decision = HunkDecision::Accepted;
         }
     }
 
     pub fn reject_all(&mut self) {
+        if self.read_only { return; }
         for h in &mut self.hunks {
             h.decision = HunkDecision::Rejected;
         }

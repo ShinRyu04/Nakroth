@@ -415,6 +415,8 @@ impl NakrothRootWindow {
     /// Fetches the live HTML snapshot from `web_preview_split.url` asynchronously for DOM preview & selector picking.
     pub fn reload_embedded_web_preview(&mut self, cx: &mut Context<Self>) {
         let url = self.web_preview_split.url.clone();
+        let expected_url = url.clone();
+        self.web_preview_split.html_preview_lines.clear();
         self.web_preview_split.status_line = format!("Loading {url}...");
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -429,8 +431,8 @@ impl NakrothRootWindow {
                             let body = String::from_utf8_lossy(&o.stdout);
                             let lines: Vec<String> = body
                                 .lines()
-                                .take(60)
-                                .map(|l| l.chars().take(120).collect())
+                                .take(500)
+                                .map(|l| l.chars().take(500).collect())
                                 .collect();
                             Ok((body.len(), lines))
                         }
@@ -443,10 +445,11 @@ impl NakrothRootWindow {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.web_preview_split.url != expected_url { return; }
                 match fetched {
                     Ok((bytes, lines)) => {
                         ws.web_preview_split.status_line =
-                            format!("200 OK · {bytes} bytes · Live DOM ready");
+                            format!("200 OK · {bytes} bytes · HTML source available");
                         ws.web_preview_split.html_preview_lines = lines;
                     }
                     Err(err) => {
@@ -593,21 +596,22 @@ pub fn render_embedded_web_preview_pane(
     let open_url = st.url.clone();
 
     let mut body = v_flex()
+        .id("web-preview-source-scroll")
         .flex_1()
         .min_h_0()
         .p(px(10.0))
         .gap(px(4.0))
-        .overflow_hidden();
+        .overflow_y_scroll();
 
     if st.html_preview_lines.is_empty() {
         body = body.child(
             div()
                 .text_size(px(12.0))
                 .text_color(t.text_muted)
-                .child("Start any localhost dev server (e.g. Vite :5173 / Next :3000) and click Reload to inspect live DOM & pick elements for AI."),
+                .child(i18n::tr("Select an HTML file and click Web Preview to start the Live Server. The rendered site opens in your browser; its HTML source appears here.")),
         );
     } else {
-        for (i, line) in st.html_preview_lines.iter().take(36).enumerate() {
+        for (i, line) in st.html_preview_lines.iter().enumerate() {
             let trimmed = line.trim().to_string();
             let pick_line = trimmed.clone();
             let picker_on = st.dom_picker_active;
@@ -675,7 +679,7 @@ pub fn render_embedded_web_preview_pane(
                     div()
                         .text_size(px(11.5))
                         .text_color(palette.primary)
-                        .child("Web Preview"),
+                        .child(i18n::tr("HTML Source")),
                 )
                 .child(
                     div()

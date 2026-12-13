@@ -281,7 +281,9 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
-                        if let Some(host) = &this.node_ext_host {
+                        if cmd_id == "git-graph.view" {
+                            this.open_visual_git_graph_tab();
+                        } else if let Some(host) = &this.node_ext_host {
                             host.execute_command(&cmd_id);
                             this.settings_status_toast = format!("Triggered extension item: {lbl_toast}");
                         } else {

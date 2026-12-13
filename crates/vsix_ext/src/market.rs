@@ -133,15 +133,8 @@ fn curl_bin() -> &'static str {
 /// `displayName`, `publisher`, `version`, `description`, and `icon` PNG/SVG path from `package.json`.
 pub fn scan_installed_extensions_detailed(extensions_root: &Path) -> Vec<InstalledExtensionInfo> {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(extensions_root) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let folder_name = entry.file_name().to_string_lossy().into_owned();
+    for dir in crate::installed_extension_dirs(extensions_root) {
+        let folder_name = dir.file_name().unwrap().to_string_lossy().into_owned();
         let pkg_path = dir.join("package.json");
         if let Ok(raw) = fs::read_to_string(&pkg_path) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -739,25 +732,23 @@ pub fn curated_offline_marketplace_catalog(
                 .map_or(true, |cf| c.to_ascii_lowercase().contains(cf));
             q_ok && c_ok
         })
-        .map(|(pub_n, name, disp, desc, installs, c)| {
+        .map(|(pub_n, name, disp, desc, _installs, c)| {
             let id = format!("{pub_n}.{name}");
             MarketplaceExtensionItem {
                 id: id.clone(),
                 publisher: (*pub_n).to_string(),
                 publisher_display: (*pub_n).to_string(),
-                verified: true,
+                verified: false,
                 name: (*name).to_string(),
                 display_name: (*disp).to_string(),
                 description: (*desc).to_string(),
                 version: "latest".to_string(),
                 last_updated: String::new(),
-                installs: *installs,
-                rating: Some(4.8),
-                rating_count: 1000,
+                installs: 0,
+                rating: None,
+                rating_count: 0,
                 icon_url: None,
-                vsix_url: Some(format!(
-                    "https://open-vsx.org/api/{pub_n}/{name}/latest/file/{pub_n}.{name}-latest.vsix"
-                )),
+                vsix_url: None,
                 readme_url: None,
                 marketplace_url: format!("https://open-vsx.org/extension/{pub_n}/{name}"),
                 local_icon_path: None,
@@ -1248,6 +1239,9 @@ pub fn download_and_install_marketplace_vsix(
     item: &MarketplaceExtensionItem,
     extensions_root: &Path,
 ) -> Result<InstalledVsixExtension> {
+    if item.version == "latest" && item.vsix_url.is_none() {
+        bail!("Marketplace is offline; retry online or install a local .vsix file");
+    }
     let url = item.vsix_url.clone().unwrap_or_else(|| {
         format!(
             "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/{}/vsextensions/{}/{}/vspackage",
@@ -1293,6 +1287,33 @@ pub fn download_and_install_marketplace_vsix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_scan_ignores_transaction_dirs_and_old_versions() {
+        let root = std::env::temp_dir().join(format!("nakroth-market-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (folder, version) in [("demo.tool-1.0.0", "1.0.0"), ("demo.tool-2.0.0", "2.0.0"), (".nakroth-backup-demo-3", "3.0.0")] {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), format!(r#"{{"publisher":"demo","name":"tool","version":"{version}"}}"#)).unwrap();
+        }
+        let found = scan_installed_extensions_detailed(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].version, "2.0.0");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_catalog_does_not_claim_unverified_ratings() {
+        let items = curated_offline_marketplace_catalog("prettier", None);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].rating, None);
+        assert_eq!(items[0].rating_count, 0);
+        assert_eq!(items[0].installs, 0);
+        assert!(!items[0].verified);
+        assert!(items[0].vsix_url.is_none());
+    }
 
     #[test]
     fn formats_marketplace_install_counts() {

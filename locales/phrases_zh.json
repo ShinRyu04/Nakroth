@@ -552,5 +552,14 @@
   "No file diffs to display.": "暂无可显示的文件差异。",
   "Select a commit to inspect its diff.": "选择一个提交以查看差异。",
   "Binary file or mode-only change.": "二进制文件或仅权限变更。",
-  "Launch Squad in Fleet →": "在 Fleet 中启动小队 →"
+  "Launch Squad in Fleet →": "在 Fleet 中启动小队 →",
+  "Nakroth Releases Ledger": "Nakroth 发布记录",
+  "Install this version": "安装此版本",
+  "Return to this version": "回退到此版本",
+  "Inline": "行内",
+  "Side by Side": "并排",
+  "Only line endings or the final newline changed.": "仅行尾符或最后的换行符发生变化。",
+  "Both snapshots are empty.": "两个版本均为空。",
+  "HTML Source": "HTML 源码",
+  "Select an HTML file and click Web Preview to start the Live Server. The rendered site opens in your browser; its HTML source appears here.": "选择 HTML 文件并点击网页预览以启动 Live Server。页面会在浏览器中打开，HTML 源码显示在此处。"
 }

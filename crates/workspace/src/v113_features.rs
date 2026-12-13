@@ -834,6 +834,7 @@ pub fn render_disk_conflict_modal(
                         if let Some(tab) = this.open_tabs.iter_mut().find(|tb| tb.path == path_reload) {
                             if let OpenDocumentKind::Code(ed) = &mut tab.kind {
                                 ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &disk_txt);
+                                ed.invalidate_horizontal_extent();
                                 tab.is_dirty = false;
                             }
                         }

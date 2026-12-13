@@ -563,6 +563,7 @@ impl NakrothRootWindow {
                     if let OpenDocumentKind::Code(ed) = &mut tab.kind {
                         if let Ok(fresh) = std::fs::read_to_string(&tab.path) {
                             ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &fresh);
+                            ed.invalidate_horizontal_extent();
                             tab.is_dirty = false;
                         }
                     }
@@ -587,6 +588,7 @@ impl NakrothRootWindow {
                     if let OpenDocumentKind::Code(ed) = &mut tab.kind {
                         if let Ok(fresh) = std::fs::read_to_string(&tab.path) {
                             ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &fresh);
+                            ed.invalidate_horizontal_extent();
                             tab.is_dirty = false;
                         }
                     }
