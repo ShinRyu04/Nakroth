@@ -126,6 +126,7 @@ jobs:
               sys.exit(f'Cargo version {actual} differs from release version {sys.argv[1]}')
           PY
           python3 scripts/stage-release.py --assets release-assets --version "$VERSION" --repo ShinRyu04/Nakroth
+          python3 scripts/stage-release.py --assets release-assets --version "$VERSION" --repo ShinRyu04/Nakroth --check-only
       - uses: actions/upload-artifact@v4
         with:
           name: nakroth-release-11-files

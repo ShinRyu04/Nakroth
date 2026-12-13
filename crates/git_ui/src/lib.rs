@@ -344,6 +344,13 @@ pub fn git_change_texts(repo_root: &Path, rel_path: &str, staged: bool) -> Resul
     }
 }
 
+/// The interactive review compares HEAD with the current file, including any staged edits.
+pub fn git_review_texts(repo_root: &Path, rel_path: &str) -> Result<(String, String)> {
+    let (head, _) = git_change_texts(repo_root, rel_path, true)?;
+    let (_, working) = git_change_texts(repo_root, rel_path, false)?;
+    Ok((head, working))
+}
+
 pub fn stage_hunk_patch(repo_root: &Path, patch: &str) -> Result<()> {
     let mut child = hidden_git()
         .current_dir(repo_root)
@@ -757,6 +764,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "working\n").unwrap();
         assert_eq!(git_change_texts(&dir, "a.txt", true).unwrap(), ("original\n".into(), "staged\n".into()));
         assert_eq!(git_change_texts(&dir, "a.txt", false).unwrap(), ("staged\n".into(), "working\n".into()));
+        assert_eq!(git_review_texts(&dir, "a.txt").unwrap(), ("original\n".into(), "working\n".into()));
         std::fs::write(dir.join("new.txt"), "new\n").unwrap();
         assert_eq!(git_change_texts(&dir, "new.txt", false).unwrap(), (String::new(), "new\n".into()));
         git(&["add", "new.txt"]);

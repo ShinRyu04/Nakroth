@@ -9926,19 +9926,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.output_channels.push("Git", format!("No file change to show for {rel_path}"));
             return;
         }
-        let (before, after) = match git_ui::git_change_texts(&root, rel_path, staged) {
+        let (before, after) = match git_ui::git_review_texts(&root, rel_path) {
             Ok(texts) => texts,
             Err(err) => {
                 self.output_channels.push("Git", format!("Cannot show diff for {rel_path}: {err}"));
                 return;
             }
         };
-        let mut sess = FileReviewSession::from_texts(root.join(rel_path), before, after);
-        sess.read_only = true;
-        sess.diff_staged = staged;
-        let side = if staged { "staged" } else { "working" };
-        let virtual_path = root.join(format!(".nakroth-diff-{side}-{rel_path}"));
-        let title = format!("{side} diff: {rel_path}");
+        let sess = FileReviewSession::from_texts(root.join(rel_path), before, after);
+        let virtual_path = root.join(format!(".nakroth-diff-{rel_path}"));
+        let title = format!("Diff: {rel_path}");
         if let Some(i) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[i].kind = OpenDocumentKind::DiffReview(sess);
             self.active_tab_idx = Some(i);
