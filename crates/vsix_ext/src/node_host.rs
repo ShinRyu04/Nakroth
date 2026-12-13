@@ -2330,7 +2330,23 @@ exports.activate = function(ctx) {
         )
         .expect("spawn host");
         let html_path = tmp.join("index.html");
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut activated = false;
+        for _ in 0..100 {
+            for ev in host.drain_events() {
+                match ev {
+                    NodeHostEvent::Activated { id, ok, error } if id == "mock.fa" => {
+                        assert!(ok, "mock extension activation failed: {error:?}");
+                        activated = true;
+                    }
+                    _ => {}
+                }
+            }
+            if activated {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(activated, "mock extension did not activate within 5 seconds");
         host.request_completions(
             "req-1",
             &html_path,
