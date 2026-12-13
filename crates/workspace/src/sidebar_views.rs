@@ -1545,12 +1545,13 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                                             .or_else(|| change.staged.as_ref().map(|_| (change.path.clone(), true))))
                                     {
                                         this.open_git_diff_review(&path, staged);
+                                    } else {
+                                        this.open_visual_git_graph_tab();
                                     }
-                                    this.open_visual_git_graph_tab();
                                     cx.notify();
                                 }),
                             )
-                            .child(i18n::tr("⇄ Diff + Graph")),
+                            .child(i18n::tr("⇄ Diff")),
                     ),
             )
             .child(div().cursor_pointer().text_size(px(11.0)).text_color(palette.primary)
