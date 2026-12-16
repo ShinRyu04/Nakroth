@@ -1004,35 +1004,30 @@ fn handle_relay_connection(mut stream: TcpStream, ctx: &RelayServerCtx) {
                 } else {
                     snap.fingerprint
                 };
+                // Never expose query tokens on the unauthenticated pair-info endpoint
+                let safe_public_url = snap
+                    .public_url
+                    .as_deref()
+                    .map(|u| u.split('?').next().unwrap_or(u).to_string());
                 let body = serde_json::json!({
                     "hostname": hostname,
                     "lan_ip": lan_ip,
                     "port": snap.bound_port,
                     "workspace": if snap.project_name.is_empty() { "Nakroth".to_string() } else { snap.project_name },
                     "fingerprint": fp,
-                    "tunnel_active": snap.public_url.is_some(),
+                    "tunnel_active": safe_public_url.is_some(),
                     "tunnel_mode": if snap.tunnel_mode.is_empty() { "LAN".to_string() } else { snap.tunnel_mode },
-                    "public_url": snap.public_url,
+                    "public_url": safe_public_url,
                 })
                 .to_string();
                 let _ = write_http_response(&mut stream, "200 OK", "application/json", &body);
-                return;
-            }
-            "/api/qr.svg" => {
-                let snap = ctx.shared_state.lock().map(|g| g.clone()).unwrap_or_default();
-                let lan_ip = if snap.lan_ip.is_empty() { detect_lan_ipv4() } else { snap.lan_ip };
-                let url = snap.public_url.unwrap_or_else(|| {
-                    format!("http://{}:{}/?token={}", lan_ip, snap.bound_port, ctx.expected_token)
-                });
-                let svg = render_qr_svg(&url);
-                let _ = write_http_response(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", &svg);
                 return;
             }
             _ => {}
         }
     }
 
-    // All API & mutation routes require valid pairing token
+    // All API & mutation routes (including `/api/qr.svg`) require valid pairing token
     let query_token = query_param(query, "token").or_else(|| query_param(query, "pair"));
     let provided_token = auth_bearer.as_deref().or(query_token.as_deref());
     if provided_token != Some(ctx.expected_token.as_str()) {
@@ -1042,6 +1037,17 @@ fn handle_relay_connection(mut stream: TcpStream, ctx: &RelayServerCtx) {
             "application/json",
             r#"{"error":"unauthorized"}"#,
         );
+        return;
+    }
+
+    if method == "GET" && path == "/api/qr.svg" {
+        let snap = ctx.shared_state.lock().map(|g| g.clone()).unwrap_or_default();
+        let lan_ip = if snap.lan_ip.is_empty() { detect_lan_ipv4() } else { snap.lan_ip };
+        let url = snap.public_url.unwrap_or_else(|| {
+            format!("http://{}:{}/?token={}", lan_ip, snap.bound_port, ctx.expected_token)
+        });
+        let svg = render_qr_svg(&url);
+        let _ = write_http_response(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", &svg);
         return;
     }
 
@@ -1583,6 +1589,22 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             MobileRelayEvent::DevicePaired { label, .. } if label.contains("iPhone")
         ));
+
+        let unauth_qr = send_raw(
+            port,
+            "GET /api/qr.svg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            unauth_qr.starts_with("HTTP/1.1 401 Unauthorized"),
+            "unauthenticated /api/qr.svg must never leak pairing token"
+        );
+
+        let auth_qr = send_raw(
+            port,
+            &format!("GET /api/qr.svg?token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(auth_qr.starts_with("HTTP/1.1 200 OK"));
+        assert!(auth_qr.contains("<svg"));
 
         let unauth_resp = send_raw(
             port,

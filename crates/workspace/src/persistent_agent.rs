@@ -666,6 +666,7 @@ impl PersistentClaudeWorker {
         effort: &str,
         custom_conn: Option<(&str, &str)>,
         disable_claudeai_connectors: bool,
+        disabled_mcp_servers: &[String],
     ) -> Result<Self> {
         let mut cmd = build_cli_command(bin_path);
         cmd.args([
@@ -708,6 +709,24 @@ impl PersistentClaudeWorker {
         cmd.env("MCP_CONNECTION_NONBLOCKING", "1");
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "nakroth");
         cmd.env_remove("NODE_OPTIONS");
+        if !disabled_mcp_servers.is_empty() {
+            cmd.env("NAKROTH_DISABLED_MCP_SERVERS", disabled_mcp_servers.join(","));
+            let mut patterns = Vec::new();
+            for srv in disabled_mcp_servers {
+                let clean: String = srv
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if !clean.is_empty() {
+                    patterns.push(format!("mcp__{clean}__*"));
+                }
+            }
+            if !patterns.is_empty() {
+                cmd.arg("--disallowedTools");
+                cmd.arg(patterns.join(","));
+            }
+        }
         // Nakroth preset.rs hygiene: prevent claude.ai remote connectors from injecting 100k+ tool tokens
         // when connectors are disabled in Settings.
         if disable_claudeai_connectors {
@@ -1970,6 +1989,7 @@ pub struct PersistentProtocolWorker {
     model: Option<String>,
     effort: Option<String>,
     autopilot: bool,
+    disabled_mcp_servers: Vec<String>,
     connection_env: Option<(String, String)>,
     pub session_id: Option<String>,
     child: Option<Child>,
@@ -2013,6 +2033,7 @@ impl PersistentProtocolWorker {
             model,
             effort: None,
             autopilot: true,
+            disabled_mcp_servers: Vec::new(),
             connection_env: None,
             session_id,
             child: None,
@@ -2041,11 +2062,24 @@ impl PersistentProtocolWorker {
     }
 
     pub fn with_options(mut self, effort: Option<String>, autopilot: bool) -> Self {
+        self.update_options(effort, autopilot);
+        self
+    }
+
+    pub fn update_options(&mut self, effort: Option<String>, autopilot: bool) {
         self.effort = effort
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| !e.is_empty() && e != "default");
         self.autopilot = autopilot;
+    }
+
+    pub fn with_disabled_mcp_servers(mut self, disabled: Vec<String>) -> Self {
+        self.disabled_mcp_servers = disabled;
         self
+    }
+
+    pub fn set_disabled_mcp_servers(&mut self, disabled: Vec<String>) {
+        self.disabled_mcp_servers = disabled;
     }
 
     pub fn with_connection_env(mut self, conn_env: Option<(String, String)>) -> Self {
@@ -2291,6 +2325,9 @@ impl PersistentProtocolWorker {
         }
 
         cmd.env("MCP_CONNECTION_NONBLOCKING", "1");
+        if !self.disabled_mcp_servers.is_empty() {
+            cmd.env("NAKROTH_DISABLED_MCP_SERVERS", self.disabled_mcp_servers.join(","));
+        }
         cmd.env_remove("NODE_OPTIONS");
         if let Some((ref base_url, ref api_key)) = self.connection_env {
             if !base_url.trim().is_empty() {
@@ -2738,6 +2775,9 @@ impl PersistentProtocolWorker {
             cmd.current_dir(&self.cwd);
         }
         cmd.env("MCP_CONNECTION_NONBLOCKING", "1");
+        if !self.disabled_mcp_servers.is_empty() {
+            cmd.env("NAKROTH_DISABLED_MCP_SERVERS", self.disabled_mcp_servers.join(","));
+        }
         cmd.env_remove("NODE_OPTIONS");
         if let Some((ref base_url, ref api_key)) = self.connection_env {
             if !base_url.trim().is_empty() {
@@ -3010,6 +3050,7 @@ impl PersistentProtocolWorker {
             // Replace positional prompt with `-` and deliver the exact UTF-8 prompt via piped stdin
             // so Windows `cmd.exe /C codex.CMD` never mangles newlines, quotes, `&`, `|`, or long context.
             if args.pop().is_some() {
+                args.push("--skip-git-repo-check".into());
                 // This Codex CLI supports `--approve-for-me` for new exec turns;
                 // `exec resume` inherits its approval settings and accepts neither
                 // `--approve-for-me` nor the obsolete `--full-auto` flag.
@@ -3019,6 +3060,17 @@ impl PersistentProtocolWorker {
                 if let Some(ref eff) = self.effort {
                     args.push("-c".into());
                     args.push(format!("model_reasoning_effort=\"{eff}\""));
+                }
+                for srv in &self.disabled_mcp_servers {
+                    let clean: String = srv
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !clean.is_empty() {
+                        args.push("-c".into());
+                        args.push(format!("mcp_servers.{clean}.enabled=false"));
+                    }
                 }
                 args.push("-".into());
             }
@@ -3037,6 +3089,9 @@ impl PersistentProtocolWorker {
             cmd.current_dir(&self.cwd);
         }
         cmd.env("MCP_CONNECTION_NONBLOCKING", "1");
+        if !self.disabled_mcp_servers.is_empty() {
+            cmd.env("NAKROTH_DISABLED_MCP_SERVERS", self.disabled_mcp_servers.join(","));
+        }
         cmd.env_remove("NODE_OPTIONS");
         if let Some((ref base_url, ref api_key)) = self.connection_env {
             if !base_url.trim().is_empty() {
@@ -3133,6 +3188,8 @@ impl PersistentProtocolWorker {
             let buf_out = Arc::clone(&buffered_stderr);
             thread::spawn(move || {
                 let reader = BufReader::new(out);
+                let mut turn_completed_emitted = false;
+                let mut saw_error_event = false;
                 for line in reader.lines().map_while(Result::ok) {
                     act_out.store(now_epoch_ms(), Ordering::Relaxed);
                     let trimmed = line.trim();
@@ -3153,7 +3210,7 @@ impl PersistentProtocolWorker {
                             }));
                         }
                     } else {
-                        for ev in events {
+                        for mut ev in events {
                             if matches!(
                                 ev,
                                 AcpStreamEvent::MessageDelta { .. }
@@ -3162,6 +3219,18 @@ impl PersistentProtocolWorker {
                                     | AcpStreamEvent::Error { .. }
                             ) {
                                 emitted_out.store(true, Ordering::SeqCst);
+                            }
+                            if matches!(ev, AcpStreamEvent::Error { .. }) {
+                                saw_error_event = true;
+                            }
+                            if let AcpStreamEvent::TurnCompleted { ref mut stop_reason, .. } = ev {
+                                if turn_completed_emitted {
+                                    continue;
+                                }
+                                if saw_error_event && stop_reason == "end_turn" {
+                                    *stop_reason = "error".into();
+                                }
+                                turn_completed_emitted = true;
                             }
                             if tx_out.send(Ok(ev)).is_err() {
                                 alive_out.store(false, Ordering::SeqCst);
@@ -3175,11 +3244,13 @@ impl PersistentProtocolWorker {
                 }
                 alive_out.store(false, Ordering::SeqCst);
                 if !stale_out.load(Ordering::SeqCst) && !sqlite_out.load(Ordering::SeqCst) {
+                    let mut surfaced_stderr_err = false;
                     // Only surface buffered stderr when the turn produced ZERO assistant output
                     // so internal CLI warnings/logs NEVER pollute a clean assistant reply.
                     if !emitted_out.load(Ordering::SeqCst) {
                         if let Ok(g) = buf_out.lock() {
                             if !g.is_empty() {
+                                surfaced_stderr_err = true;
                                 let formatted = format!(
                                     "> **CLI error:**\n> {}\n",
                                     g.join("\n> ")
@@ -3188,10 +3259,13 @@ impl PersistentProtocolWorker {
                             }
                         }
                     }
-                    let _ = tx_out.send(Ok(AcpStreamEvent::TurnCompleted {
-                        stop_reason: "end_turn".into(),
-                        total_duration_ms: 0,
-                    }));
+                    if !turn_completed_emitted {
+                        let failed = saw_error_event || surfaced_stderr_err;
+                        let _ = tx_out.send(Ok(AcpStreamEvent::TurnCompleted {
+                            stop_reason: if failed { "error".into() } else { "end_turn".into() },
+                            total_duration_ms: 0,
+                        }));
+                    }
                 }
             });
         } else if let Some(h) = err_handle {
@@ -3298,7 +3372,13 @@ impl PersistentProtocolWorker {
                 self.sqlite_retry_at = None;
                 if !self.last_prompt.is_empty() {
                     let prompt = self.last_prompt.clone();
-                    let _ = self.send_turn_inner(&prompt);
+                    if let Err(err) = self.send_turn_inner(&prompt) {
+                        out.push(Err(format!("SQLite lock retry failed: {err}")));
+                        out.push(Ok(AcpStreamEvent::TurnCompleted {
+                            stop_reason: "error".into(),
+                            total_duration_ms: 0,
+                        }));
+                    }
                 }
             }
         }
@@ -3312,7 +3392,13 @@ impl PersistentProtocolWorker {
             self.kill_active_turn();
             out.retain(|item| !matches!(item, Ok(AcpStreamEvent::TurnCompleted { .. })));
             let prompt = self.last_prompt.clone();
-            let _ = self.send_turn_inner(&prompt);
+            if let Err(err) = self.send_turn_inner(&prompt) {
+                out.push(Err(format!("Stale-session retry failed: {err}")));
+                out.push(Ok(AcpStreamEvent::TurnCompleted {
+                    stop_reason: "error".into(),
+                    total_duration_ms: 0,
+                }));
+            }
         } else if self.sqlite_locked_hit.swap(false, Ordering::SeqCst)
             && self.sqlite_retry_count < 2
             && !self.last_prompt.is_empty()
@@ -4294,6 +4380,111 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Short-lived curl `-K` config file holding sensitive auth headers so API keys never appear
+/// in OS process command-line arguments. Automatically removed on drop.
+pub struct TempCurlHeaderFile {
+    path: PathBuf,
+}
+
+impl TempCurlHeaderFile {
+    pub fn create(headers: &[String]) -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "nakroth-curl-hdr-{}-{}-{}.cfg",
+            std::process::id(),
+            now_epoch_ms(),
+            seq
+        ));
+        let mut content = String::new();
+        for h in headers {
+            let clean = h.replace(['\r', '\n', '"', '\\'], "");
+            content.push_str("header = \"");
+            content.push_str(&clean);
+            content.push_str("\"\n");
+        }
+        std::fs::write(&path, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCurlHeaderFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Public wrapper enforcing strict workspace containment for BYOK structured file tools.
+pub fn resolve_contained_workspace_path(
+    project_root: &Path,
+    raw_path: &str,
+    allow_nonexistent: bool,
+) -> Result<PathBuf> {
+    resolve_contained_path(project_root, raw_path, allow_nonexistent)
+}
+
+/// Auto-detects a local C++ compiler: prefers `g++` first, then falls back to `clang++`
+/// (including standard Windows LLVM / MinGW install paths when missing from `PATH`).
+pub fn detect_cpp_compiler() -> Option<PathBuf> {
+    for bin in ["g++", "clang++"] {
+        if let Some(found) = resolve_cli_path_cached(bin) {
+            return Some(found);
+        }
+    }
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\msys64\ucrt64\bin\g++.exe",
+            r"C:\msys64\mingw64\bin\g++.exe",
+            r"C:\mingw64\bin\g++.exe",
+            r"C:\Program Files\LLVM\bin\clang++.exe",
+            r"C:\Program Files (x86)\LLVM\bin\clang++.exe",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Returns a deterministic `PATH` value that guarantees any detected C++ compiler directory
+/// (e.g. `C:\Program Files\LLVM\bin`) is visible to BYOK shell commands.
+pub fn augmented_tool_path_env() -> Option<std::ffi::OsString> {
+    let compiler = detect_cpp_compiler()?;
+    let bin_dir = compiler.parent()?;
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let already_present = std::env::split_paths(&current).any(|p| {
+        #[cfg(windows)]
+        {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(bin_dir.to_string_lossy().trim_end_matches(['\\', '/']))
+        }
+        #[cfg(not(windows))]
+        {
+            p == bin_dir
+        }
+    });
+    if already_present {
+        return None;
+    }
+    let mut paths = Vec::new();
+    paths.push(bin_dir.to_path_buf());
+    paths.extend(std::env::split_paths(&current));
+    std::env::join_paths(paths).ok()
 }
 
 /// Resolves `raw_path` and guarantees it stays strictly contained inside `project_root`.

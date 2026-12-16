@@ -28,6 +28,7 @@ pub struct TerminalManager {
 }
 
 struct TerminalInner {
+    root: PathBuf,
     cwd: PathBuf,
     running: bool,
     pid: Option<u32>,
@@ -40,14 +41,16 @@ struct TerminalInner {
 impl TerminalManager {
     pub fn new(workspace: PathBuf) -> Self {
         let shell = if cfg!(windows) { "pwsh / powershell" } else { "sh" };
+        let canonical_root = std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
         let welcome = TerminalLine {
             kind: "sys".into(),
-            text: format!("Nakroth Mobile Shell ({shell}) ready in {}", workspace.display()),
+            text: format!("Nakroth Mobile Shell ({shell}) ready in {}", canonical_root.display()),
             ts: now_hhmmss(),
         };
         Self {
             state: Arc::new(Mutex::new(TerminalInner {
-                cwd: workspace,
+                root: canonical_root.clone(),
+                cwd: canonical_root,
                 running: false,
                 pid: None,
                 active_child: None,
@@ -118,6 +121,17 @@ impl TerminalManager {
             };
             if next.is_dir() {
                 let canon = std::fs::canonicalize(&next).unwrap_or(next);
+                if !canon.starts_with(&g.root) {
+                    let root_disp = g.root.display().to_string();
+                    push_line(&mut g.lines, "cmd", &format!("> {cmd_str}"));
+                    push_line(
+                        &mut g.lines,
+                        "err",
+                        &format!("Blocked: target escapes workspace root ({root_disp})"),
+                    );
+                    g.last_exit_code = Some(1);
+                    return Ok(None);
+                }
                 g.cwd = canon.clone();
                 push_line(&mut g.lines, "cmd", &format!("> {cmd_str}"));
                 push_line(&mut g.lines, "sys", &format!("cwd → {}", canon.display()));

@@ -47,17 +47,34 @@ impl SecretBox {
 
     pub fn save_encrypted(&self, path: &Path) -> Result<()> {
         let plaintext = serde_json::to_vec(&self.entries)?;
-        let salt = b"nakroth-secretbox-v1-salt-abyssal";
-        let encrypted = xor_stream(&plaintext, salt);
-        let env = SecretEnvelope {
-            version: 1,
-            salt_hex: hex::encode(salt),
-            ciphertext_hex: hex::encode(encrypted),
+        #[cfg(windows)]
+        let env = {
+            let protected = dpapi_protect(&plaintext)?;
+            SecretEnvelope {
+                version: 2,
+                salt_hex: hex::encode(b"dpapi-current-user"),
+                ciphertext_hex: hex::encode(protected),
+            }
+        };
+        #[cfg(not(windows))]
+        let env = {
+            let salt = generate_ephemeral_salt();
+            let encrypted = xor_stream(&plaintext, &salt);
+            SecretEnvelope {
+                version: 1,
+                salt_hex: hex::encode(&salt),
+                ciphertext_hex: hex::encode(encrypted),
+            }
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(path, serde_json::to_vec(&env)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
@@ -67,16 +84,146 @@ impl SecretBox {
         }
         let raw = fs::read(path)?;
         let env: SecretEnvelope = serde_json::from_slice(&raw)?;
-        if env.version != 1 {
-            bail!("unsupported secretbox version {}", env.version);
-        }
-        let salt = hex::decode(&env.salt_hex)?;
-        let cipher = hex::decode(&env.ciphertext_hex)?;
-        let plaintext = xor_stream(&cipher, &salt);
+        let plaintext = match env.version {
+            #[cfg(windows)]
+            2 => {
+                let cipher = hex::decode(&env.ciphertext_hex)?;
+                dpapi_unprotect(&cipher)?
+            }
+            1 => {
+                let salt = hex::decode(&env.salt_hex)?;
+                let cipher = hex::decode(&env.ciphertext_hex)?;
+                xor_stream(&cipher, &salt)
+            }
+            other => bail!("unsupported secretbox version {other}"),
+        };
         let entries: HashMap<String, String> = serde_json::from_slice(&plaintext)?;
         Ok(Self { entries })
     }
 }
+
+#[cfg(not(windows))]
+fn generate_ephemeral_salt() -> [u8; 32] {
+    let mut h = Sha256::new();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(nanos.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    h.update(b"nakroth-secretbox-salt-v2");
+    h.finalize().into()
+}
+
+#[cfg(windows)]
+mod win_dpapi {
+    use anyhow::{bail, Result};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut input = plaintext.to_vec();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(input.len())?,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            bail!("Windows DPAPI CryptProtectData failed");
+        }
+        let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let result = slice.to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data.cast::<c_void>());
+        }
+        Ok(result)
+    }
+
+    pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut input = ciphertext.to_vec();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(input.len())?,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            bail!("Windows DPAPI CryptUnprotectData failed");
+        }
+        let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let result = slice.to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data.cast::<c_void>());
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+use win_dpapi::{dpapi_protect, dpapi_unprotect};
 
 fn xor_stream(data: &[u8], salt: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
@@ -100,4 +247,42 @@ fn xor_stream(data: &[u8], salt: &[u8]) -> Vec<u8> {
         block_idx += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secretbox_roundtrip_uses_dpapi_on_windows_and_reads_legacy_v1() {
+        let dir = std::env::temp_dir().join(format!("nakroth-sb-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("secrets.bin");
+
+        let mut sb = SecretBox::new();
+        sb.set("openai", "sk-test-secret-123");
+        sb.save_encrypted(&file).unwrap();
+
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("sk-test-secret-123"), "secret must never be stored in plaintext");
+        #[cfg(windows)]
+        assert!(raw.contains("\"version\":2"), "Windows SecretBox must encrypt with DPAPI v2");
+
+        let loaded = SecretBox::load_encrypted(&file).unwrap();
+        assert_eq!(loaded.get("openai"), Some("sk-test-secret-123"));
+
+        // Verify backward compatibility with legacy v1 files
+        let legacy_plain = serde_json::to_vec(&sb.entries).unwrap();
+        let legacy_salt = b"nakroth-secretbox-v1-salt-abyssal";
+        let legacy_env = SecretEnvelope {
+            version: 1,
+            salt_hex: hex::encode(legacy_salt),
+            ciphertext_hex: hex::encode(xor_stream(&legacy_plain, legacy_salt)),
+        };
+        fs::write(&file, serde_json::to_vec(&legacy_env).unwrap()).unwrap();
+        let loaded_v1 = SecretBox::load_encrypted(&file).unwrap();
+        assert_eq!(loaded_v1.get("openai"), Some("sk-test-secret-123"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

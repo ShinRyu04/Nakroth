@@ -942,7 +942,7 @@ pub fn sync_models_for_provider(provider: &AgentProviderKind) -> Vec<SyncedModel
                 }
                 // 3. Minimal fallback only if cache was unavailable / empty
                 if !had_cache {
-                    for m in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.3-codex", "o3", "o4-mini"] {
+                    for m in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.3-codex", "o3", "o4-mini"] {
                         push_unique(
                             m.to_string(),
                             m.to_string(),
@@ -2685,11 +2685,7 @@ pub fn fetch_provider_models_with_context(
         urls.push(format!("{origin}/v1/models"));
     } else if is_gemini {
         let sep = if clean_base.ends_with("/models") { "" } else { "/models" };
-        if key.is_empty() {
-            urls.push(format!("{clean_base}{sep}"));
-        } else {
-            urls.push(format!("{clean_base}{sep}?key={key}"));
-        }
+        urls.push(format!("{clean_base}{sep}"));
     } else if clean_base.ends_with("/models") {
         urls.push(clean_base.to_string());
     } else if clean_base.ends_with("/v1")
@@ -2714,21 +2710,27 @@ pub fn fetch_provider_models_with_context(
     let mut last_err = String::from("No models endpoint responded");
 
     for url in urls {
-        let mut cmd = std::process::Command::new(curl_bin);
-        cmd.args(["-sS", "--max-time", "12", "-H", "Accept: application/json"]);
-        if !key.is_empty() {
+        let mut cfg_lines = String::from("header = \"Accept: application/json\"\n");
+        let safe_key = key.replace(['\r', '\n', '"', '\\'], "");
+        if !safe_key.is_empty() {
             if is_anthropic {
-                cmd.args(["-H", &format!("x-api-key: {key}")]);
-                cmd.args(["-H", "anthropic-version: 2023-06-01"]);
-                cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
-            } else if !is_gemini {
-                cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+                cfg_lines.push_str(&format!("header = \"x-api-key: {safe_key}\"\n"));
+                cfg_lines.push_str("header = \"anthropic-version: 2023-06-01\"\n");
+                cfg_lines.push_str(&format!("header = \"Authorization: Bearer {safe_key}\"\n"));
+            } else if is_gemini {
+                cfg_lines.push_str(&format!("header = \"x-goog-api-key: {safe_key}\"\n"));
+            } else {
+                cfg_lines.push_str(&format!("header = \"Authorization: Bearer {safe_key}\"\n"));
             }
         }
         if url.contains("openrouter.ai") {
-            cmd.args(["-H", "HTTP-Referer: https://nakroth.local"]);
+            cfg_lines.push_str("header = \"HTTP-Referer: https://nakroth.local\"\n");
         }
-        cmd.arg(&url);
+        let mut cmd = std::process::Command::new(curl_bin);
+        cmd.args(["-sS", "--max-time", "12", "-K", "-", &url])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
 
         #[cfg(windows)]
         {
@@ -2736,7 +2738,15 @@ pub fn fetch_provider_models_with_context(
             cmd.creation_flags(0x0800_0000);
         }
 
-        match cmd.output() {
+        let spawn_out = cmd.spawn().and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(cfg_lines.as_bytes());
+            }
+            child.wait_with_output()
+        });
+
+        match spawn_out {
             Ok(out) => {
                 let body = String::from_utf8_lossy(&out.stdout).to_string();
                 let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();

@@ -314,4 +314,75 @@ mod tests {
             .count();
         assert_eq!(think_count, 1, "must keep exactly one Thinking card per turn");
     }
+
+    #[test]
+    fn turn_completed_never_fabricates_success_and_scopes_tool_ids_per_turn() {
+        use acp_client::{AcpStreamEvent, AgentActivityState};
+        let mut thread = chat::AgentThread::new("th-codex", "Codex Turn", "Nakroth");
+        let mut anim = MascotAnimator::default();
+
+        thread.push_user_message("turn 1");
+        thread.apply_event(
+            AcpStreamEvent::ToolCallStarted {
+                call_id: "item_0".into(),
+                tool_name: "Bash".into(),
+                title: "Bash · echo 1".into(),
+                raw_input: serde_json::Value::Null,
+                target_path: None,
+            },
+            &mut anim,
+        );
+        thread.apply_event(
+            AcpStreamEvent::ToolCallCompleted {
+                call_id: "item_0".into(),
+                is_error: false,
+                summary: "ok 1".into(),
+                full_output: "1".into(),
+                diff_hunks: None,
+            },
+            &mut anim,
+        );
+        thread.apply_event(
+            AcpStreamEvent::TurnCompleted {
+                stop_reason: "end_turn".into(),
+                total_duration_ms: 10,
+            },
+            &mut anim,
+        );
+
+        thread.push_user_message("turn 2");
+        thread.apply_event(
+            AcpStreamEvent::ToolCallStarted {
+                call_id: "item_0".into(),
+                tool_name: "Bash".into(),
+                title: "Bash · g++ main.cpp".into(),
+                raw_input: serde_json::Value::Null,
+                target_path: None,
+            },
+            &mut anim,
+        );
+        thread.apply_event(
+            AcpStreamEvent::TurnCompleted {
+                stop_reason: "error".into(),
+                total_duration_ms: 20,
+            },
+            &mut anim,
+        );
+
+        let cards: Vec<_> = thread
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                chat::TranscriptBlock::ToolCard { title, is_error, summary, .. } => {
+                    Some((title.clone(), *is_error, summary.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 2, "reused call_id across turns must not overwrite previous card");
+        assert_eq!(cards[0], ("Bash · echo 1".into(), false, "ok 1".into()));
+        assert!(cards[1].1, "unfinished tool card on TurnCompleted must be marked as error");
+        assert_ne!(cards[1].2, "Completed");
+        assert_eq!(anim.state, AgentActivityState::ErrorWarning);
+    }
 }

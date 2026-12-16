@@ -429,7 +429,9 @@ fn extra_cli_search_dirs() -> Vec<PathBuf> {
 
 pub fn probe_cli_readiness(binary_name: &str) -> ReadinessStatus {
     let exts: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat", ".ps1", ""]
+        // Prefer native `.exe`, then `.ps1` over `.cmd`/`.bat` so npm shims avoid `cmd.exe /C`
+        // newline truncation, metacharacter injection, and the 8191-char argument limit.
+        &[".exe", ".ps1", ".cmd", ".bat", ""]
     } else {
         &[""]
     };
@@ -1535,11 +1537,20 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 });
             }
         }
-        "item.started" | "item.completed" => {
+        "item.started" | "item.updated" | "item.completed" => {
             if let Some(item) = val.get("item") {
                 let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let iid = item.get("id").and_then(|v| v.as_str()).unwrap_or("i0").to_string();
                 let done = kind == "item.completed";
+                let item_status = item
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let status_failed = matches!(
+                    item_status.as_str(),
+                    "failed" | "error" | "cancelled" | "canceled" | "declined" | "interrupted" | "rejected"
+                );
                 match itype {
                     "reasoning" => {
                         let txt = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1579,8 +1590,12 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                             let patch = item.get("diff").and_then(|v| v.as_str()).unwrap_or("");
                             events.push(AcpStreamEvent::ToolCallCompleted {
                                 call_id: iid,
-                                is_error: false,
-                                summary: "Files changed".into(),
+                                is_error: status_failed,
+                                summary: if status_failed {
+                                    format!("Edit failed ({})", if item_status.is_empty() { "error" } else { &item_status })
+                                } else {
+                                    "Files changed".into()
+                                },
                                 diff_hunks: tool_diff_from_output(patch),
                                 full_output: patch.to_string(),
                             });
@@ -1606,15 +1621,187 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            let code = item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let exit_code = item.get("exit_code").and_then(|v| v.as_i64());
+                            let is_error = status_failed
+                                || match exit_code {
+                                    Some(c) => c != 0,
+                                    None => !matches!(item_status.as_str(), "completed" | "succeeded" | "ok"),
+                                };
+                            let summary = if out.trim().is_empty() && is_error {
+                                match exit_code {
+                                    Some(c) => format!("Command failed (exit {c})"),
+                                    None if !item_status.is_empty() => format!("Command {item_status}"),
+                                    None => "Command failed (missing exit code)".to_string(),
+                                }
+                            } else {
+                                summarize_tool_output(&out, is_error)
+                            };
                             events.push(AcpStreamEvent::ToolCallCompleted {
                                 call_id: iid,
-                                is_error: code != 0,
-                                summary: summarize_tool_output(&out, code != 0),
+                                is_error,
+                                summary,
                                 diff_hunks: tool_diff_from_output(&out),
                                 full_output: out,
                             });
                         }
+                    }
+                    "mcp_tool_call" => {
+                        let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("mcp");
+                        let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("call");
+                        let raw_input = item
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        let tool_name = format!("{server}:{tool}");
+                        if !done {
+                            events.push(AcpStreamEvent::ToolCallStarted {
+                                call_id: iid,
+                                tool_name: tool_name.clone(),
+                                title: format!("MCP · {tool_name}"),
+                                raw_input,
+                                target_path: None,
+                            });
+                        } else {
+                            let err_txt = item
+                                .get("error")
+                                .and_then(|e| {
+                                    e.get("message")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .or_else(|| e.as_str().map(str::to_string))
+                                        .or_else(|| if e.is_null() { None } else { Some(e.to_string()) })
+                                });
+                            let is_error = status_failed || err_txt.is_some();
+                            let full_output = err_txt
+                                .unwrap_or_else(|| extract_tool_result_text(item.get("result")));
+                            events.push(AcpStreamEvent::ToolCallCompleted {
+                                call_id: iid,
+                                is_error,
+                                summary: summarize_tool_output(&full_output, is_error),
+                                diff_hunks: None,
+                                full_output,
+                            });
+                        }
+                    }
+                    "web_search" => {
+                        let query = item
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !done {
+                            events.push(AcpStreamEvent::ToolCallStarted {
+                                call_id: iid,
+                                tool_name: "WebSearch".to_string(),
+                                title: format!("WebSearch · {}", query.chars().take(72).collect::<String>()),
+                                raw_input: serde_json::json!({ "query": query }),
+                                target_path: None,
+                            });
+                        } else {
+                            let full_output = extract_tool_result_text(item.get("result"));
+                            events.push(AcpStreamEvent::ToolCallCompleted {
+                                call_id: iid,
+                                is_error: status_failed,
+                                summary: if full_output.is_empty() {
+                                    format!("Searched: {}", query.chars().take(60).collect::<String>())
+                                } else {
+                                    summarize_tool_output(&full_output, status_failed)
+                                },
+                                diff_hunks: None,
+                                full_output,
+                            });
+                        }
+                    }
+                    "todo_list" => {
+                        if let Some(arr) = item.get("items").and_then(|v| v.as_array()) {
+                            let items: Vec<AgentTodoItem> = arr
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, it)| {
+                                    let content = it
+                                        .get("text")
+                                        .or_else(|| it.get("content"))
+                                        .and_then(|v| v.as_str())?
+                                        .trim()
+                                        .to_string();
+                                    if content.is_empty() {
+                                        return None;
+                                    }
+                                    let status = if let Some(done_flag) = it.get("completed").and_then(|v| v.as_bool()) {
+                                        if done_flag { "completed" } else { "pending" }.to_string()
+                                    } else {
+                                        it.get("status")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("pending")
+                                            .to_string()
+                                    };
+                                    let id = it
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("codex-todo-{}", idx + 1));
+                                    Some(AgentTodoItem { id, content, status })
+                                })
+                                .collect();
+                            if !items.is_empty() {
+                                events.push(AcpStreamEvent::TodoListUpdated { items });
+                            }
+                        }
+                    }
+                    "function_call" | "custom_tool_call" | "tool_call" | "collab_tool_call" => {
+                        let tool_name = item
+                            .get("name")
+                            .or_else(|| item.get("tool"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(itype)
+                            .to_string();
+                        let raw_input = item
+                            .get("arguments")
+                            .or_else(|| item.get("input"))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        if !done {
+                            let (title, target_path) = format_smart_tool_title(&tool_name, &raw_input);
+                            events.push(AcpStreamEvent::ToolCallStarted {
+                                call_id: iid,
+                                tool_name,
+                                title,
+                                raw_input,
+                                target_path,
+                            });
+                        } else {
+                            let err_txt = item
+                                .get("error")
+                                .and_then(|e| {
+                                    e.get("message")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .or_else(|| e.as_str().map(str::to_string))
+                                        .or_else(|| if e.is_null() { None } else { Some(e.to_string()) })
+                                });
+                            let is_error = status_failed || err_txt.is_some();
+                            let full_output = err_txt.unwrap_or_else(|| {
+                                extract_tool_result_text(item.get("output").or_else(|| item.get("result")))
+                            });
+                            events.push(AcpStreamEvent::ToolCallCompleted {
+                                call_id: iid,
+                                is_error,
+                                summary: summarize_tool_output(&full_output, is_error),
+                                diff_hunks: None,
+                                full_output,
+                            });
+                        }
+                    }
+                    "error" => {
+                        let msg = item
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Codex item error")
+                            .to_string();
+                        events.push(AcpStreamEvent::Error {
+                            code: "codex_item_error".into(),
+                            message: msg,
+                        });
                     }
                     "agent_message" if done => {
                         let txt = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1628,6 +1815,23 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                     _ => {}
                 }
             }
+        }
+        "turn.failed" => {
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Codex turn failed")
+                .to_string();
+            events.push(AcpStreamEvent::Error {
+                code: "codex_turn_failed".into(),
+                message: msg,
+            });
+            events.push(AcpStreamEvent::ActivityStateChanged(AgentActivityState::ErrorWarning));
+            events.push(AcpStreamEvent::TurnCompleted {
+                stop_reason: "error".into(),
+                total_duration_ms: 0,
+            });
         }
         "tool_use" | "tool_call_started" | "tool_execution_start" => {
             let call_id = val
@@ -2052,7 +2256,7 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 }
             }
         }
-        "error" | "turn.failed" => {
+        "error" => {
             let msg = val
                 .get("error")
                 .and_then(|e| {
@@ -2109,14 +2313,28 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                     cwd: PathBuf::new(),
                 });
             }
-            events.push(AcpStreamEvent::ActivityStateChanged(AgentActivityState::Celebrating));
+            let stop_reason = val
+                .get("stop_reason")
+                .or_else(|| val.get("subtype"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("end_turn")
+                .to_string();
+            let is_err_result = val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+                || matches!(
+                    stop_reason.to_ascii_lowercase().as_str(),
+                    "error" | "failed" | "cancelled" | "canceled" | "error_during_execution"
+                );
+            events.push(AcpStreamEvent::ActivityStateChanged(if is_err_result {
+                AgentActivityState::ErrorWarning
+            } else {
+                AgentActivityState::Celebrating
+            }));
             events.push(AcpStreamEvent::TurnCompleted {
-                stop_reason: val
-                    .get("stop_reason")
-                    .or_else(|| val.get("subtype"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("end_turn")
-                    .to_string(),
+                stop_reason: if is_err_result && stop_reason == "end_turn" {
+                    "error".into()
+                } else {
+                    stop_reason
+                },
                 total_duration_ms: val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0),
             });
         }
@@ -2353,5 +2571,24 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn parses_codex_mcp_failed_command_and_turn_failed() {
+        let lines = [
+            r#"{"type":"item.started","item":{"id":"m1","type":"mcp_tool_call","server":"fs","tool":"read","arguments":{"path":"a.cpp"},"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"fs","tool":"read","status":"failed","error":{"message":"permission denied"}}}"#,
+            r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"g++ a.cpp","aggregated_output":"","status":"failed"}}"#,
+            r#"{"type":"turn.failed","error":{"message":"Tool execution failed on gpt-6.3-astra"}}"#,
+        ];
+        let mut all = Vec::new();
+        for l in lines {
+            all.extend(parse_acp_jsonl_line(l));
+        }
+        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::ToolCallStarted { call_id, tool_name, .. } if call_id == "m1" && tool_name == "fs:read")));
+        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::ToolCallCompleted { call_id, is_error: true, full_output, .. } if call_id == "m1" && full_output.contains("permission denied"))));
+        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::ToolCallCompleted { call_id, is_error: true, .. } if call_id == "c1")));
+        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::Error { code, message } if code == "codex_turn_failed" && message.contains("gpt-6.3-astra"))));
+        assert!(all.iter().any(|e| matches!(e, AcpStreamEvent::TurnCompleted { stop_reason, .. } if stop_reason == "error")));
     }
 }

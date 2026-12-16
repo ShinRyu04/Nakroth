@@ -518,14 +518,18 @@ impl AgentThread {
                     }
                 }
                 for b in self.blocks.iter_mut().rev() {
+                    if matches!(b, TranscriptBlock::UserBubble { .. }) {
+                        break;
+                    }
                     if let TranscriptBlock::ToolCard {
                         call_id: existing_id,
                         title: existing_title,
                         target_path: existing_path,
+                        completed,
                         ..
                     } = b
                     {
-                        if *existing_id == call_id {
+                        if *existing_id == call_id && !*completed {
                             if title.len() > existing_title.len() {
                                 *existing_title = title;
                             }
@@ -558,6 +562,9 @@ impl AgentThread {
             } => {
                 let mut found = false;
                 for b in self.blocks.iter_mut().rev() {
+                    if matches!(b, TranscriptBlock::UserBubble { .. }) {
+                        break;
+                    }
                     if let TranscriptBlock::ToolCard {
                         call_id: cid,
                         completed,
@@ -654,13 +661,21 @@ impl AgentThread {
                     self.blocks.push(TranscriptBlock::TodoProgress { items });
                 }
             }
-            AcpStreamEvent::TurnCompleted { .. } => {
+            AcpStreamEvent::TurnCompleted { stop_reason, .. } => {
                 let elapsed_think = self
                     .thinking_started_at
                     .take()
                     .map(|st| (st.elapsed().as_millis() as u64).max(100));
+                let sr = stop_reason.to_ascii_lowercase();
+                let is_err_stop = sr.contains("error")
+                    || sr.contains("fail")
+                    || sr.contains("cancel")
+                    || sr.contains("abort")
+                    || sr.contains("timeout")
+                    || sr == "max_steps";
                 for b in self.blocks.iter_mut().rev() {
                     match b {
+                        TranscriptBlock::UserBubble { .. } => break,
                         TranscriptBlock::Thinking {
                             is_complete,
                             duration_ms,
@@ -674,17 +689,29 @@ impl AgentThread {
                             }
                         }
                         TranscriptBlock::ToolCard {
-                            completed, summary, ..
+                            completed,
+                            is_error,
+                            summary,
+                            ..
                         } if !*completed => {
                             *completed = true;
+                            *is_error = true;
                             if summary == "Running..." {
-                                *summary = "Completed".into();
+                                *summary = if is_err_stop {
+                                    "Interrupted (turn failed)".into()
+                                } else {
+                                    "Incomplete (no tool result)".into()
+                                };
                             }
                         }
                         _ => {}
                     }
                 }
-                animator.set_state(AgentActivityState::Celebrating);
+                if is_err_stop {
+                    animator.set_state(AgentActivityState::ErrorWarning);
+                } else {
+                    animator.set_state(AgentActivityState::Celebrating);
+                }
             }
             AcpStreamEvent::Error { code, message } => {
                 animator.set_state(AgentActivityState::ErrorWarning);

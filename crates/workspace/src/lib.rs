@@ -6738,27 +6738,33 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         // 1d. Silent-Hang Watchdog: ONLY checks the worker owning the active turn (`active_worker_slot`)
-        // so an unrelated idle warm worker from another provider NEVER aborts a brand-new turn!
+        // AND requires the current turn itself to have elapsed >180s (so a freshly started turn on a
+        // warm worker that sat idle earlier never gets aborted on tick 1!).
         if self.mascot_agent_running && self.pending_permissions.is_empty() {
             const MAX_SILENT_IDLE_MS: u64 = 180_000;
-            let hung = match self.active_worker_slot {
-                1 => self
-                    .persistent_claude_worker
-                    .as_ref()
-                    .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
-                    .unwrap_or(false),
-                2 => self
-                    .persistent_agy_worker
-                    .as_ref()
-                    .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
-                    .unwrap_or(false),
-                3 => self
-                    .persistent_protocol_worker
-                    .as_ref()
-                    .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
-                    .unwrap_or(false),
-                _ => false,
-            };
+            let turn_elapsed_ms = self
+                .ai_turn_started_at
+                .map(|st| st.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let hung = turn_elapsed_ms > MAX_SILENT_IDLE_MS
+                && match self.active_worker_slot {
+                    1 => self
+                        .persistent_claude_worker
+                        .as_ref()
+                        .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
+                        .unwrap_or(false),
+                    2 => self
+                        .persistent_agy_worker
+                        .as_ref()
+                        .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
+                        .unwrap_or(false),
+                    3 => self
+                        .persistent_protocol_worker
+                        .as_ref()
+                        .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
+                        .unwrap_or(false),
+                    _ => false,
+                };
             if hung {
                 let slot = self.active_worker_slot;
                 let (target_chat, target_tid) = match slot {
@@ -8883,6 +8889,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         None
                     };
                 self.prewarm_in_flight = true;
+                let bg_disabled_mcp = self.settings.disabled_mcp_servers.clone();
                 let bg = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {
                     let res = bg
@@ -8899,6 +8906,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                                 &effort_now,
                                 conn_ref,
                                 disable_claudeai_connectors,
+                                &bg_disabled_mcp,
                             )
                         })
                         .await;
@@ -11529,14 +11537,29 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn launch_real_fleet_worker(&mut self, task_id: String, prompt: String) {
         let bin = match acp_client::sync::agent_key_for_provider(&self.active_thread.provider) {
-            "agy" => "agy",
-            "omp" => "omp",
-            "pi" => "pi",
-            "codex" => "codex",
-            "opencode" => "opencode",
-            "gemini" => "gemini",
-            "gh" => "gh",
-            _ => "claude",
+            "claude" => Some("claude"),
+            "agy" => Some("agy"),
+            "omp" => Some("omp"),
+            "pi" => Some("pi"),
+            "codex" => Some("codex"),
+            "opencode" => Some("opencode"),
+            "gemini" => Some("gemini"),
+            "gh" => Some("gh"),
+            "cursor-agent" | "cursor" => Some("cursor-agent"),
+            _ => None,
+        };
+        let Some(bin) = bin else {
+            let msg = format!(
+                "Provider `{:?}` is not supported for CLI Fleet execution — switch to a supported CLI agent",
+                self.active_thread.provider
+            );
+            self.record_fleet_event(&task_id, &msg);
+            self.settings_status_toast = msg.clone();
+            if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
+                t.status = fleet_core::WorkerStatus::Waiting;
+                t.last_output_preview = msg;
+            }
+            return;
         };
         if let Some(bin_path) = persistent_agent::resolve_cli_path_cached(bin) {
             self.fleet_worker_runner.spawn_cli_worker(
@@ -12166,23 +12189,54 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let Some(idx) = pos else {
             return;
         };
-        let prompt = self.pending_permissions.remove(idx);
-        match &prompt.protocol {
+        let prompt = self.pending_permissions[idx].clone();
+        let send_res = match &prompt.protocol {
             persistent_agent::PermissionProtocol::ClaudeControl => {
                 if let Some(w) = &mut self.persistent_claude_worker {
-                    let _ = w.respond_permission(&prompt.request_id, allow);
+                    w.respond_permission(&prompt.request_id, allow)
+                } else {
+                    Err(anyhow::anyhow!("Claude worker is not running"))
                 }
             }
             persistent_agent::PermissionProtocol::AgyAcpJsonRpc => {
                 if let Some(w) = &mut self.persistent_agy_worker {
-                    let _ = w.respond_permission(&prompt.request_id, allow);
+                    w.respond_permission(&prompt.request_id, allow)
+                } else {
+                    Err(anyhow::anyhow!("Antigravity worker is not running"))
                 }
             }
             persistent_agent::PermissionProtocol::AcpJsonRpc
             | persistent_agent::PermissionProtocol::OmpConfirm
             | persistent_agent::PermissionProtocol::OmpSelect { .. } => {
                 if let Some(w) = &mut self.persistent_protocol_worker {
-                    let _ = w.respond_permission(&prompt.request_id, allow, &prompt.protocol);
+                    w.respond_permission(&prompt.request_id, allow, &prompt.protocol)
+                } else {
+                    Err(anyhow::anyhow!("Protocol worker is not running"))
+                }
+            }
+        };
+        match send_res {
+            Ok(()) => {
+                self.pending_permissions.remove(idx);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Failed to send permission response for `{}`: {err}",
+                    prompt.tool_name
+                );
+                self.output_channels.push("Agent Permission", msg.clone());
+                self.settings_status_toast = msg;
+                let worker_missing = match &prompt.protocol {
+                    persistent_agent::PermissionProtocol::ClaudeControl => {
+                        self.persistent_claude_worker.is_none()
+                    }
+                    persistent_agent::PermissionProtocol::AgyAcpJsonRpc => {
+                        self.persistent_agy_worker.is_none()
+                    }
+                    _ => self.persistent_protocol_worker.is_none(),
+                };
+                if worker_missing {
+                    self.pending_permissions.remove(idx);
                 }
             }
         }
@@ -14276,6 +14330,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let conn_bg = active_conn_env.clone();
                         let prompt_bg = prompt_text.clone();
                         let tid_bg = cur_thread_id.clone();
+                        let disabled_mcp_bg = self.settings.disabled_mcp_servers.clone();
                         cx.spawn(async move |this, cx| {
                             let spawn_res = bg
                                 .spawn(async move {
@@ -14291,6 +14346,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         &eff_bg,
                                         conn_ref,
                                         disable_claudeai_connectors,
+                                        &disabled_mcp_bg,
                                     )?;
                                     worker.send_user_message(&prompt_bg)?;
                                     Ok::<_, anyhow::Error>(worker)
@@ -14543,6 +14599,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let conn_bg = active_conn_env.clone();
                         let prompt_bg = prompt_text.clone();
                         let tid_bg = cur_thread_id.clone();
+                        let disabled_mcp_bg = self.settings.disabled_mcp_servers.clone();
                         cx.spawn(async move |this, cx| {
                             let spawn_res = bg
                                 .spawn(async move {
@@ -14550,6 +14607,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         protocol, bin_bg, cwd_bg, model_bg, resume_bg,
                                     )
                                     .with_options(Some(eff_bg), autopilot)
+                                    .with_disabled_mcp_servers(disabled_mcp_bg)
                                     .with_connection_env(conn_bg);
                                     worker.send_turn(&prompt_bg)?;
                                     Ok::<_, anyhow::Error>(worker)
@@ -14597,7 +14655,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         return;
                     }
                     self.ai_active_tool_hint = "Thinking...".into();
+                    let disabled_mcp_now = self.settings.disabled_mcp_servers.clone();
                     if let Some(worker) = &mut self.persistent_protocol_worker {
+                        worker.update_options(Some(effort_now.clone()), autopilot);
+                        worker.set_disabled_mcp_servers(disabled_mcp_now);
+                        if protocol == persistent_agent::PersistentCliProtocol::OmpPiRpc {
+                            let _ = worker.set_thinking_level_live(&effort_now);
+                        }
                         self.persistent_protocol_in_chat = in_chat;
                         self.persistent_protocol_target_thread = cur_thread_id.clone();
                         self.active_worker_slot = 3;
@@ -14613,6 +14677,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                 let cancel_pid_ref = self.ai_cancel_pid.clone();
                 let cancel_flag_ref = self.ai_cancel_flag.clone();
+                let disabled_mcp_fallback = self.settings.disabled_mcp_servers.clone();
                 let (tx, rx) = std::sync::mpsc::channel::<Result<AcpStreamEvent, String>>();
                 let bg_prompt = prompt_text.clone();
                 let bg_bin = bin_name.clone();
@@ -14623,6 +14688,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     let mut args: Vec<String> = Vec::new();
                     let mut is_stream_json = false;
                     let codex_stdin_prompt = (bg_bin == "codex").then(|| bg_prompt.clone());
+                    if !disabled_mcp_fallback.is_empty() {
+                        cmd.env("NAKROTH_DISABLED_MCP_SERVERS", disabled_mcp_fallback.join(","));
+                    }
                     match bg_bin.as_str() {
                         "claude" => {
                             is_stream_json = true;
@@ -14643,6 +14711,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 args.push(perm_cli_val.clone());
                                 if perm_cli_val == "bypassPermissions" {
                                     args.push("--allow-dangerously-skip-permissions".into());
+                                }
+                            }
+                            for srv in &disabled_mcp_fallback {
+                                let clean = srv.trim();
+                                if !clean.is_empty() {
+                                    args.push("--disallowedTools".into());
+                                    args.push(format!("mcp__{clean}__*"));
                                 }
                             }
                             cmd.env("MCP_CONNECTION_NONBLOCKING", "1");
@@ -14682,6 +14757,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             is_stream_json = true;
                             args.push("exec".into());
                             args.push("--json".into());
+                            args.push("--skip-git-repo-check".into());
                             if let Some(sid) = &resume_sid {
                                 args.push("resume".into());
                                 args.push(sid.clone());
@@ -14700,6 +14776,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     "model_reasoning_effort=\"{}\"",
                                     effort_now.to_ascii_lowercase()
                                 ));
+                            }
+                            for srv in &disabled_mcp_fallback {
+                                let safe: String = srv
+                                    .trim()
+                                    .chars()
+                                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                                    .collect();
+                                if !safe.is_empty() {
+                                    args.push("-c".into());
+                                    args.push(format!("mcp_servers.{safe}.enabled=false"));
+                                }
                             }
                             args.push("-".into());
                         }
@@ -14840,7 +14927,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             args.push(bg_prompt);
                         }
                         "gh" => {
-                            args.push("copilot".into());
+                            let stem = bin_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if stem != "copilot" {
+                                args.push("copilot".into());
+                            }
                             args.push("suggest".into());
                             args.push("-t".into());
                             args.push("shell".into());
@@ -15128,22 +15222,330 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             }
         }
 
-        // Real Saved BYOK Connection HTTP Execution (supports OpenAI Chat Completions,
-        // OpenAI Responses API, Anthropic Messages, and Google Gemini + Thinking/Reasoning!)
-        if let AgentProviderKind::NativeCustomOpenAiCompatible { base_url: conn_id } = &cur_provider {
-            if let Some(conn) = self
+        // Custom ACP/CLI command execution
+        if let AgentProviderKind::CustomAcpCommand { name, command, args } = &cur_provider {
+            if !command.trim().is_empty() {
+                let bg_name = name.clone();
+                let bg_command = command.clone();
+                let bg_args = args.clone();
+                let bg_prompt = composed_prompt.clone();
+                let bg_cwd = chat_isolated_cwd
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&self.project_path));
+                let bg_disabled_mcp = self.settings.disabled_mcp_servers.clone();
+                let cancel_pid_ref = self.ai_cancel_pid.clone();
+                let cancel_flag_ref = self.ai_cancel_flag.clone();
+                cancel_flag_ref.store(false, std::sync::atomic::Ordering::SeqCst);
+                self.active_worker_slot = 0;
+                self.mascot_agent_running = true;
+                self.ai_turn_started_at = Some(std::time::Instant::now());
+                self.mascot_animator.set_state(AgentActivityState::Thinking);
+                self.sync_current_thread_to_pool();
+
+                let (tx, rx) = std::sync::mpsc::channel::<Result<AcpStreamEvent, String>>();
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader, Read, Write};
+                    use std::process::Stdio;
+                    let mut cmd = persistent_agent::build_cli_command(Path::new(&bg_command));
+                    cmd.args(&bg_args)
+                        .current_dir(&bg_cwd)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    if !bg_disabled_mcp.is_empty() {
+                        cmd.env("NAKROTH_DISABLED_MCP_SERVERS", bg_disabled_mcp.join(","));
+                    }
+                    let mut had_err = false;
+                    match cmd.spawn() {
+                        Ok(mut child) => {
+                            cancel_pid_ref.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(bg_prompt.as_bytes());
+                                let _ = stdin.write_all(b"\n");
+                            }
+                            let mut emitted_any = false;
+                            if let Some(stdout) = child.stdout.take() {
+                                for line_res in BufReader::new(stdout).lines() {
+                                    if cancel_flag_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                                        let _ = child.kill();
+                                        break;
+                                    }
+                                    let Ok(line) = line_res else { break };
+                                    if line.trim().is_empty() {
+                                        continue;
+                                    }
+                                    let parsed = acp_client::parse_acp_jsonl_line(line.trim());
+                                    if !parsed.is_empty() {
+                                        for ev in parsed {
+                                            if matches!(ev, AcpStreamEvent::Error { .. }) {
+                                                had_err = true;
+                                            }
+                                            emitted_any = true;
+                                            let _ = tx.send(Ok(ev));
+                                        }
+                                    } else {
+                                        emitted_any = true;
+                                        let _ = tx.send(Ok(AcpStreamEvent::ActivityStateChanged(
+                                            AgentActivityState::Typing,
+                                        )));
+                                        let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                            message_id: format!("custom-acp-{bg_name}"),
+                                            text_delta: format!("{line}\n"),
+                                        }));
+                                    }
+                                }
+                            }
+                            let mut stderr_str = String::new();
+                            if let Some(mut se) = child.stderr.take() {
+                                let _ = se.read_to_string(&mut stderr_str);
+                            }
+                            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                            cancel_pid_ref.store(0, std::sync::atomic::Ordering::SeqCst);
+                            if !ok && !cancel_flag_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                                had_err = true;
+                                let msg = stderr_str.trim();
+                                let detail = if msg.is_empty() {
+                                    format!("Custom agent `{bg_name}` exited with non-zero status.")
+                                } else {
+                                    format!("Custom agent `{bg_name}` failed: {msg}")
+                                };
+                                let _ = tx.send(Err(detail));
+                            } else if !emitted_any && !stderr_str.trim().is_empty() {
+                                let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                    message_id: format!("custom-acp-{bg_name}"),
+                                    text_delta: stderr_str.trim().to_string(),
+                                }));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            let _ = tx.send(Err(format!(
+                                "Failed to spawn custom agent `{bg_name}` (`{bg_command}`): {e}"
+                            )));
+                        }
+                    }
+                    let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {
+                        stop_reason: if had_err { "error" } else { "end_turn" }.into(),
+                        total_duration_ms: 0,
+                    }));
+                });
+
+                let target_tid = self.current_thread().id.clone();
+                cx.spawn(async move |this, cx| {
+                    let mut finished = false;
+                    let mut had_error = false;
+                    while !finished {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(45))
+                            .await;
+                        let mut batch = Vec::new();
+                        loop {
+                            match rx.try_recv() {
+                                Ok(item) => batch.push(item),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if batch.is_empty() && !finished {
+                            continue;
+                        }
+                        let alive = this.update(cx, |ws, cx| {
+                            for item in batch {
+                                match item {
+                                    Ok(ev) => {
+                                        if matches!(ev, AcpStreamEvent::Error { .. }) {
+                                            had_error = true;
+                                        }
+                                        if let AcpStreamEvent::TurnCompleted { ref stop_reason, .. } = ev {
+                                            let r = stop_reason.to_ascii_lowercase();
+                                            if r.contains("error") || r.contains("fail") {
+                                                had_error = true;
+                                            }
+                                            finished = true;
+                                        }
+                                        ws.apply_event_to_target(in_chat, &target_tid, ev);
+                                    }
+                                    Err(err_msg) => {
+                                        had_error = true;
+                                        ws.settings_status_toast = format!("Agent error: {err_msg}");
+                                        ws.apply_event_to_target(
+                                            in_chat,
+                                            &target_tid,
+                                            AcpStreamEvent::Error {
+                                                code: "custom-acp".into(),
+                                                message: err_msg,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            if ws.transcript_auto_follow {
+                                ws.transcript_scroll_handle.scroll_to_bottom();
+                            }
+                            if finished {
+                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
+                                ws.mascot_agent_running = false;
+                                ws.ai_turn_started_at = None;
+                                ws.notify_ai_turn_result(
+                                    had_error,
+                                    &target_tid,
+                                    if had_error {
+                                        "Custom agent failed"
+                                    } else {
+                                        "Response completed"
+                                    },
+                                );
+                            } else {
+                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
+                            }
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                return;
+            }
+        }
+
+        // Real Saved BYOK & Native HTTP Connection Execution (supports OpenAI Chat Completions,
+        // OpenAI Responses API, Anthropic Messages, Google Gemini, DeepSeek, and Ollama Local!)
+        let resolved_http_target: Option<(settings_core::SavedApiConnection, String)> = match &cur_provider {
+            AgentProviderKind::NativeCustomOpenAiCompatible { base_url: conn_id } => self
                 .settings
                 .saved_connections
                 .iter()
                 .find(|c| &c.id == conn_id)
                 .cloned()
-            {
-                let api_key = self
-                    .secret_box
-                    .get(&conn.id)
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let raw_model = self
+                .map(|c| {
+                    let k = self
+                        .secret_box
+                        .get(&c.id)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    (c, k)
+                }),
+            AgentProviderKind::NativeOllamaLocal => {
+                if let Some(c) = self.settings.saved_connections.iter().find(|c| {
+                    c.template_id.to_ascii_lowercase().contains("ollama")
+                        || c.base_url.contains("11434")
+                }) {
+                    let k = self
+                        .secret_box
+                        .get(&c.id)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    Some((c.clone(), k))
+                } else {
+                    Some((
+                        settings_core::SavedApiConnection {
+                            id: "native-ollama-local".into(),
+                            template_id: "ollama".into(),
+                            name: "Ollama Local".into(),
+                            api_format: "openai".into(),
+                            base_url: "http://127.0.0.1:11434/v1".into(),
+                            key_last4: String::new(),
+                            setup_guide_url: String::new(),
+                            fetched_models: vec!["llama3.2".into()],
+                            fetched_context_windows: Default::default(),
+                            context_window_overrides: Default::default(),
+                        },
+                        String::new(),
+                    ))
+                }
+            }
+            AgentProviderKind::NativeOpenAi
+            | AgentProviderKind::NativeAnthropic
+            | AgentProviderKind::NativeGemini
+            | AgentProviderKind::NativeDeepSeek => {
+                let (needle, fmt, default_url, env_var, default_name, default_model) = match &cur_provider {
+                    AgentProviderKind::NativeAnthropic => (
+                        "anthropic",
+                        "anthropic",
+                        "https://api.anthropic.com",
+                        "ANTHROPIC_API_KEY",
+                        "Anthropic API",
+                        "claude-sonnet-4-20250514",
+                    ),
+                    AgentProviderKind::NativeGemini => (
+                        "gemini",
+                        "gemini",
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        "GEMINI_API_KEY",
+                        "Google Gemini API",
+                        "gemini-2.5-flash",
+                    ),
+                    AgentProviderKind::NativeDeepSeek => (
+                        "deepseek",
+                        "openai",
+                        "https://api.deepseek.com/v1",
+                        "DEEPSEEK_API_KEY",
+                        "DeepSeek API",
+                        "deepseek-chat",
+                    ),
+                    _ => (
+                        "openai",
+                        "openai",
+                        "https://api.openai.com/v1",
+                        "OPENAI_API_KEY",
+                        "OpenAI API",
+                        "gpt-4o-mini",
+                    ),
+                };
+                if let Some(c) = self.settings.saved_connections.iter().find(|c| {
+                    c.template_id.to_ascii_lowercase().contains(needle)
+                        || c.name.to_ascii_lowercase().contains(needle)
+                        || c.api_format.eq_ignore_ascii_case(fmt)
+                }) {
+                    let k = self
+                        .secret_box
+                        .get(&c.id)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    Some((c.clone(), k))
+                } else {
+                    let env_key = std::env::var(env_var).unwrap_or_default();
+                    let box_key = self
+                        .secret_box
+                        .get(needle)
+                        .or_else(|| self.secret_box.get(env_var))
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let key = if !box_key.trim().is_empty() {
+                        box_key
+                    } else {
+                        env_key
+                    };
+                    if key.trim().is_empty() {
+                        None
+                    } else {
+                        Some((
+                            settings_core::SavedApiConnection {
+                                id: format!("native-{needle}"),
+                                template_id: needle.into(),
+                                name: default_name.into(),
+                                api_format: fmt.into(),
+                                base_url: default_url.into(),
+                                key_last4: String::new(),
+                                setup_guide_url: String::new(),
+                                fetched_models: vec![default_model.into()],
+                                fetched_context_windows: Default::default(),
+                                context_window_overrides: Default::default(),
+                            },
+                            key,
+                        ))
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some((conn, api_key)) = resolved_http_target {
+            let raw_model = self
                     .raw_model_id_for_active_thread()
                     .or_else(|| conn.fetched_models.first().cloned())
                     .unwrap_or_else(|| match conn.template_id.to_ascii_lowercase().as_str() {
@@ -15281,8 +15683,6 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     }
                     kept_rev
                 };
-                let origin_root = bg_cwd.clone();
-                let origin_project = self.project_path.clone();
                 let bg_effort = self.effort_level.trim().to_ascii_lowercase();
                 let byok_cancel_pid = self.ai_cancel_pid.clone();
                 let byok_cancel_flag = self.ai_cancel_flag.clone();
@@ -15303,6 +15703,22 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                     let post_json = |url: &str, body_str: &str| -> std::io::Result<std::process::Output> {
                         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+                        let mut hdrs = vec!["Content-Type: application/json".to_string()];
+                        if !api_key.trim().is_empty() {
+                            if mode == "anthropic" {
+                                hdrs.push(format!("x-api-key: {}", api_key.trim()));
+                                hdrs.push("anthropic-version: 2023-06-01".to_string());
+                                hdrs.push(format!("Authorization: Bearer {}", api_key.trim()));
+                            } else if mode == "gemini" {
+                                hdrs.push(format!("x-goog-api-key: {}", api_key.trim()));
+                            } else {
+                                hdrs.push(format!("Authorization: Bearer {}", api_key.trim()));
+                            }
+                        }
+                        if url.contains("openrouter.ai") {
+                            hdrs.push("HTTP-Referer: https://nakroth.local".to_string());
+                        }
+                        let hdr_file = persistent_agent::TempCurlHeaderFile::create(&hdrs)?;
                         let mut cmd = Command::new(curl_bin);
                         cmd.args([
                             "-sS",
@@ -15312,21 +15728,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             "300",
                             "-X",
                             "POST",
-                            "-H",
-                            "Content-Type: application/json",
                         ]);
-                        if !api_key.trim().is_empty() {
-                            if mode == "anthropic" {
-                                cmd.args(["-H", &format!("x-api-key: {}", api_key.trim())]);
-                                cmd.args(["-H", "anthropic-version: 2023-06-01"]);
-                                cmd.args(["-H", &format!("Authorization: Bearer {}", api_key.trim())]);
-                            } else if mode != "gemini" {
-                                cmd.args(["-H", &format!("Authorization: Bearer {}", api_key.trim())]);
-                            }
-                        }
-                        if url.contains("openrouter.ai") {
-                            cmd.args(["-H", "HTTP-Referer: https://nakroth.local"]);
-                        }
+                        cmd.arg("-K").arg(hdr_file.path());
                         cmd.args(["--data-binary", "@-", url]);
                         cmd.stdin(std::process::Stdio::piped())
                             .stdout(std::process::Stdio::piped())
@@ -15337,11 +15740,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             cmd.creation_flags(0x0800_0000);
                         }
                         let mut child = cmd.spawn()?;
+                        byok_cancel_pid.store(child.id(), std::sync::atomic::Ordering::SeqCst);
                         if let Some(mut stdin) = child.stdin.take() {
                             use std::io::Write;
-                            let _ = stdin.write_all(body_str.as_bytes());
+                            if let Err(e) = stdin.write_all(body_str.as_bytes()) {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                byok_cancel_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                                return Err(e);
+                            }
                         }
-                        child.wait_with_output()
+                        let res = child.wait_with_output();
+                        byok_cancel_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                        drop(hdr_file);
+                        res
                     };
 
                     // Build a bounded unified patch from the contents actually written.
@@ -15375,6 +15787,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         for line in &after[new_end..new_stop] { patch.push_str(&format!(" {line}\n")); }
                         (patch.len() <= 16_000).then_some(patch)
                     };
+
+                    let detected_cpp_compiler = persistent_agent::detect_cpp_compiler();
+                    let augmented_path_env = persistent_agent::augmented_tool_path_env();
 
                     // Helper: execute a local coding OR Computer Use tool safely inside `bg_cwd`
                     // Enforces AgentPermissionPolicy + path containment + Chat Mode isolation!
@@ -15540,35 +15955,31 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 }
                             };
                         }
-                        let resolve_safe_path = |rel: &str| -> Result<PathBuf, String> {
-                            let raw = PathBuf::from(rel);
-                            let joined = if raw.is_absolute() { raw } else { bg_cwd.join(raw) };
-                            let canon_root = std::fs::canonicalize(&bg_cwd).unwrap_or_else(|_| bg_cwd.clone());
-                            // Prevent `..` traversal escaping workspace / chat folder
-                            if let Ok(canon_target) = std::fs::canonicalize(&joined) {
-                                if !canon_target.starts_with(&canon_root) {
-                                    return Err(format!("Blocked: path `{rel}` escapes workspace `{}`", bg_cwd.display()));
-                                }
-                                return Ok(canon_target);
-                            }
-                            if rel.contains("..") {
-                                return Err(format!("Blocked: relative traversal `..` denied for `{rel}`"));
-                            }
-                            Ok(joined)
+                        let resolve_safe_path = |rel: &str, allow_nonexistent: bool| -> Result<PathBuf, String> {
+                            persistent_agent::resolve_contained_workspace_path(&bg_cwd, rel, allow_nonexistent)
+                                .map_err(|e| e.to_string())
                         };
                         let write_blocked = bg_policy == acp_client::AgentPermissionPolicy::ReadOnlyPlan;
                         match name {
                             "read_file" => {
-                                let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                                let full = match resolve_safe_path(raw_p) {
+                                let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if raw_p.is_empty() {
+                                    return ("read_file failed: missing path".into(), "Missing required string parameter `path`.".into(), None, true, None);
+                                }
+                                let full = match resolve_safe_path(raw_p, false) {
                                     Ok(p) => p,
                                     Err(e) => return (e.clone(), e, None, true, None),
                                 };
                                 match std::fs::read_to_string(&full) {
                                     Ok(txt) => {
+                                        let total_lines = txt.lines().count();
                                         let lines: Vec<&str> = txt.lines().take(200).collect();
-                                        let summary = format!("Read {} lines from {raw_p}", lines.len());
-                                        (summary, lines.join("\n"), Some(full), false, None)
+                                        let mut out = lines.join("\n");
+                                        if total_lines > 200 {
+                                            out.push_str(&format!("\n[truncated: showing lines 1..200 of {total_lines}]"));
+                                        }
+                                        let summary = format!("Read {} of {} lines from {raw_p}", lines.len(), total_lines);
+                                        (summary, out, Some(full), false, None)
                                     }
                                     Err(_) if full.file_name().and_then(|n| n.to_str()) == Some("todos.md")
                                         && full.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some(".nakroth") => (
@@ -15585,12 +15996,23 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if write_blocked {
                                     return ("Blocked: Read-Only Plan policy".into(), "Switch permission policy away from ReadOnlyPlan to write files.".into(), None, true, None);
                                 }
-                                let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                                let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if raw_p.is_empty() {
+                                    return ("write_file failed: missing path".into(), "Missing required string parameter `path`.".into(), None, true, None);
+                                }
                                 if bg_in_chat && !raw_p.replace('\\', "/").starts_with("artifacts/") {
                                     return ("Blocked: Chat Mode write restricted to artifacts/".into(), "In Chat Mode, write_file may only write inside `artifacts/<filename>`.".into(), None, true, None);
                                 }
-                                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                                let full = match resolve_safe_path(raw_p) {
+                                let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+                                    return (
+                                        format!("write_file failed: missing content for {raw_p}"),
+                                        "Missing required string parameter `content` (refusing to truncate file).".into(),
+                                        None,
+                                        true,
+                                        None,
+                                    );
+                                };
+                                let full = match resolve_safe_path(raw_p, true) {
                                     Ok(p) => p,
                                     Err(e) => return (e.clone(), e, None, true, None),
                                 };
@@ -15612,15 +16034,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if write_blocked || bg_in_chat {
                                     return ("Blocked: edit_file disabled in Read-Only/Chat mode".into(), "edit_file is blocked under current policy.".into(), None, true, None);
                                 }
-                                let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                                let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
                                 let old_s = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
-                                let new_s = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
-                                let full = match resolve_safe_path(raw_p) {
+                                let Some(new_s) = args.get("new_text").and_then(|v| v.as_str()) else {
+                                    return ("edit_file failed: missing new_text".into(), "Missing required string parameter `new_text`.".into(), None, true, None);
+                                };
+                                if raw_p.is_empty() || old_s.is_empty() {
+                                    return ("edit_file failed: missing path or old_text".into(), "Required non-empty string parameters: `path` and `old_text`.".into(), None, true, None);
+                                }
+                                let full = match resolve_safe_path(raw_p, false) {
                                     Ok(p) => p,
                                     Err(e) => return (e.clone(), e, None, true, None),
                                 };
                                 match std::fs::read_to_string(&full) {
-                                    Ok(cur) if !old_s.is_empty() && cur.contains(old_s) => {
+                                    Ok(cur) if cur.contains(old_s) => {
                                         let updated = cur.replacen(old_s, new_s, 1);
                                         match std::fs::write(&full, &updated) {
                                             Ok(_) => {
@@ -15636,7 +16063,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             "list_dir" => {
                                 let raw_p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-                                let full = match resolve_safe_path(raw_p) {
+                                let full = match resolve_safe_path(raw_p, false) {
                                     Ok(p) => p,
                                     Err(e) => return (e.clone(), e, None, true, None),
                                 };
@@ -15695,7 +16122,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if write_blocked || bg_in_chat {
                                     return ("Blocked: run_command disabled in Read-Only/Chat mode".into(), "Shell execution is blocked under current policy.".into(), None, true, None);
                                 }
-                                let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                                let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if cmd_str.is_empty() {
+                                    return ("run_command failed: missing command".into(), "Missing required non-empty string parameter `command`.".into(), None, true, None);
+                                }
                                 let mut c = if cfg!(windows) {
                                     let mut p = Command::new("powershell.exe");
                                     p.args(["-NoProfile", "-Command", cmd_str]);
@@ -15706,6 +16136,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     p
                                 };
                                 c.current_dir(&bg_cwd);
+                                if let Some(ref path_val) = augmented_path_env {
+                                    c.env("PATH", path_val);
+                                }
                                 #[cfg(windows)]
                                 {
                                     use std::os::windows::process::CommandExt;
@@ -15720,15 +16153,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             comb.push_str(&se);
                                         }
                                         let ok = o.status.success();
+                                        let code = o.status.code().unwrap_or(-1);
                                         // Bound command output before adding it to the next model request.
                                         let clipped: String = comb.chars().take(8_000).collect();
                                         let clipped = if comb.chars().count() > 8_000 {
-                                            format!("{clipped}\n[Output truncated after 8000 characters]")
+                                            format!("exit_code: {code}\n{clipped}\n[Output truncated after 8000 characters]")
                                         } else {
-                                            clipped
+                                            format!("exit_code: {code}\n{clipped}")
                                         };
                                         (
-                                            format!("$ {cmd_str} (exit {:?})", o.status.code()),
+                                            format!("$ {cmd_str} (exit {code})"),
                                             clipped,
                                             None,
                                             !ok,
@@ -15881,7 +16315,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         } else {
                             format!("{base}/chat/completions")
                         };
-                        let sys_text = if bg_custom_instr.trim().is_empty() {
+                        let mut sys_text = if bg_custom_instr.trim().is_empty() {
                             format!(
                                 "You are Nakroth AI coding agent working in workspace `{}`. Use tools (read_file, list_dir, grep_search, edit_file, write_file, run_command) whenever inspecting or modifying code.",
                                 bg_cwd.display()
@@ -15889,6 +16323,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         } else {
                             bg_custom_instr.clone()
                         };
+                        if let Some(ref cc) = detected_cpp_compiler {
+                            sys_text.push_str(&format!("\nEnvironment hint: C/C++ compiler available at `{}`.", cc.display()));
+                        }
                         let user_msg_content = if bg_images.is_empty() {
                             serde_json::json!(bg_prompt)
                         } else {
@@ -15913,6 +16350,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         messages.push(serde_json::json!({ "role": "user", "content": user_msg_content }));
                         let mut use_tools = true;
                         let mut retried_without_tools = false;
+                        let mut openai_had_error = false;
+                        let mut openai_hit_max_steps = false;
+                        let mut repeat_call_counts: std::collections::HashMap<(String, String), usize> =
+                            std::collections::HashMap::new();
                         for step in 0..12usize {
                             if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
                                 break;
@@ -15957,6 +16398,24 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
 
                             let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+                            let mut hdrs = vec![
+                                "Content-Type: application/json".to_string(),
+                                "Accept: text/event-stream, application/json".to_string(),
+                            ];
+                            if !api_key.trim().is_empty() {
+                                hdrs.push(format!("Authorization: Bearer {}", api_key.trim()));
+                            }
+                            if endpoint.contains("openrouter.ai") {
+                                hdrs.push("HTTP-Referer: https://nakroth.local".to_string());
+                            }
+                            let hdr_file = match persistent_agent::TempCurlHeaderFile::create(&hdrs) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    openai_had_error = true;
+                                    let _ = tx.send(Err(format!("BYOK header config error: {e}")));
+                                    break;
+                                }
+                            };
                             let mut cmd = Command::new(curl_bin);
                             cmd.args([
                                 "-N",
@@ -15967,17 +16426,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 "300",
                                 "-X",
                                 "POST",
-                                "-H",
-                                "Content-Type: application/json",
-                                "-H",
-                                "Accept: text/event-stream, application/json",
                             ]);
-                            if !api_key.trim().is_empty() {
-                                cmd.args(["-H", &format!("Authorization: Bearer {}", api_key.trim())]);
-                            }
-                            if endpoint.contains("openrouter.ai") {
-                                cmd.args(["-H", "HTTP-Referer: https://nakroth.local"]);
-                            }
+                            cmd.arg("-K").arg(hdr_file.path());
                             cmd.args(["--data-binary", "@-", &endpoint]);
                             cmd.stdin(std::process::Stdio::piped())
                                 .stdout(std::process::Stdio::piped())
@@ -15991,6 +16441,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             let mut child = match cmd.spawn() {
                                 Ok(c) => c,
                                 Err(e) => {
+                                    openai_had_error = true;
                                     let _ = tx.send(Err(format!("BYOK curl error: {e}")));
                                     break;
                                 }
@@ -15998,7 +16449,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             byok_cancel_pid.store(child.id(), std::sync::atomic::Ordering::SeqCst);
                             if let Some(mut stdin) = child.stdin.take() {
                                 use std::io::Write;
-                                let _ = stdin.write_all(payload.to_string().as_bytes());
+                                if let Err(e) = stdin.write_all(payload.to_string().as_bytes()) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    byok_cancel_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                                    openai_had_error = true;
+                                    let _ = tx.send(Err(format!("BYOK stdin write error: {e}")));
+                                    break;
+                                }
                             }
 
                             let mut saw_sse = false;
@@ -16010,6 +16468,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             // Accumulate streamed tool_calls indexed by delta index
                             let mut acc_tools: std::collections::BTreeMap<usize, (String, String, String)> =
                                 std::collections::BTreeMap::new();
+                            let mut stop_parsing = false;
 
                             if let Some(stdout) = child.stdout.take() {
                                 use std::io::{BufRead, BufReader};
@@ -16020,6 +16479,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         break;
                                     }
                                     let Ok(line) = line_res else { break };
+                                    // Drain remaining bytes to EOF after `[DONE]` / error so curl
+                                    // never fails with `curl: (23) Failed writing body` on pipe close.
+                                    if stop_parsing {
+                                        continue;
+                                    }
                                     let tr = line.trim();
                                     if tr.is_empty() || tr.starts_with(':') {
                                         continue;
@@ -16027,7 +16491,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     if let Some(data) = tr.strip_prefix("data:").map(str::trim) {
                                         saw_sse = true;
                                         if data == "[DONE]" {
-                                            break;
+                                            stop_parsing = true;
+                                            continue;
                                         }
                                         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
                                             continue;
@@ -16039,7 +16504,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 .unwrap_or(data)
                                                 .to_string();
                                             sse_error = Some(em);
-                                            break;
+                                            stop_parsing = true;
+                                            continue;
                                         }
                                         if let Some(u) = chunk.get("usage") {
                                             let inp = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -16100,22 +16566,55 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             }
                                             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                                                 for tc in tcs {
-                                                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                                    let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                                    let mut idx = match tc.get("index").and_then(|v| v.as_u64()) {
+                                                        Some(i) => i as usize,
+                                                        None => {
+                                                            if !tc_id.is_empty() {
+                                                                acc_tools
+                                                                    .iter()
+                                                                    .find_map(|(&k, (eid, _, _))| (eid == tc_id).then_some(k))
+                                                                    .unwrap_or_else(|| {
+                                                                        acc_tools.keys().next_back().map(|k| k + 1).unwrap_or(0)
+                                                                    })
+                                                            } else {
+                                                                acc_tools.keys().next_back().copied().unwrap_or(0)
+                                                            }
+                                                        }
+                                                    };
+                                                    if !tc_id.is_empty() {
+                                                        if let Some((existing_id, _, _)) = acc_tools.get(&idx) {
+                                                            if !existing_id.is_empty() && existing_id != tc_id {
+                                                                idx = acc_tools
+                                                                    .iter()
+                                                                    .find_map(|(&k, (eid, _, _))| (eid == tc_id).then_some(k))
+                                                                    .unwrap_or_else(|| {
+                                                                        acc_tools.keys().next_back().map(|k| k + 1).unwrap_or(0)
+                                                                    });
+                                                            }
+                                                        }
+                                                    }
                                                     let entry = acc_tools.entry(idx).or_insert_with(|| {
                                                         (String::new(), String::new(), String::new())
                                                     });
-                                                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                                        if !id.is_empty() {
-                                                            entry.0 = id.to_string();
-                                                        }
+                                                    if !tc_id.is_empty() {
+                                                        entry.0 = tc_id.to_string();
                                                     }
                                                     if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
                                                         if !name.is_empty() {
-                                                            entry.1.push_str(name);
+                                                            if entry.1.is_empty() {
+                                                                entry.1.push_str(name);
+                                                            } else if entry.1 != name && !entry.1.ends_with(name) {
+                                                                entry.1.push_str(name);
+                                                            }
                                                         }
                                                     }
-                                                    if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
-                                                        entry.2.push_str(args);
+                                                    if let Some(args_val) = tc.pointer("/function/arguments") {
+                                                        if let Some(args) = args_val.as_str() {
+                                                            entry.2.push_str(args);
+                                                        } else if args_val.is_object() || args_val.is_array() {
+                                                            entry.2 = args_val.to_string();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -16132,8 +16631,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 use std::io::Read;
                                 let _ = se.read_to_string(&mut stderr_str);
                             }
-                            let _ = child.wait();
+                            let exit_ok = child.wait().map(|s| s.success()).unwrap_or(false);
                             byok_cancel_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                            drop(hdr_file);
                             let stderr = stderr_str.trim().to_string();
 
                             if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -16151,6 +16651,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         retried_without_tools = true;
                                         continue;
                                     }
+                                    openai_had_error = true;
                                     let _ = tx.send(Err(format!("BYOK `{}` failed: {msg}", bg_conn.name)));
                                     break;
                                 };
@@ -16161,6 +16662,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         retried_without_tools = true;
                                         continue;
                                     }
+                                    openai_had_error = true;
                                     let _ = tx.send(Err(format!("API error ({}): {msg}", bg_conn.name)));
                                     break;
                                 }
@@ -16227,6 +16729,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         retried_without_tools = true;
                                         continue;
                                     }
+                                    openai_had_error = true;
                                     let _ = tx.send(Err(format!("API error ({}): {em}", bg_conn.name)));
                                     break;
                                 }
@@ -16273,26 +16776,64 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     "tool_calls": tool_calls
                                 }));
                                 let mut screenshots = Vec::new();
+                                let mut seen_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
                                 for (ti, tc) in tool_calls.iter().enumerate() {
-                                    let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc").to_string();
+                                    let raw_call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc").to_string();
+                                    let call_id = if seen_call_ids.insert(raw_call_id.clone()) {
+                                        raw_call_id
+                                    } else {
+                                        format!("{raw_call_id}-{ti}")
+                                    };
                                     let fn_name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
                                     let fn_args_raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                                    let fn_args: serde_json::Value = serde_json::from_str(fn_args_raw).unwrap_or_else(|_| serde_json::json!({}));
-                                    let title_arg = fn_args
-                                        .get("path")
-                                        .or_else(|| fn_args.get("command"))
-                                        .or_else(|| fn_args.get("query"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(&fn_name);
+                                    let parsed_args: Result<serde_json::Value, String> = if fn_args_raw.trim().is_empty() {
+                                        Ok(serde_json::json!({}))
+                                    } else {
+                                        serde_json::from_str::<serde_json::Value>(fn_args_raw)
+                                            .map_err(|e| format!("Invalid JSON arguments for `{fn_name}`: {e}"))
+                                    };
                                     let cid = format!("{call_id}-{step}-{ti}");
-                                    let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {
-                                        call_id: cid.clone(),
-                                        tool_name: fn_name.clone(),
-                                        title: title_arg.to_string(),
-                                        target_path: fn_args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p)),
-                                        raw_input: fn_args.clone(),
-                                    }));
-                                    let (summary, full_out, _tp, is_err_tool, vision_png) = run_local_tool(&fn_name, &fn_args);
+                                    let (summary, full_out, is_err_tool, vision_png) = match parsed_args {
+                                        Err(parse_err) => {
+                                            let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {
+                                                call_id: cid.clone(),
+                                                tool_name: fn_name.clone(),
+                                                title: fn_name.clone(),
+                                                target_path: None,
+                                                raw_input: serde_json::json!({ "raw_arguments": fn_args_raw }),
+                                            }));
+                                            (format!("{fn_name}: invalid arguments"), parse_err, true, None)
+                                        }
+                                        Ok(fn_args) => {
+                                            let title_arg = fn_args
+                                                .get("path")
+                                                .or_else(|| fn_args.get("command"))
+                                                .or_else(|| fn_args.get("query"))
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(&fn_name);
+                                            let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {
+                                                call_id: cid.clone(),
+                                                tool_name: fn_name.clone(),
+                                                title: title_arg.to_string(),
+                                                target_path: fn_args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p)),
+                                                raw_input: fn_args.clone(),
+                                            }));
+                                            let loop_key = (fn_name.clone(), fn_args.to_string());
+                                            let count = repeat_call_counts.entry(loop_key).or_insert(0);
+                                            *count += 1;
+                                            if *count >= 3 {
+                                                (
+                                                    format!("Loop guard: skipped repeated `{fn_name}`"),
+                                                    format!("Blocked repeated identical tool call `{fn_name}` ({count}x). Change parameters or summarize the result for the user."),
+                                                    true,
+                                                    None,
+                                                )
+                                            } else {
+                                                let (s, o, _tp, err, png) = run_local_tool(&fn_name, &fn_args);
+                                                (s, o, err, png)
+                                            }
+                                        }
+                                    };
                                     let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {
                                         call_id: cid,
                                         is_error: is_err_tool,
@@ -16333,11 +16874,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         .is_some_and(|text| text.starts_with("Captured screenshot from `"))
                                 });
                                 messages.extend(screenshots);
+                                if step == 11 {
+                                    openai_hit_max_steps = true;
+                                    let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                        message_id: format!("byok-reply-limit-{step}"),
+                                        text_delta: "\n\n[Reached maximum 12 tool-calling steps in one turn. Send a follow-up message to continue.]".into(),
+                                    }));
+                                }
                                 continue;
                             }
 
                             if saw_sse && streamed_text.trim().is_empty() && streamed_thinking.trim().is_empty() {
-                                if !stderr.is_empty() {
+                                if !exit_ok && !stderr.is_empty() {
+                                    openai_had_error = true;
                                     let _ = tx.send(Err(format!("BYOK `{}` failed: {stderr}", bg_conn.name)));
                                 } else {
                                     let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
@@ -16349,14 +16898,21 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             break;
                         }
                         let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {
-                            stop_reason: "end_turn".into(),
+                            stop_reason: if openai_had_error {
+                                "error"
+                            } else if openai_hit_max_steps {
+                                "max_steps"
+                            } else {
+                                "end_turn"
+                            }
+                            .into(),
                             total_duration_ms: 0,
                         }));
                         return;
                     }
 
                     // Anthropic / Gemini / OpenAI Responses endpoints (with full thread history)
-                    let sys_prompt_shared = if bg_custom_instr.trim().is_empty() {
+                    let mut sys_prompt_shared = if bg_custom_instr.trim().is_empty() {
                         format!(
                             "You are Nakroth AI coding agent working in workspace `{}`. Continue from the conversation history cleanly without repeating completed work.",
                             bg_cwd.display()
@@ -16364,6 +16920,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     } else {
                         bg_custom_instr.clone()
                     };
+                    if let Some(ref cc) = detected_cpp_compiler {
+                        sys_prompt_shared.push_str(&format!("\nEnvironment hint: C/C++ compiler available at `{}`.", cc.display()));
+                    }
                     if mode == "anthropic" {
                         let endpoint = if base.ends_with("/messages") {
                             base.to_string()
@@ -16428,71 +16987,94 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 }),
                             );
                         }
+                        let mut anth_had_error = false;
                         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-                        let mut cmd = Command::new(curl_bin);
-                        cmd.args([
-                            "-N",
-                            "-sS",
-                            "--connect-timeout",
-                            "20",
-                            "--max-time",
-                            "300",
-                            "-X",
-                            "POST",
-                            "-H",
-                            "Content-Type: application/json",
-                            "-H",
-                            "Accept: text/event-stream, application/json",
-                            "-H",
-                            "anthropic-version: 2023-06-01",
-                        ]);
+                        let mut hdrs = vec![
+                            "Content-Type: application/json".to_string(),
+                            "Accept: text/event-stream, application/json".to_string(),
+                            "anthropic-version: 2023-06-01".to_string(),
+                        ];
                         if !api_key.trim().is_empty() {
-                            cmd.args(["-H", &format!("x-api-key: {}", api_key.trim())]);
-                            cmd.args(["-H", &format!("Authorization: Bearer {}", api_key.trim())]);
+                            hdrs.push(format!("x-api-key: {}", api_key.trim()));
+                            hdrs.push(format!("Authorization: Bearer {}", api_key.trim()));
                         }
-                        cmd.args(["--data-binary", "@-", &endpoint]);
-                        cmd.stdin(std::process::Stdio::piped())
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::piped());
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            cmd.creation_flags(0x0800_0000);
-                        }
-                        match cmd.spawn() {
-                            Ok(mut child) => {
-                                byok_cancel_pid.store(child.id(), std::sync::atomic::Ordering::SeqCst);
-                                if let Some(mut stdin) = child.stdin.take() {
-                                    use std::io::Write;
-                                    let _ = stdin.write_all(payload.to_string().as_bytes());
-                                }
-                                let mut saw_sse = false;
-                                let mut raw_non_sse = String::new();
-                                let mut emitted_text = false;
-                                let mut emitted_thinking = false;
-                                let mut inp_tok = 0u64;
-                                let mut out_tok = 0u64;
-                                let mut cache_tok = 0u64;
-                                let mut cache_read_tok = 0u64;
-                                let mut anth_blocks: Vec<serde_json::Value> = Vec::new();
-                                let mut anth_json_deltas: Vec<String> = Vec::new();
-                                if let Some(stdout) = child.stdout.take() {
-                                    use std::io::{BufRead, BufReader};
-                                    for line_res in BufReader::new(stdout).lines() {
-                                        if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        let hdr_file = match persistent_agent::TempCurlHeaderFile::create(&hdrs) {
+                            Ok(f) => Some(f),
+                            Err(e) => {
+                                anth_had_error = true;
+                                let _ = tx.send(Err(format!("BYOK header config error: {e}")));
+                                None
+                            }
+                        };
+                        if let Some(hdr_file) = hdr_file {
+                            let mut cmd = Command::new(curl_bin);
+                            cmd.args([
+                                "-N",
+                                "-sS",
+                                "--connect-timeout",
+                                "20",
+                                "--max-time",
+                                "300",
+                                "-X",
+                                "POST",
+                            ]);
+                            cmd.arg("-K").arg(hdr_file.path());
+                            cmd.args(["--data-binary", "@-", &endpoint]);
+                            cmd.stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .stderr(std::process::Stdio::piped());
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                cmd.creation_flags(0x0800_0000);
+                            }
+                            match cmd.spawn() {
+                                Ok(mut child) => {
+                                    byok_cancel_pid.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+                                    let mut stdin_failed = false;
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        use std::io::Write;
+                                        if let Err(e) = stdin.write_all(payload.to_string().as_bytes()) {
                                             let _ = child.kill();
-                                            break;
+                                            stdin_failed = true;
+                                            anth_had_error = true;
+                                            let _ = tx.send(Err(format!("BYOK stdin write error: {e}")));
                                         }
-                                        let Ok(line) = line_res else { break };
-                                        let tr = line.trim();
-                                        if tr.is_empty() || tr.starts_with(':') || tr.starts_with("event:") {
-                                            continue;
-                                        }
-                                        if let Some(data) = tr.strip_prefix("data:").map(str::trim) {
-                                            saw_sse = true;
-                                            if data == "[DONE]" {
-                                                break;
-                                            }
+                                    }
+                                    let mut saw_sse = false;
+                                    let mut raw_non_sse = String::new();
+                                    let mut emitted_text = false;
+                                    let mut emitted_thinking = false;
+                                    let mut inp_tok = 0u64;
+                                    let mut out_tok = 0u64;
+                                    let mut cache_tok = 0u64;
+                                    let mut cache_read_tok = 0u64;
+                                    let mut anth_blocks: Vec<serde_json::Value> = Vec::new();
+                                    let mut anth_json_deltas: Vec<String> = Vec::new();
+                                    let mut stop_parsing = false;
+                                    if !stdin_failed {
+                                        if let Some(stdout) = child.stdout.take() {
+                                            use std::io::{BufRead, BufReader};
+                                            for line_res in BufReader::new(stdout).lines() {
+                                                if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                                    let _ = child.kill();
+                                                    break;
+                                                }
+                                                let Ok(line) = line_res else { break };
+                                                // Drain stdout to EOF after `[DONE]` / error to avoid curl: (23) pipe write errors.
+                                                if stop_parsing {
+                                                    continue;
+                                                }
+                                                let tr = line.trim();
+                                                if tr.is_empty() || tr.starts_with(':') || tr.starts_with("event:") {
+                                                    continue;
+                                                }
+                                                if let Some(data) = tr.strip_prefix("data:").map(str::trim) {
+                                                    saw_sse = true;
+                                                    if data == "[DONE]" {
+                                                        stop_parsing = true;
+                                                        continue;
+                                                    }
                                             let Ok(ev) = serde_json::from_str::<serde_json::Value>(data) else {
                                                 continue;
                                             };
@@ -16591,7 +17173,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                         .pointer("/error/message")
                                                         .and_then(|v| v.as_str())
                                                         .unwrap_or(data);
+                                                    anth_had_error = true;
                                                     let _ = tx.send(Err(format!("API error ({}): {msg}", bg_conn.name)));
+                                                    stop_parsing = true;
                                                 }
                                                 _ => {}
                                             }
@@ -16600,14 +17184,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             raw_non_sse.push('\n');
                                         }
                                     }
-                                }
+                                    }
+                                    }
                                 let mut stderr_str = String::new();
                                 if let Some(mut se) = child.stderr.take() {
                                     use std::io::Read;
                                     let _ = se.read_to_string(&mut stderr_str);
                                 }
-                                let _ = child.wait();
+                                let exit_ok = child.wait().map(|s| s.success()).unwrap_or(false);
                                 byok_cancel_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                                drop(hdr_file);
                                 if emitted_thinking {
                                     let _ = tx.send(Ok(AcpStreamEvent::ThinkingDelta {
                                         block_id: "byok-anth-think".into(),
@@ -16625,11 +17211,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         is_cumulative_turn_total: false,
                                     }));
                                 }
-                                if !saw_sse && !byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                if !stdin_failed && !saw_sse && !byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
                                     let raw = raw_non_sse.trim();
                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
                                         if let Some(err) = val.get("error") {
                                             let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or(raw);
+                                            anth_had_error = true;
                                             let _ = tx.send(Err(format!("API error ({}): {msg}", bg_conn.name)));
                                         } else if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
                                             anth_blocks = arr.clone();
@@ -16659,15 +17246,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         }
                                     } else {
                                         let msg = if !stderr_str.trim().is_empty() { stderr_str.trim() } else { raw };
+                                        anth_had_error = true;
                                         let _ = tx.send(Err(format!("BYOK `{}` failed: {msg}", bg_conn.name)));
                                     }
-                                } else if saw_sse && !emitted_text && !emitted_thinking && !stderr_str.trim().is_empty() {
+                                } else if !stdin_failed && saw_sse && !exit_ok && !emitted_text && !emitted_thinking && !stderr_str.trim().is_empty() {
+                                    anth_had_error = true;
                                     let _ = tx.send(Err(format!("BYOK `{}` failed: {}", bg_conn.name, stderr_str.trim())));
                                 }
                                 // Preserve the assistant's exact blocks (including thinking
                                 // signatures) when returning native tool results to Anthropic.
                                 for step in 0..11usize {
-                                    if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                                    if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) || anth_had_error { break; }
                                     let calls: Vec<serde_json::Value> = anth_blocks.iter().filter(|b|
                                         b.get("type").and_then(|v| v.as_str()) == Some("tool_use")).cloned().collect();
                                     if calls.is_empty() { break; }
@@ -16709,12 +17298,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     }
                                     let out = match post_json(&endpoint,&next_payload.to_string()) {
                                         Ok(out) => out,
-                                        Err(e) => { let _ = tx.send(Err(format!("BYOK curl error: {e}"))); break; }
+                                        Err(e) => { anth_had_error = true; let _ = tx.send(Err(format!("BYOK curl error: {e}"))); break; }
                                     };
                                     let raw = String::from_utf8_lossy(&out.stdout);
                                     let val = match serde_json::from_str::<serde_json::Value>(&raw) {
                                         Ok(v) => v,
                                         Err(_) => {
+                                            anth_had_error = true;
                                             let err = String::from_utf8_lossy(&out.stderr);
                                             let _ = tx.send(Err(format!("BYOK `{}` request failed: {}", bg_conn.name,
                                                 if err.trim().is_empty() { raw.trim() } else { err.trim() })));
@@ -16722,6 +17312,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         }
                                     };
                                     if let Some(err) = val.get("error") {
+                                        anth_had_error = true;
                                         let _ = tx.send(Err(format!("BYOK `{}` API error: {}", bg_conn.name,err)));
                                         break;
                                     }
@@ -16749,16 +17340,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     }
                                     if step == 10 && anth_blocks.iter().any(|b|
                                         b.get("type").and_then(|v| v.as_str()) == Some("tool_use")) {
+                                        anth_had_error = true;
                                         let _ = tx.send(Err("BYOK tool limit reached after 12 steps".into()));
                                     }
                                 }
                             }
                             Err(e) => {
+                                anth_had_error = true;
                                 let _ = tx.send(Err(format!("BYOK curl error: {e}")));
                             }
                         }
+                        }
                         let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {
-                            stop_reason: "end_turn".into(),
+                            stop_reason: if anth_had_error { "error" } else { "end_turn" }.into(),
                             total_duration_ms: 0,
                         }));
                         return;
@@ -16777,8 +17371,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 })
                             }).collect();
                         let endpoint = if mode == "gemini" {
-                            let url = format!("{base}/models/{bg_model}:generateContent");
-                            if api_key.is_empty() { url } else { format!("{url}?key={api_key}") }
+                            // Auth travels via `x-goog-api-key` header in `post_json` (never in URL).
+                            format!("{base}/models/{bg_model}:generateContent")
                         } else if base.ends_with("/responses") { base.to_string() }
                         else { format!("{base}/responses") };
                         let mut contents: Vec<serde_json::Value> = bg_history.iter().map(|(r,c)| {
@@ -16934,8 +17528,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         return;
                     }
                     let (url, body_json) = if mode == "gemini" {
-                        let sep = format!("{base}/models/{bg_model}:generateContent");
-                        let endpoint = if api_key.is_empty() { sep } else { format!("{sep}?key={api_key}") };
+                        let endpoint = format!("{base}/models/{bg_model}:generateContent");
                         let mut contents: Vec<serde_json::Value> = bg_history
                             .iter()
                             .map(|(r, c)| {
@@ -17096,9 +17689,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                 let target_tid = self.current_thread().id.clone();
                 cx.spawn(async move |this, cx| {
-                    let started = std::time::Instant::now();
                     let mut finished = false;
-                    let mut byok_accumulated_reply = String::new();
                     let mut had_error = false;
                     while !finished {
                         cx.background_executor()
@@ -17118,13 +17709,23 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         if batch.is_empty() && !finished {
                             continue;
                         }
-                        let elapsed_ms = started.elapsed().as_millis() as u64;
                         let alive = this.update(cx, |ws, cx| {
-                            let mut is_err = had_error;
                             for item in batch {
                                 match item {
                                     Ok(ev) => {
-                                        let is_done = matches!(ev, AcpStreamEvent::TurnCompleted { .. });
+                                        if matches!(ev, AcpStreamEvent::Error { .. }) {
+                                            had_error = true;
+                                        }
+                                        let is_done = match &ev {
+                                            AcpStreamEvent::TurnCompleted { stop_reason, .. } => {
+                                                let r = stop_reason.to_ascii_lowercase();
+                                                if r.contains("error") || r.contains("fail") {
+                                                    had_error = true;
+                                                }
+                                                true
+                                            }
+                                            _ => false,
+                                        };
                                         if let AcpStreamEvent::TokenUsageUpdated {
                                             input_tokens,
                                             output_tokens,
@@ -17145,16 +17746,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 output_tokens,
                                             );
                                         }
-                                        if let AcpStreamEvent::MessageDelta { ref text_delta, .. } = ev {
-                                            byok_accumulated_reply.push_str(text_delta);
-                                        }
                                         ws.apply_event_to_target(in_chat, &target_tid, ev);
                                         if is_done {
                                             finished = true;
                                         }
                                     }
                                     Err(err_msg) => {
-                                        is_err = true;
                                         had_error = true;
                                         ws.settings_status_toast = format!("BYOK error: {err_msg}");
                                         ws.apply_event_to_target(in_chat, &target_tid, AcpStreamEvent::Error {
@@ -17168,77 +17765,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 ws.transcript_scroll_handle.scroll_to_bottom();
                             }
                             if finished {
-                                // Execute any `<tool_call>` blocks OFF the UI thread (`cx.background_executor`) so
-                                // `run_cmd` NEVER freezes the GPUI window!
-                                if byok_accumulated_reply.contains("<tool_call")
-                                    && (if in_chat {
-                                        ws.active_chat_thread.id == target_tid
-                                            || ws.chat_threads.iter().any(|th| th.id == target_tid)
-                                    } else {
-                                        ws.active_thread.id == target_tid
-                                            || ws.ai_threads.iter().any(|th| th.id == target_tid)
-                                    }) {
-                                    let proj_root = origin_root.clone();
-                                    let reply_for_tools = byok_accumulated_reply.clone();
-                                    let todo_project = origin_project.clone();
-                                    let only_cu = in_chat;
-                                    let target_for_tools = target_tid.clone();
-                                    let bg_tools = cx.background_executor().clone();
-                                    cx.spawn(async move |this_t, cx_t| {
-                                        let tool_results = bg_tools
-                                            .spawn(async move {
-                                                persistent_agent::parse_and_execute_byok_tool_calls(
-                                                    &reply_for_tools,
-                                                    &proj_root,
-                                                    only_cu,
-                                                )
-                                            })
-                                            .await;
-                                        let _ = this_t.update(cx_t, |ws, cx_t| {
-                                            for (ti, tr) in tool_results.into_iter().enumerate() {
-                                                for td in tr.added_todos {
-                                                    if ws.project_path == todo_project {
-                                                        ws.add_shared_todo(&td, None);
-                                                    } else if let Err(error) = agent_skills::todos::add_todo(
-                                                        Path::new(&todo_project), &td,
-                                                    ) {
-                                                        ws.todo_error = format!("Todos: {error:#}");
-                                                    }
-                                                }
-                                                ws.output_channels.push(
-                                                    "BYOK Tool",
-                                                    format!("{}: {}", tr.tool_name, tr.summary),
-                                                );
-                                                let cid = format!("byok-tc-{elapsed_ms}-{ti}");
-                                                let s_ev = AcpStreamEvent::ToolCallStarted {
-                                                    call_id: cid.clone(),
-                                                    tool_name: tr.tool_name.clone(),
-                                                    title: tr.tool_name.clone(),
-                                                    raw_input: serde_json::json!({}),
-                                                    target_path: None,
-                                                };
-                                                let d_ev = AcpStreamEvent::ToolCallCompleted {
-                                                    call_id: cid,
-                                                    is_error: tr.summary.starts_with("Error")
-                                                        || tr.summary.starts_with("Blocked")
-                                                        || tr.summary.starts_with("Timed out"),
-                                                    summary: tr.summary,
-                                                    diff_hunks: acp_client::tool_diff_from_output(&tr.output),
-                                                    full_output: tr.output,
-                                                };
-                                                ws.apply_event_to_target(in_chat, &target_for_tools, s_ev);
-                                                ws.apply_event_to_target(in_chat, &target_for_tools, d_ev);
-                                            }
-                                            ws.sync_target_thread_to_pool(in_chat, &target_for_tools);
-                                            cx_t.notify();
-                                        });
-                                    })
-                                    .detach();
-                                }
                                 ws.sync_target_thread_to_pool(in_chat, &target_tid);
                                 ws.mascot_agent_running = false;
                                 ws.ai_turn_started_at = None;
-                                ws.notify_ai_turn_result(is_err, &target_tid, if is_err { "BYOK request failed" } else { "Response completed" });
+                                ws.notify_ai_turn_result(
+                                    had_error,
+                                    &target_tid,
+                                    if had_error { "BYOK request failed" } else { "Response completed" },
+                                );
                             } else {
                                 ws.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
@@ -17251,7 +17785,6 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 })
                 .detach();
                 return;
-            }
         }
 
         // Honest fallback telling user which CLI / API key is not configured yet
