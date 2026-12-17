@@ -15,7 +15,7 @@ set -euo pipefail
 #     libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
 #     libfontconfig1-dev libfreetype6-dev libasound2-dev
 
-VERSION="${NAKROTH_VERSION:-1.1.6}"
+VERSION="${NAKROTH_VERSION:-1.1.14}"
 ARCH_DEB="amd64"
 ARCH_RPM="x86_64"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -104,7 +104,7 @@ Name:           nakroth
 Version:        ${VERSION}
 Release:        1
 Summary:        Nakroth — Abyssal AI Command IDE & Multi-Agent Cockpit
-License:        Proprietary
+License:        AGPL-3.0-only
 URL:            https://github.com/ShinRyu04/Nakroth
 AutoReqProv:    no
 Requires:       libxkbcommon, vulkan-loader, fontconfig

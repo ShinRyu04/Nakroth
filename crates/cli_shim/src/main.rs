@@ -225,8 +225,14 @@ fn run_stdio_mcp_coordinator() {
         let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        // Per JSON-RPC 2.0 / MCP spec, notifications (no `id` or `notifications/*`) must not get responses.
+        let Some(id) = req.get("id").cloned() else {
+            continue;
+        };
+        if method.starts_with("notifications/") {
+            continue;
+        }
         let params = req.get("params").unwrap_or(&Value::Null);
         let resp = match method {
             "initialize" => json!({

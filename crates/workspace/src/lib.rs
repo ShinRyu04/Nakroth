@@ -17398,6 +17398,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 contents.push(serde_json::json!({"role":"user","content":parts}));
                             }
                         }
+                        let mut native_had_error = false;
+                        let mut native_hit_max_steps = false;
+                        let mut native_repeat_counts: std::collections::HashMap<(String, String), usize> =
+                            std::collections::HashMap::new();
                         for step in 0..12usize {
                             if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
                             let mut payload = if mode == "gemini" {
@@ -17412,12 +17416,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             let out = match post_json(&endpoint, &payload.to_string()) {
                                 Ok(out) => out,
-                                Err(e) => { let _ = tx.send(Err(format!("BYOK curl error: {e}"))); break; }
+                                Err(e) => {
+                                    native_had_error = true;
+                                    let _ = tx.send(Err(format!("BYOK curl error: {e}")));
+                                    break;
+                                }
                             };
                             let raw = String::from_utf8_lossy(&out.stdout);
                             let val = match serde_json::from_str::<serde_json::Value>(&raw) {
                                 Ok(v) => v,
                                 Err(_) => {
+                                    native_had_error = true;
                                     let err = String::from_utf8_lossy(&out.stderr);
                                     let _ = tx.send(Err(format!("BYOK `{}` request failed: {}", bg_conn.name,
                                         if err.trim().is_empty() { raw.trim() } else { err.trim() })));
@@ -17425,21 +17434,32 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 }
                             };
                             if let Some(err) = val.get("error") {
+                                native_had_error = true;
                                 let _ = tx.send(Err(format!("BYOK `{}` API error: {}", bg_conn.name, err)));
                                 break;
                             }
+                            let mut thinking = String::new();
                             let mut reply = String::new();
-                            let mut calls: Vec<(String,String,serde_json::Value)> = Vec::new();
+                            let mut calls: Vec<(String, String, Result<serde_json::Value, String>)> = Vec::new();
                             if mode == "gemini" {
                                 if let Some(parts) = val.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
                                     for (i, part) in parts.iter().enumerate() {
                                         if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                            if part.get("thought").and_then(|v| v.as_bool()) != Some(true) { reply.push_str(text); }
+                                            if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                                                thinking.push_str(text);
+                                            } else {
+                                                reply.push_str(text);
+                                            }
                                         }
                                         if let Some(call) = part.get("functionCall") {
                                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                            if !name.is_empty() { calls.push((format!("gemini-{step}-{i}"),name.to_string(),
-                                                call.get("args").cloned().unwrap_or_else(|| serde_json::json!({})))); }
+                                            if !name.is_empty() {
+                                                calls.push((
+                                                    format!("gemini-{step}-{i}"),
+                                                    name.to_string(),
+                                                    Ok(call.get("args").cloned().unwrap_or_else(|| serde_json::json!({}))),
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -17450,9 +17470,15 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                         let id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
                                         if !name.is_empty() && !id.is_empty() {
-                                            let args = item.get("arguments").and_then(|v| v.as_str())
-                                                .and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| serde_json::json!({}));
-                                            calls.push((id.to_string(),name.to_string(),args));
+                                            let parsed_args = match item.get("arguments") {
+                                                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                                                    serde_json::from_str::<serde_json::Value>(s)
+                                                        .map_err(|e| format!("Invalid JSON arguments for `{name}`: {e}"))
+                                                }
+                                                Some(v) if v.is_object() => Ok(v.clone()),
+                                                _ => Ok(serde_json::json!({})),
+                                            };
+                                            calls.push((id.to_string(), name.to_string(), parsed_args));
                                         }
                                     }
                                     if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
@@ -17462,10 +17488,23 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             }
                                         }
                                     }
-                                    if matches!(item.get("type").and_then(|v| v.as_str()),Some("function_call" | "message")) {
+                                    if matches!(item.get("type").and_then(|v| v.as_str()), Some("function_call" | "message")) {
                                         contents.push(item.clone());
                                     }
                                 }
+                                if reply.is_empty() {
+                                    if let Some(text) = val.get("output_text").and_then(|v| v.as_str()) {
+                                        reply.push_str(text);
+                                    }
+                                }
+                            }
+                            if !thinking.trim().is_empty() {
+                                let _ = tx.send(Ok(AcpStreamEvent::ThinkingDelta {
+                                    block_id: format!("byok-native-think-{step}"),
+                                    text_delta: thinking,
+                                    is_complete: true,
+                                    duration_ms: None,
+                                }));
                             }
                             if !reply.is_empty() {
                                 let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
@@ -17487,18 +17526,50 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             if calls.is_empty() { break; }
                             if step == 11 {
+                                native_hit_max_steps = true;
                                 let _ = tx.send(Err("BYOK tool limit reached after 12 steps".into()));
                                 break;
                             }
                             let mut gemini_results = Vec::new();
                             let mut gemini_images = Vec::new();
-                            for (i,(call_id,name,args)) in calls.into_iter().enumerate() {
+                            for (i, (call_id, name, parsed_args)) in calls.into_iter().enumerate() {
                                 let card_id = format!("native-{step}-{i}-{call_id}");
-                                let path = args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p));
-                                let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {call_id:card_id.clone(),tool_name:name.clone(),
-                                    title:path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| name.clone()),
-                                    raw_input:args.clone(),target_path:path}));
-                                let (summary,output,_,is_error,vision_png) = run_local_tool(&name,&args);
+                                let (summary, output, is_error, vision_png) = match parsed_args {
+                                    Err(parse_err) => {
+                                        let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {
+                                            call_id: card_id.clone(),
+                                            tool_name: name.clone(),
+                                            title: name.clone(),
+                                            raw_input: serde_json::json!({}),
+                                            target_path: None,
+                                        }));
+                                        (format!("{name}: invalid arguments"), parse_err, true, None)
+                                    }
+                                    Ok(args) => {
+                                        let path = args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p));
+                                        let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {
+                                            call_id: card_id.clone(),
+                                            tool_name: name.clone(),
+                                            title: path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| name.clone()),
+                                            raw_input: args.clone(),
+                                            target_path: path,
+                                        }));
+                                        let loop_key = (name.clone(), args.to_string());
+                                        let count = native_repeat_counts.entry(loop_key).or_insert(0);
+                                        *count += 1;
+                                        if *count >= 3 {
+                                            (
+                                                format!("Loop guard: skipped repeated `{name}`"),
+                                                format!("Blocked repeated identical tool call `{name}` ({count}x). Change parameters or summarize the result for the user."),
+                                                true,
+                                                None,
+                                            )
+                                        } else {
+                                            let (s, o, _, err, png) = run_local_tool(&name, &args);
+                                            (s, o, err, png)
+                                        }
+                                    }
+                                };
                                 let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {call_id:card_id,is_error,summary,
                                     diff_hunks:acp_client::tool_diff_from_output(&output),full_output:output.clone()}));
                                 let result: String = output.chars().take(4_000).collect();
@@ -17524,167 +17595,19 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 contents.push(serde_json::json!({"role":"user","parts":gemini_results}));
                             }
                         }
-                        let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {stop_reason:"end_turn".into(),total_duration_ms:0}));
+                        let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {
+                            stop_reason: if native_had_error {
+                                "error"
+                            } else if native_hit_max_steps {
+                                "max_steps"
+                            } else {
+                                "end_turn"
+                            }
+                            .into(),
+                            total_duration_ms: 0,
+                        }));
                         return;
                     }
-                    let (url, body_json) = if mode == "gemini" {
-                        let endpoint = format!("{base}/models/{bg_model}:generateContent");
-                        let mut contents: Vec<serde_json::Value> = bg_history
-                            .iter()
-                            .map(|(r, c)| {
-                                let g_role = if r == "assistant" { "model" } else { "user" };
-                                serde_json::json!({ "role": g_role, "parts": [{ "text": c }] })
-                            })
-                            .collect();
-                        let mut parts = vec![serde_json::json!({ "text": bg_prompt })];
-                        for (mime, b64) in &bg_images {
-                            parts.push(serde_json::json!({
-                                "inline_data": { "mime_type": mime, "data": b64 }
-                            }));
-                        }
-                        contents.push(serde_json::json!({ "role": "user", "parts": parts }));
-                        let mut payload = serde_json::json!({
-                            "system_instruction": { "parts": [{ "text": sys_prompt_shared }] },
-                            "contents": contents
-                        });
-                        if bg_effort != "off" && bg_effort != "minimal" {
-                            if let Some(obj) = payload.as_object_mut() {
-                                obj.insert(
-                                    "generationConfig".into(),
-                                    serde_json::json!({
-                                        "thinkingConfig": {
-                                            "includeThoughts": true
-                                        }
-                                    }),
-                                );
-                            }
-                        }
-                        (endpoint, payload.to_string())
-                    } else {
-                        let endpoint = if base.ends_with("/responses") {
-                            base.to_string()
-                        } else {
-                            format!("{base}/responses")
-                        };
-                        let mut resp_input: Vec<serde_json::Value> = bg_history
-                            .iter()
-                            .map(|(r, c)| serde_json::json!({ "role": r, "content": c }))
-                            .collect();
-                        resp_input.push(serde_json::json!({ "role": "user", "content": bg_prompt }));
-                        let payload = serde_json::json!({
-                            "model": bg_model,
-                            "instructions": sys_prompt_shared,
-                            "input": resp_input
-                        });
-                        (endpoint, payload.to_string())
-                    };
-                    match post_json(&url, &body_json) {
-                        Ok(out) => {
-                            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                                if let Some(err) = val.get("error") {
-                                    let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or(&raw);
-                                    let _ = tx.send(Err(format!("API error ({}): {msg}", bg_conn.name)));
-                                } else {
-                                    let mut thinking_txt = String::new();
-                                    let mut reply_txt = String::new();
-                                    match mode {
-                                        "anthropic" => {
-                                            if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
-                                                for blk in arr {
-                                                    match blk.get("type").and_then(|v| v.as_str()) {
-                                                        Some("thinking") => {
-                                                            if let Some(s) = blk.get("thinking").and_then(|v| v.as_str()) {
-                                                                thinking_txt.push_str(s);
-                                                            }
-                                                        }
-                                                        Some("text") => {
-                                                            if let Some(s) = blk.get("text").and_then(|v| v.as_str()) {
-                                                                reply_txt.push_str(s);
-                                                            }
-                                                        }
-                                                        _ => {}
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        "gemini" => {
-                                            if let Some(parts) = val.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
-                                                for p in parts {
-                                                    let is_th = p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
-                                                    if let Some(s) = p.get("text").and_then(|v| v.as_str()) {
-                                                        if is_th { thinking_txt.push_str(s); } else { reply_txt.push_str(s); }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            if let Some(output) = val.get("output").and_then(|v| v.as_array()) {
-                                                for item in output {
-                                                    if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
-                                                        for part in content {
-                                                            if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
-                                                                if let Some(s) = part.get("text").and_then(|v| v.as_str()) {
-                                                                    reply_txt.push_str(s);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if reply_txt.is_empty() {
-                                                if let Some(s) = val.get("output_text").and_then(|v| v.as_str()) {
-                                                    reply_txt.push_str(s);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if !thinking_txt.trim().is_empty() {
-                                        let _ = tx.send(Ok(AcpStreamEvent::ThinkingDelta {
-                                            block_id: "byok-think".into(),
-                                            text_delta: thinking_txt,
-                                            is_complete: true,
-                                            duration_ms: None,
-                                        }));
-                                    }
-                                    let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
-                                        message_id: "byok-reply".into(),
-                                        text_delta: if reply_txt.trim().is_empty() {
-                                            format!("({} returned empty text)", bg_conn.name)
-                                        } else {
-                                            reply_txt
-                                        },
-                                    }));
-                                    if let Some(u) = val.get("usage").or_else(|| val.get("usageMetadata")) {
-                                        let inp = u.get("prompt_tokens").or_else(|| u.get("input_tokens"))
-                                            .or_else(|| u.get("promptTokenCount")).and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let outp = u.get("completion_tokens").or_else(|| u.get("output_tokens"))
-                                            .or_else(|| u.get("candidatesTokenCount")).and_then(|v| v.as_u64()).unwrap_or(0);
-                                        if inp + outp > 0 {
-                                            let _ = tx.send(Ok(AcpStreamEvent::TokenUsageUpdated {
-                                                input_tokens: inp,
-                                                output_tokens: outp,
-                                                cache_read_tokens: 0,
-                                                context_window_max: bg_conn.context_window_for_usage(&bg_model, u),
-                                                is_cumulative_turn_total: false,
-                                            }));
-                                        }
-                                    }
-                                }
-                            } else {
-                                let msg = if !stderr.is_empty() { stderr } else { raw };
-                                let _ = tx.send(Err(format!("BYOK `{}` request failed: {msg}", bg_conn.name)));
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(format!("BYOK curl error: {e}")));
-                        }
-                    }
-                    let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {
-                        stop_reason: "end_turn".into(),
-                        total_duration_ms: 0,
-                    }));
                 });
 
                 let target_tid = self.current_thread().id.clone();

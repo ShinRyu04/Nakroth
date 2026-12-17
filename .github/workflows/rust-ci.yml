@@ -19,4 +19,4 @@ jobs:
       - name: Check Nakroth
         run: cargo check --release -j 2 -p nakroth
       - name: Test extension, language, and agent integrations
-        run: cargo test --release -j 2 -p vsix_ext -p lang -p acp_client -p git_ui --lib
+        run: cargo test --release -j 2 -p vsix_ext -p lang -p acp_client -p git_ui -p chat_core -p collab_relay -p agent_panel --lib

@@ -1,9 +1,9 @@
 ; Nakroth IDE — Windows x64 Production Installer (Inno Setup 6)
-; Builds: dist\Nakroth-Setup-1.0.1-x64.exe
+; Builds: dist\Nakroth-Setup-1.1.14-x64.exe
 
 #define MyAppName "Nakroth"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.13"
+#define MyAppVersion "1.1.14"
 #endif
 #define MyAppPublisher "ShinRyu04"
 #define MyAppURL "https://github.com/ShinRyu04/Nakroth"

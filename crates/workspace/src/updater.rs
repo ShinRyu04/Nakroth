@@ -63,6 +63,19 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
         (
+            "v1.1.14",
+            "2026-12-17",
+            "BYOK streaming & tool hardening, Codex 6.3-astra tool parity, DPAPI secret storage, and verified release installers.",
+            vec![
+                "Fixed BYOK OpenAI & Anthropic SSE `curl: (23)` write errors by draining stdout to EOF and sending auth headers via temporary `curl -K` config files (zero CLI/URL secret leaks).",
+                "Hardened BYOK tool execution: strict canonical workspace containment, argument validation, 3x identical-call loop guard, Gemini thinking/Responses error parity, and removed unsafe prose `<tool_call>` execution.",
+                "Wired previously unrouted provider variants (`CustomAcpCommand`, `NativeOllamaLocal`, `NativeOpenAi`, `NativeAnthropic`, `NativeGemini`, `NativeDeepSeek`).",
+                "Fixed Codex `gpt-6.3-astra` event/tool parsing (`item.updated`, `mcp_tool_call`, `web_search`, `todo_list`, `function_call`, `turn.failed`), `--skip-git-repo-check`, and scoped tool cards per turn without fabricating success.",
+                "Enforced `disabled_mcp_servers` across Claude, Codex, Protocol, and Custom ACP workers; fixed Fleet fail-closed routing, Copilot double subcommand, watchdog elapsed-turn guard, and permission delivery checks.",
+                "Upgraded Windows `SecretBox` to real DPAPI v2 encryption (with v1 fallback), auth-gated `/api/qr.svg`, clamped remote relay terminal `cd`, and enforced SHA-256 + trusted URL verification across in-app updater and shell/PowerShell installers.",
+            ],
+        ),
+        (
             "v1.1.13",
             "2026-12-12",
             "Source Control diffs, PR entry point, and collapsed thinking display.",
@@ -282,7 +295,11 @@ pub fn fetch_recent_release_changelog(current_version: &str, _latest_tag: &str) 
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     let parse = |s: &str| -> Vec<u32> {
-        s.trim_start_matches('v')
+        s.trim()
+            .trim_start_matches('v')
+            .split('-')
+            .next()
+            .unwrap_or("")
             .split('.')
             .filter_map(|p| p.parse::<u32>().ok())
             .collect()
@@ -447,6 +464,7 @@ pub fn check_for_available_update(current_version: &str) -> Result<Option<Availa
     let asset = resolve_platform_asset(&manifest.platforms, candidates)
         .cloned()
         .ok_or_else(|| anyhow!("manifest v{} has no asset for `{key}`", manifest.version))?;
+    validate_asset_checksum(&asset)?;
     let changelog = fetch_recent_release_changelog(current_version, &manifest.tag);
     Ok(Some(AvailableUpdate {
         version: manifest.version,
@@ -480,6 +498,8 @@ pub fn fetch_release_by_tag(tag: &str, current_version: &str) -> Result<Availabl
         changelog: fetch_recent_release_changelog(current_version, tag) })
 }
 
+const TRUSTED_RELEASE_URL_PREFIX: &str = "https://github.com/ShinRyu04/Nakroth/releases/download/";
+
 fn validate_asset_checksum(asset: &RemotePlatformAsset) -> Result<()> {
     let hash = asset.sha256.trim();
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -488,13 +508,17 @@ fn validate_asset_checksum(asset: &RemotePlatformAsset) -> Result<()> {
     if Path::new(&asset.filename).file_name().and_then(|s| s.to_str()) != Some(asset.filename.as_str()) {
         bail!("unsafe release package filename");
     }
+    let url = asset.url.trim();
+    if !url.starts_with(TRUSTED_RELEASE_URL_PREFIX) || url.contains("..") {
+        bail!("untrusted release download URL: {url}");
+    }
     Ok(())
 }
 
 pub fn download_and_verify_update(update: &AvailableUpdate) -> Result<PathBuf> {
     validate_asset_checksum(&update.asset)?;
     let dest = std::env::temp_dir().join(&update.asset.filename);
-    let tmp = dest.with_extension("part");
+    let tmp = std::env::temp_dir().join(format!("{}.part-{}", update.asset.filename, std::process::id()));
     let mut cmd = crate::hidden_command(curl_bin());
     cmd.args([
         "-fsSL",
@@ -544,7 +568,7 @@ pub fn launch_verified_installer(path: &Path) -> Result<()> {
                 .unwrap_or_else(|| Path::new("."))
                 .join(path.file_stem().and_then(|s| s.to_str()).unwrap_or("nakroth-update"));
             let ps_script = format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; Start-Process explorer.exe -ArgumentList '/select,{}'",
+                "$src = '{}'; $dst = '{}'; $exe = '{}'; Expand-Archive -LiteralPath $src -DestinationPath $dst -Force; Start-Process explorer.exe -ArgumentList ('/select,\"' + $exe + '\"')",
                 path.display().to_string().replace('\'', "''"),
                 extract_dir.display().to_string().replace('\'', "''"),
                 extract_dir.join("nakroth.exe").display().to_string().replace('\'', "''")
@@ -616,12 +640,19 @@ mod tests {
 
     #[test]
     fn release_package_requires_valid_checksum_and_safe_filename() {
-        let mut asset = RemotePlatformAsset { filename: "nakroth.zip".into(),
-            url: "https://example.com/nakroth.zip".into(), sha256: String::new(), size_mb: 1.0 };
+        let mut asset = RemotePlatformAsset {
+            filename: "nakroth.zip".into(),
+            url: "https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.14/nakroth.zip".into(),
+            sha256: String::new(),
+            size_mb: 1.0,
+        };
         assert!(validate_asset_checksum(&asset).is_err());
         asset.sha256 = "a".repeat(64);
         assert!(validate_asset_checksum(&asset).is_ok());
         asset.filename = "../nakroth.zip".into();
+        assert!(validate_asset_checksum(&asset).is_err());
+        asset.filename = "nakroth.zip".into();
+        asset.url = "https://evil.example.com/nakroth.zip".into();
         assert!(validate_asset_checksum(&asset).is_err());
     }
 

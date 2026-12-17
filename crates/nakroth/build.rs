@@ -9,7 +9,7 @@ fn main() {
         res.set("ProductName", "Nakroth");
         res.set("FileDescription", "Nakroth AI-First GPU Code Editor");
         res.set("CompanyName", "Nakroth Engineering");
-        res.set("LegalCopyright", "MIT");
+        res.set("LegalCopyright", "AGPL-3.0-only");
         if let Err(err) = res.compile() {
             println!("cargo:warning=winres failed: {err}");
         }

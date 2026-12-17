@@ -98,8 +98,11 @@ fn known_hosts_path() -> PathBuf {
 /// via `ssh-keyscan` + `ssh-keygen -lf -` and returns a structured prompt with key type & SHA-256 fingerprint.
 pub fn probe_ssh_host_key(host: &str, port: u16) -> Result<Option<SshHostKeyPrompt>, String> {
     let host_clean = host.trim();
-    if host_clean.is_empty() {
-        return Err("Empty SSH host".into());
+    if host_clean.is_empty()
+        || host_clean.starts_with('-')
+        || host_clean.chars().any(char::is_whitespace)
+    {
+        return Err("Invalid SSH host".into());
     }
     let port = if port == 0 { 22 } else { port };
     let kh_path = known_hosts_path();
@@ -113,7 +116,7 @@ pub fn probe_ssh_host_key(host: &str, port: u16) -> Result<Option<SshHostKeyProm
             let first = line.split_whitespace().next().unwrap_or("");
             if first
                 .split(',')
-                .any(|entry| entry.eq_ignore_ascii_case(&host_token) || entry.eq_ignore_ascii_case(host_clean))
+                .any(|entry| entry.eq_ignore_ascii_case(&host_token))
             {
                 return Ok(None); // Already trusted
             }
@@ -125,7 +128,7 @@ pub fn probe_ssh_host_key(host: &str, port: u16) -> Result<Option<SshHostKeyProm
     } else {
         "ssh-keyscan"
     });
-    scan.args(["-T", "4", "-p", &port.to_string(), host_clean]);
+    scan.args(["-T", "4", "-p", &port.to_string(), "--", host_clean]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -80,7 +80,14 @@ mod tests {
     #[test]
     fn context_meter_formats_nakroth_ratios_and_animator_transitions() {
         let m0 = ContextMeterState::default();
-        assert_eq!(m0.format_ratio_label(), "0/200k");
+        assert_eq!(m0.format_ratio_label(), "0/?");
+
+        let m_known = ContextMeterState {
+            used_tokens: 0,
+            max_tokens: 200_000,
+            ..Default::default()
+        };
+        assert_eq!(m_known.format_ratio_label(), "0/200k");
 
         let m1 = ContextMeterState {
             used_tokens: 5_900,

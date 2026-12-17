@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.13)"
+        description: "Release version (e.g. 1.1.14)"
         required: false
-        default: "1.1.13"
+        default: "1.1.14"
       target_os:
         description: "Which OS to build (all, windows, linux, macos)"
         required: false
@@ -27,17 +27,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Windows Runtime QA Gate (Tests & Parity Checks)
+        shell: pwsh
+        run: |
+          cargo test --release -j 2 -p chat_core -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p agent_panel -p cli_shim --lib
       - name: Install Inno Setup 6
         shell: pwsh
         run: choco install innosetup -y --no-progress
       - name: Build & Package Windows (.exe + .zip)
         shell: pwsh
         run: |
-          $ver = if ("${{ github.event.inputs.version }}") { "${{ github.event.inputs.version }}" } elseif ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}".TrimStart("v") } else { "1.0.1" }
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $ver = if ("${{ github.event.inputs.version }}") { "${{ github.event.inputs.version }}" } elseif ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}".TrimStart("v") } else { $cargoVer }
           .\scripts\bundle-windows.ps1 -Version $ver
       - uses: actions/upload-artifact@v4
         with:
           name: nakroth-windows-x64
+          if-no-files-found: error
           path: |
             dist/Nakroth-Setup-*-x64.exe
             dist/Nakroth-Windows-x64-Portable.zip
@@ -62,17 +68,18 @@ jobs:
           chmod +x /tmp/appimagetool
       - name: Linux Runtime QA Gate (Tests & Parity Checks)
         run: |
-          cargo test --release -j 2 -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p cli_shim
+          cargo test --release -j 2 -p chat_core -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p agent_panel -p cli_shim
       - name: Build & Package Linux (.deb + .rpm + .AppImage)
         run: |
           VER="${{ github.event.inputs.version }}"
           if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
-          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.0.1"; fi
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"; fi
           chmod +x scripts/linux/*.sh scripts/linux/nk
           APPIMAGETOOL=/tmp/appimagetool NAKROTH_VERSION="$VER" bash scripts/linux/build-linux-packages.sh
       - uses: actions/upload-artifact@v4
         with:
           name: nakroth-linux-x64
+          if-no-files-found: error
           path: |
             dist/nakroth_*_amd64.deb
             dist/nakroth-*.x86_64.rpm
@@ -88,17 +95,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: macOS Runtime QA Gate (Tests & Parity Checks)
         run: |
-          cargo test --release -j 2 -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p cli_shim
+          cargo test --release -j 2 -p chat_core -p collab_relay -p host -p lang -p vsix_ext -p acp_client -p agent_panel -p cli_shim
       - name: Build & Package macOS (.dmg + .pkg)
         run: |
           VER="${{ github.event.inputs.version }}"
           if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
-          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="1.0.1"; fi
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"; fi
           chmod +x scripts/macos/*.sh
           NAKROTH_VERSION="$VER" NAKROTH_MAC_ARCH="arm64" bash scripts/macos/build-macos-packages.sh
       - uses: actions/upload-artifact@v4
         with:
           name: nakroth-macos-arm64
+          if-no-files-found: error
           path: |
             dist/Nakroth-*-arm64.dmg
             dist/Nakroth-*-arm64.pkg
@@ -135,8 +143,8 @@ jobs:
           retention-days: 30
 
   publish-release:
-    name: Publish verified 1.1.13 update
-    if: github.repository == 'ShinRyu04/Nakroth' && github.event_name == 'push' && github.ref == 'refs/tags/v1.1.13'
+    name: Publish verified release (${{ github.ref_name }})
+    if: github.repository == 'ShinRyu04/Nakroth' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: stage-release
     runs-on: ubuntu-latest
     permissions:
@@ -151,7 +159,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --verify-tag --latest \
-            --title "Nakroth $GITHUB_REF_NAME" \
-            --notes-file docs/releases/v1.1.13.md
+          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --verify-tag --latest \
+              --title "Nakroth $GITHUB_REF_NAME" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --verify-tag --latest \
+              --title "Nakroth $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
