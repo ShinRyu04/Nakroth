@@ -1,8 +1,4 @@
-//! Level 3 Lazy On-Demand Edge WebView2 Extension Host & Media Preview Player:
-//! Zero RAM when idle. When a `.vsix` extension opens a Webview (`createWebviewPanel` or
-//! `registerWebviewViewProvider`), starts a lightweight loopback HTTP + `acquireVsCodeApi()` bridge
-//! on `127.0.0.1:<port>` with full MIME, HTTP Range audio/video streaming, CORS, CSP normalization,
-//! and bidirectional `postMessage` synced straight back to the Node Extension Host!
+//! Loopback transport for an extension panel and its declared resources.
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -14,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 fn build_prelude(panel_id: &str) -> String {
-    let safe_id = panel_id.replace('\'', "_").replace('"', "_");
+    let safe_id: String = panel_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')).collect();
     format!(
         r#"
 <style>
@@ -34,8 +30,19 @@ fn build_prelude(panel_id: &str) -> String {
   --vscode-focusBorder: #e11d48;
   --vscode-font-family: 'Segoe UI', system-ui, sans-serif;
   --vscode-font-size: 13px;
+  --vscode-editor-font-family: Consolas, monospace;
+  --vscode-editor-font-size: 14px;
+  --vscode-editor-font-weight: 400;
+  --vscode-sideBar-foreground: #e4e4e7;
+  --vscode-textLink-foreground: #75beff;
+  --vscode-widget-border: #3b3b43;
+  --vscode-list-hoverBackground: #28282e;
+  --vscode-editorWidget-background: #1c1c22;
+  --vscode-errorForeground: #ff8585;
+  --vscode-scrollbarSlider-background: #66667080;
 }}
-body.vscode-dark {{ background: var(--vscode-editor-background); color: var(--vscode-foreground); }}
+html, body {{ height: 100%; margin: 0; padding: 0; }}
+body.vscode-dark {{ font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); background: var(--vscode-editor-background); color: var(--vscode-foreground); }}
 </style>
 <script>
 (function(){{
@@ -48,7 +55,8 @@ body.vscode-dark {{ background: var(--vscode-editor-background); color: var(--vs
   window.acquireVsCodeApi = function() {{
     return {{
       postMessage: function(msg) {{
-        fetch('/__nakroth_msg', {{
+        if (window.chrome?.webview) {{ window.chrome.webview.postMessage({{kind:'message', data:msg}}); return; }}
+        fetch('./__nakroth_msg', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify(msg)
@@ -70,7 +78,7 @@ body.vscode-dark {{ background: var(--vscode-editor-background); color: var(--vs
   async function pollHost() {{
     while (true) {{
       try {{
-        const res = await fetch('/__nakroth_poll');
+        const res = await fetch('./__nakroth_poll');
         if (res.ok) {{
           const items = await res.json();
           for (const m of items) {{
@@ -78,14 +86,36 @@ body.vscode-dark {{ background: var(--vscode-editor-background); color: var(--vs
               window.location.reload();
               return;
             }}
-            window.dispatchEvent(new MessageEvent('message', {{ data: m }}));
+            window.postMessage(m, window.location.origin);
           }}
         }}
       }} catch (_) {{}}
       await new Promise(r => setTimeout(r, 120));
     }}
   }}
-  pollHost();
+  if (window.chrome?.webview) {{
+    const pending = [];
+    let listening = false;
+    const listen = window.addEventListener.bind(window);
+    const deliver = data => window.postMessage(data, window.location.origin);
+    window.addEventListener = function(type, handler, opts) {{
+      listen(type, handler, opts);
+      if (type === 'message' && handler && !listening) {{
+        listening = true;
+        queueMicrotask(() => pending.splice(0).forEach(deliver));
+      }}
+    }};
+    window.chrome.webview.addEventListener('message', e => {{
+      if (listening || window.onmessage) deliver(e.data);
+      else if (pending.length < 512) pending.push(e.data);
+    }});
+    listen('error', e => {{
+      if (e.target instanceof HTMLScriptElement && e.target.src) {{
+        window.chrome.webview.postMessage({{kind:'resourceError'}});
+      }}
+    }}, true);
+    window.addEventListener('load', () => window.chrome.webview.postMessage({{kind:'ready'}}), {{once:true}});
+  }} else {{ pollHost(); }}
 }})();
 </script>
 "#
@@ -100,18 +130,24 @@ pub struct WebviewBridgeServer {
     outbound_to_webview: Arc<Mutex<Vec<Value>>>,
     inbound_from_webview: Receiver<Value>,
     stop_flag: Arc<AtomicBool>,
+    served: Arc<AtomicBool>,
 }
 
 impl WebviewBridgeServer {
-    pub fn start(panel_id: String, title: String, initial_html: String) -> anyhow::Result<Self> {
+    pub fn start(panel_id: String, title: String, initial_html: String, session: String, roots: Vec<PathBuf>) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let url = format!("http://127.0.0.1:{port}/");
+        let authority = format!("127.0.0.1:{port}");
+        let prefix = format!("/{session}/");
+        let url = format!("http://{authority}{prefix}");
+        let roots: Vec<_> = roots.iter().filter_map(|path| path.canonicalize().ok()).collect();
 
         let html = Arc::new(Mutex::new(initial_html));
+        let served = Arc::new(AtomicBool::new(false));
+        let served_bg = served.clone();
         let outbound = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let (tx_in, rx_in) = mpsc::channel::<Value>();
+        let (tx_in, rx_in) = mpsc::sync_channel::<Value>(256);
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let html_bg = html.clone();
@@ -123,57 +159,64 @@ impl WebviewBridgeServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() { continue; }
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
-                        let mut buf = [0u8; 65_536];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        if n == 0 {
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                        let Ok((req, body)) = read_panel_request(&mut stream) else { continue };
+                        let Some((method, target)) = panel_route(&req, &authority, &prefix) else {
+                            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
                             continue;
-                        }
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req.lines().next().unwrap_or("");
-                        let mut parts = first_line.split_whitespace();
-                        let method = parts.next().unwrap_or("GET");
-                        let target = parts.next().unwrap_or("/");
-
-                        if method == "OPTIONS" {
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\n\r\n",
-                            );
-                        } else if method == "POST" && target.starts_with("/__nakroth_msg") {
-                            if let Some((_, body)) = req.split_once("\r\n\r\n") {
-                                if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-                                    let _ = tx_in.send(v);
-                                }
-                            }
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\n{}",
-                            );
-                        } else if target.starts_with("/__nakroth_poll") {
+                        };
+                        if method == "POST" && target == "__nakroth_msg" {
+                            let status = match serde_json::from_slice::<Value>(&body) {
+                                Ok(v) => if tx_in.try_send(v).is_ok() { "200 OK" } else { "503 Unavailable" },
+                                Err(_) => "400 Bad Request",
+                            };
+                            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                        } else if method == "GET" && target == "__nakroth_poll" {
                             let drained: Vec<Value> = out_bg
                                 .lock()
                                 .map(|mut g| std::mem::take(&mut *g))
                                 .unwrap_or_default();
                             let body = serde_json::to_string(&drained).unwrap_or_else(|_| "[]".into());
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
                             let _ = stream.write_all(resp.as_bytes());
-                        } else if let Some(q) = target.strip_prefix("/__nakroth_file?path=") {
+                        } else if let Some(asset) = target.strip_prefix("__nakroth_asset/") {
+                            let raw = asset.split(['?', '#']).next().unwrap_or_default();
+                            let path = percent_decode(&raw.replace('+', "%2B"));
+                            #[cfg(not(windows))]
+                            let path = format!("/{path}");
+                            if let Some(p) = panel_file(&roots, Path::new(&path)) {
+                                serve_local_file(&mut stream, &p, &req);
+                            } else {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                            }
+                        } else if let Some(q) = target.strip_prefix("__nakroth_file?path=") {
                             let raw_path = q.split('&').next().unwrap_or(q);
                             let decoded = percent_decode(raw_path);
-                            let p = PathBuf::from(&decoded);
-                            serve_local_file(&mut stream, &p, &req);
-                        } else {
-                            let raw_html = html_bg.lock().map(|g| g.clone()).unwrap_or_default();
-                            let page = inject_prelude(&raw_html, &pid_bg);
+                            if let Some(p) = panel_file(&roots, Path::new(&decoded)) {
+                                serve_local_file(&mut stream, &p, &req);
+                            } else {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                            }
+                        } else if target.is_empty() || target.starts_with('?') {
+                            let raw_html = html_bg.lock().map(|g| {
+                                served_bg.store(true, Ordering::Release);
+                                g.clone()
+                            }).unwrap_or_default();
+                            let page = inject_prelude(&raw_html, &pid_bg).replace("/__nakroth_file?path=", &format!("{prefix}__nakroth_file?path="));
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
                                 page.len(),
                                 page
                             );
                             let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -192,6 +235,7 @@ impl WebviewBridgeServer {
             outbound_to_webview: outbound,
             inbound_from_webview: rx_in,
             stop_flag,
+            served,
         })
     }
 
@@ -200,7 +244,7 @@ impl WebviewBridgeServer {
             .html
             .lock()
             .map(|mut g| {
-                let diff = *g != new_html;
+                let diff = self.served.load(Ordering::Acquire) && *g != new_html;
                 *g = new_html;
                 diff
             })
@@ -212,8 +256,18 @@ impl WebviewBridgeServer {
 
     pub fn push_host_message(&self, msg: Value) {
         if let Ok(mut g) = self.outbound_to_webview.lock() {
-            g.push(msg);
+            if msg["__nakroth_reload"] == true { g.retain(|v| v["__nakroth_reload"] != true); g.insert(0,msg); return; }
+            if g.len() < 512 { g.push(msg); }
         }
+    }
+
+    pub fn take_outbound(&self) -> Vec<Value> {
+        let Ok(mut queue) = self.outbound_to_webview.lock() else { return Vec::new() };
+        if let Some(index) = queue.iter().rposition(|item| item["__nakroth_reload"] == true) {
+            queue.drain(..=index);
+            return vec![serde_json::json!({"__nakroth_reload":true})];
+        }
+        std::mem::take(&mut *queue)
     }
 
     pub fn drain_inbound_messages(&self) -> Vec<Value> {
@@ -319,17 +373,64 @@ fn launch_edge_app_url(cache_dir: &Path, url: &str, width: u32, height: u32) -> 
     true
 }
 
+fn read_panel_request(mut input: impl Read) -> std::io::Result<(String, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 || bytes.len() > 16384 { return Err(std::io::ErrorKind::InvalidData.into()); }
+        bytes.extend_from_slice(&chunk[..n]);
+        if let Some(i) = bytes.windows(4).position(|x| x == b"\r\n\r\n") { break i + 4; }
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let length = head.lines().filter_map(|s| s.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map_or(Some(0), |(_, v)| v.trim().parse::<usize>().ok())
+        .filter(|&n| n <= 4 * 1024 * 1024).ok_or(std::io::ErrorKind::InvalidData)?;
+    let mut body = bytes.split_off(end);
+    let read = body.len().min(length);
+    body.resize(length, 0);
+    input.read_exact(&mut body[read..])?;
+    Ok((head, body))
+}
+
+fn panel_route<'a>(head: &'a str, authority: &str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let mut lines = head.lines();
+    let mut parts = lines.next()?.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?.strip_prefix(prefix)?;
+    let mut host = false;
+    let mut origin = false;
+    for (key, value) in lines.filter_map(|s| s.split_once(':')) {
+        if key.eq_ignore_ascii_case("host") {
+            if host || value.trim() != authority { return None; }
+            host = true;
+        }
+        if key.eq_ignore_ascii_case("origin") {
+            if value.trim().strip_prefix("http://") != Some(authority) { return None; }
+            origin = true;
+        }
+    }
+    (host && (method == "GET" || (method == "POST" && origin && target == "__nakroth_msg"))).then_some((method, target))
+}
+
+fn panel_file(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || !roots.iter().any(|root| path.starts_with(root) || root.to_string_lossy().strip_prefix(r"\\?\").is_some_and(|p| path.starts_with(p))) { return None; }
+    let resolved = path.canonicalize().ok()?;
+    (resolved.is_file() && roots.iter().any(|root| resolved.starts_with(root))).then_some(resolved)
+}
+
 fn serve_local_file(stream: &mut std::net::TcpStream, p: &Path, req: &str) {
     if !p.is_file() {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\n\r\n");
         return;
     }
-    let Ok(bytes) = std::fs::read(p) else {
+    let Ok(mut file) = std::fs::File::open(p) else {
         let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
         return;
     };
     let mime = guess_mime(p);
-    let total = bytes.len();
+    let Ok(meta) = file.metadata() else { return };
+    let total = meta.len() as usize;
     let range_hdr = req
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="))
@@ -344,19 +445,25 @@ fn serve_local_file(stream: &mut std::net::TcpStream, p: &Path, req: &str) {
         } else {
             e_str.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
         };
-        let slice = &bytes[start..=end];
+        if start > end || total == 0 || s_str.parse::<usize>().is_ok_and(|n| n >= total) {
+            let _ = write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n");
+            return;
+        };
         let hdr = format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n\r\n",
-            slice.len()
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n\r\n",
+            end - start + 1
         );
         let _ = stream.write_all(hdr.as_bytes());
-        let _ = stream.write_all(slice);
+        use std::io::{Seek, SeekFrom};
+        if file.seek(SeekFrom::Start(start as u64)).is_ok() {
+            let _ = std::io::copy(&mut file.take((end - start + 1) as u64), stream);
+        }
     } else {
         let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n\r\n"
         );
         let _ = stream.write_all(hdr.as_bytes());
-        let _ = stream.write_all(&bytes);
+        let _ = std::io::copy(&mut file, stream);
     }
 }
 
@@ -367,18 +474,8 @@ impl Drop for WebviewBridgeServer {
 }
 
 pub fn inject_prelude(html: &str, panel_id: &str) -> String {
-    // Strip restrictive VS Code CSP meta tags that block loopback http://127.0.0.1 assets & WASM/audio
-    let mut cleaned = html.replace("file:////__nakroth_file", "/__nakroth_file")
+    let cleaned = html.replace("file:////__nakroth_file", "/__nakroth_file")
         .replace("file:///__nakroth_file", "/__nakroth_file");
-    let low = cleaned.to_ascii_lowercase();
-    if let Some(meta_pos) = low.find("http-equiv=\"content-security-policy\"").or_else(|| low.find("http-equiv='content-security-policy'")) {
-        if let Some(tag_start) = cleaned[..meta_pos].rfind("<meta") {
-            if let Some(tag_end_rel) = cleaned[meta_pos..].find('>') {
-                let tag_end = meta_pos + tag_end_rel + 1;
-                cleaned.replace_range(tag_start..tag_end, "<!-- nakroth-csp-relaxed -->");
-            }
-        }
-    }
     let prelude = build_prelude(panel_id);
     if let Some(idx) = cleaned.to_ascii_lowercase().find("<head>") {
         let mut out = String::with_capacity(cleaned.len() + prelude.len());
@@ -391,13 +488,17 @@ pub fn inject_prelude(html: &str, panel_id: &str) -> String {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_encode_path(s: &str) -> String {
+    s.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) { String::from(byte as char) } else { format!("%{byte:02X}") }).collect()
+}
+
+pub(super) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(val) = s.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(val);
                 i += 3;
                 continue;
@@ -446,11 +547,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webview_prelude_relaxes_vscode_csp_and_fixes_file_prefix() {
+    fn panel_checks_origin_session_resource_roots_and_split_bodies() {
+        let authority = "127.0.0.1:17000";
+        let request = format!("POST /panel/__nakroth_msg HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Length: 5\r\n\r\n");
+        let (head, body) = read_panel_request(request.as_bytes().chain(&b"12345"[..])).unwrap();
+        assert_eq!(body, b"12345");
+        assert!(panel_route(&head, authority, "/panel/").is_some());
+        assert!(panel_route(&head, authority, "/other/").is_none());
+        assert!(panel_route(&head.replace("Origin: http://127.0.0.1", "Origin: http://example.net"), authority, "/panel/").is_none());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").canonicalize().unwrap();
+        assert!(panel_file(std::slice::from_ref(&root), &root.join("lib.rs")).is_some());
+        assert!(panel_file(std::slice::from_ref(&root), &root.join("../Cargo.toml")).is_none());
+    }
+
+    #[test]
+    fn webview_prelude_preserves_vscode_csp_and_fixes_file_prefix() {
         let raw = r#"<html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><script src="file:////__nakroth_file?path=C%3A%2Fapp.js"></script></head><body>Hi</body></html>"#;
         let out = inject_prelude(raw, "anime-panel");
         assert!(out.contains("window.acquireVsCodeApi"));
-        assert!(out.contains("nakroth-csp-relaxed"));
+        assert!(out.contains("window.postMessage(data, window.location.origin)"));
+        assert!(!out.contains("new MessageEvent("));
+        assert!(out.contains("default-src 'none'"));
         assert!(out.contains("/__nakroth_file?path=C%3A%2Fapp.js"));
         assert!(!out.contains("file:////__nakroth_file"));
         assert_eq!(guess_mime(Path::new("model.wasm")), "application/wasm");

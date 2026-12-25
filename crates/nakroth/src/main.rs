@@ -147,12 +147,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Post-boot working set trim after 1.5s
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let _ = memtrim::trim_working_set();
-    });
-
     let mut diff_pair: Option<(String, String)> = None;
     let mut initial_path: Option<String> = None;
     if let Some(pos) = args.iter().position(|a| a == "--diff") {

@@ -1,5 +1,6 @@
 pub mod ime;
 pub mod overlays;
+pub mod wrap;
 
 use editor_core::{BufferId, Point, Selection, TextBuffer};
 use gpui::{div, img, prelude::*, px, Div, Rgba};
@@ -43,7 +44,17 @@ impl Default for ViewportMetrics {
 
 impl ViewportMetrics {
     pub fn max_vertical_scroll(&self, total_rows: usize) -> f32 {
-        (total_rows as f32 * self.line_height_px - self.viewport_height_px).max(0.0)
+        self.max_vertical_scroll_with_beyond(total_rows, false)
+    }
+
+    pub fn max_vertical_scroll_with_beyond(&self, total_rows: usize, scroll_beyond_last_line: bool) -> f32 {
+        let height = if scroll_beyond_last_line { self.viewport_height_px.min(self.line_height_px) }
+            else { self.viewport_height_px };
+        (total_rows as f32 * self.line_height_px - height).max(0.0)
+    }
+
+    pub fn last_top_row(total: usize, visible: usize, beyond: bool) -> usize {
+        total.saturating_sub(if beyond { 1 } else { visible.max(1) })
     }
 
     pub fn max_horizontal_scroll(columns: usize, char_width: f32, viewport_width: f32) -> f32 {
@@ -71,13 +82,114 @@ pub struct EditorViewState {
     pub tab_size: usize,
     pub folded_starts: HashSet<usize>,
     pub fold_ranges: Vec<FoldRange>,
+    pub pending_change_since: Option<std::time::Instant>,
+    pub auto_save_since: Option<std::time::Instant>,
+    pub pending_format: Option<(u64, u64)>,
     pub git_gutter: HashMap<usize, GutterDiffKind>,
     pub breakpoints: HashSet<usize>,
     wrap_cache: HashMap<usize, Vec<String>>,
-    longest_line_cache: Option<(u64, usize)>,
+    longest_line_cache: std::cell::Cell<Option<(u64, usize, usize)>>,
+    visual_layout: std::cell::RefCell<Option<(u64, wrap::Layout)>>,
 }
 
+// Adapted for Nakroth from rokartur/rscode ca46d3a, native/crates/app/src/editor/auto_closing.rs.
+// Apache-2.0. See third-party/rscode for copyright and license notices.
+const AUTO_CLOSE_BEFORE_QUOTES: &str = ";:.,=}])> \n\t";
+const AUTO_CLOSE_BEFORE_BRACKETS: &str = "'\"`;:.,=}])> \n\t";
+
+const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
 impl EditorViewState {
+    pub fn word_boundary(&self, head: usize, right: bool) -> usize {
+        let rope = &self.buffer.rope;
+        let mut pos = rope.byte_to_char(head.min(rope.len_bytes()));
+        let mut group = None;
+        while if right { pos < rope.len_chars() } else { pos > 0 } {
+            let ch = rope.char(if right { pos } else { pos - 1 });
+            let separator = WORD_SEPARATORS.contains(ch);
+            if ch.is_whitespace() {
+                if group.is_some() { break; }
+            } else if group.is_some_and(|is_separator| is_separator != separator) {
+                break;
+            } else {
+                group = Some(separator);
+            }
+            if right { pos += 1; } else { pos -= 1; }
+        }
+        rope.char_to_byte(pos)
+    }
+
+    pub fn should_auto_close(&self, head: usize, typed: &str) -> bool {
+        if self.selections.first().is_some_and(|s| !s.is_empty()) { return true; }
+        let rope = &self.buffer.rope;
+        let at = rope.byte_to_char(head.min(rope.len_bytes()));
+        let quote = matches!(typed, "'" | "\"");
+        if quote && at > 0 {
+            let previous = rope.char(at - 1);
+            if previous == '\\' || (!previous.is_whitespace() && !WORD_SEPARATORS.contains(previous)) {
+                return false;
+            }
+        }
+        let allowed = if quote { AUTO_CLOSE_BEFORE_QUOTES } else { AUTO_CLOSE_BEFORE_BRACKETS };
+        at == rope.len_chars() || allowed.contains(rope.char(at))
+    }
+
+    pub fn indent_selection(&mut self, unit: &str, outdent: bool) -> bool {
+        let mut rows = std::collections::BTreeSet::new();
+        for selection in &self.selections {
+            let range = selection.range();
+            let start = self.buffer.byte_to_point(range.start).row;
+            let end = self.buffer.byte_to_point(range.end);
+            let last = if end.column == 0 && end.row > start { end.row - 1 } else { end.row };
+            rows.extend(start..=last);
+        }
+        let mut edits = Vec::new();
+        let mut after = self.selections.clone();
+        for row in rows.into_iter().rev() {
+            let start = self.buffer.rope.line_to_byte(row);
+            let removed = if outdent {
+                let line = self.buffer.rope.line(row);
+                let count = if line.chars().next() == Some('\t') { 1 } else {
+                    line.chars().take(self.tab_size.max(1)).take_while(|c| *c == ' ').count()
+                };
+                if count == 0 { continue; }
+                count
+            } else { 0 };
+            let inserted = if outdent { "" } else { unit };
+            for s in &mut after {
+                for pos in [&mut s.anchor, &mut s.head] {
+                    if *pos >= start { *pos = (*pos - start).saturating_sub(removed) + start + inserted.len(); }
+                }
+            }
+            edits.push(editor_core::TextEdit { range: start..start + removed, new_text: inserted.to_string() });
+        }
+        if !self.buffer.apply_edits(edits, self.selections.clone(), after.clone(), false) { return false; }
+        self.selections = after;
+        true
+    }
+    pub fn accept_format(&mut self, request: u64) -> bool {
+        let Some((id, version)) = self.pending_format else { return false };
+        if id != request { return false; }
+        self.pending_format = None;
+        !self.buffer.read_only && !self.buffer.is_dirty() && self.buffer.version == version
+    }
+
+    pub fn schedule_save(&mut self) {
+        self.pending_format = None;
+        let now = std::time::Instant::now();
+        self.pending_change_since = Some(now);
+        self.auto_save_since = Some(now);
+    }
+
+    pub fn take_due_save(&mut self, delay_ms: u64, now: std::time::Instant) -> bool {
+        if delay_ms == 0 { self.auto_save_since = None; return false; }
+        if self.auto_save_since.is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(delay_ms)) {
+            self.auto_save_since = None;
+            return !self.buffer.read_only;
+        }
+        false
+    }
+
     pub fn new(buffer: TextBuffer) -> Self {
         let mut s = Self {
             buffer,
@@ -88,10 +200,14 @@ impl EditorViewState {
             tab_size: 4,
             folded_starts: HashSet::new(),
             fold_ranges: Vec::new(),
+            pending_change_since: None,
+            auto_save_since: None,
+            pending_format: None,
             git_gutter: HashMap::new(),
             breakpoints: HashSet::new(),
             wrap_cache: HashMap::new(),
-            longest_line_cache: None,
+            longest_line_cache: std::cell::Cell::new(None),
+            visual_layout: Default::default(),
         };
         s.recompute_basic_folds();
         s
@@ -102,26 +218,85 @@ impl EditorViewState {
     }
 
     pub fn invalidate_horizontal_extent(&mut self) {
-        self.longest_line_cache = None;
+        self.longest_line_cache.set(None);
+        self.visual_layout.borrow_mut().take();
     }
 
-    pub fn longest_line_columns(&mut self) -> usize {
-        if let Some((version, columns)) = self.longest_line_cache {
-            if version == self.buffer.version {
-                return columns;
+    pub fn layout_for(&self, cols: usize, tab: usize) -> wrap::Layout {
+        let mut cache = self.visual_layout.borrow_mut();
+        if let Some((version,layout)) = cache.as_ref() {
+            if *version == self.buffer.version && layout.cols == cols && layout.tab == tab {
+                return layout.clone();
             }
         }
-        let columns = self.buffer.rope.lines()
-            .map(|line| line.to_string().trim_end_matches(['\r', '\n']).chars().count())
-            .max()
-            .unwrap_or(0);
-        self.longest_line_cache = Some((self.buffer.version, columns));
+        let layout = wrap::Layout::new(&self.buffer,cols,tab);
+        *cache = Some((self.buffer.version, layout.clone()));
+        layout
+    }
+
+    pub fn longest_line_columns(&self) -> usize { self.longest_with_tabs(self.tab_size) }
+
+    pub fn longest_with_tabs(&self, tab: usize) -> usize {
+        if let Some((version, size, columns)) = self.longest_line_cache.get() {
+            if size == tab && version == self.buffer.version { return columns; }
+            if size == tab && self.pending_change_since.is_some() {
+                return columns.max(wrap::display_width(&self.buffer.line_text(self.active_point().row),tab));
+            }
+        }
+        let columns = self.buffer.rope.lines().map(|line| {
+            if let Some(s) = line.as_str() { wrap::display_width(s.trim_end_matches('\n'),tab) }
+            else { wrap::display_width(line.to_string().trim_end_matches('\n'),tab) }
+        }).max().unwrap_or(0);
+        self.longest_line_cache.set(Some((self.buffer.version, tab, columns)));
         columns
     }
 
     pub fn active_point(&self) -> Point {
         let head = self.selections.first().map(|s| s.head).unwrap_or(0);
         self.buffer.byte_to_point(head)
+    }
+
+    pub fn newline_at(&self, offset: usize, unit: &str) -> (String, usize) {
+        let point = self.buffer.byte_to_point(offset);
+        let line = self.buffer.line_text(point.row);
+        let (before, after) = line.split_at(point.column);
+        let indent = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
+        let mut text = format!("\n{indent}");
+        let closer = match before.trim_end().chars().next_back() {
+            Some('{') => '}',
+            Some('[') => ']',
+            Some('(') => ')',
+            _ => return (text, offset + 1 + indent.len()),
+        };
+        text.push_str(unit);
+        let caret = offset + text.len();
+        if after.starts_with(closer) {
+            text.push('\n');
+            text.push_str(indent);
+        }
+        (text, caret)
+    }
+
+    pub fn has_wrap_cache(&self) -> bool {
+        !self.wrap_cache.is_empty()
+    }
+
+    pub fn cached_wrapped_ranges(&self, row: usize) -> Option<Vec<std::ops::Range<usize>>> {
+        self.wrap_cache.get(&row).map(|segments| {
+            let mut ranges = Vec::with_capacity(segments.len());
+            let mut start = 0usize;
+            for seg in segments {
+                let end = start + seg.len();
+                ranges.push(start..end);
+                start = end;
+            }
+            ranges
+        })
+    }
+
+    pub fn set_cached_wrapped_ranges(&mut self, row: usize, ranges: Vec<std::ops::Range<usize>>) {
+        let text = self.buffer.line_text(row);
+        self.wrap_cache.insert(row, ranges.into_iter().map(|r| text[r].to_string()).collect());
     }
 
     pub fn toggle_soft_wrap(&mut self) {
@@ -151,9 +326,8 @@ impl EditorViewState {
     pub fn recompute_basic_folds(&mut self) {
         self.fold_ranges.clear();
         let mut stack: Vec<usize> = Vec::new();
-        let max_scan = self.buffer.len_lines().min(50_000);
-        for row in 0..max_scan {
-            let line = self.buffer.line_text(row);
+        self.wrap_cache.clear();
+        for (row, line) in self.buffer.rope.lines().take(50_000).enumerate() {
             for ch in line.chars() {
                 if ch == '{' {
                     stack.push(row);
@@ -176,24 +350,9 @@ impl EditorViewState {
         if !self.soft_wrap {
             return vec![self.buffer.line_text(row)];
         }
-        if let Some(cached) = self.wrap_cache.get(&row) {
-            return cached.clone();
-        }
         let line = self.buffer.line_text(row);
-        let max_cols = self.wrap_columns.max(20);
-        let mut parts = Vec::new();
-        let mut current = String::new();
-        for word in line.split_inclusive(' ') {
-            if !current.is_empty() && current.chars().count() + word.chars().count() > max_cols {
-                parts.push(std::mem::take(&mut current));
-            }
-            current.push_str(word);
-        }
-        if !current.is_empty() || parts.is_empty() {
-            parts.push(current);
-        }
-        self.wrap_cache.insert(row, parts.clone());
-        parts
+        let wrapper = wrap::LineWrapper::with_tab(&line,self.wrap_columns,self.tab_size);
+        wrapper.wrap_ranges().iter().map(|range| line[range.clone()].to_string()).collect()
     }
 
     pub fn gutter_width_px(&self) -> f32 {
@@ -338,12 +497,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_response_must_match_the_last_saved_snapshot() {
+        let mut ed = EditorViewState::new(editor_core::TextBuffer::from_str(editor_core::BufferId(1), "test"));
+        ed.pending_format = Some((4, 0));
+        assert!(!ed.accept_format(3));
+        assert!(ed.accept_format(4));
+        assert!(!ed.accept_format(4));
+        ed.pending_format = Some((5, 0));
+        ed.buffer.version += 1;
+        assert!(!ed.accept_format(5));
+    }
+
+    #[test]
+    fn auto_save_deadlines_follow_each_edited_buffer() {
+        let mut first = EditorViewState::new(editor_core::TextBuffer::from_str(editor_core::BufferId(1), "first"));
+        let mut second = EditorViewState::new(editor_core::TextBuffer::from_str(editor_core::BufferId(2), "second"));
+        first.schedule_save();
+        let now = first.auto_save_since.unwrap();
+        let deadline = now + std::time::Duration::from_millis(100);
+        second.auto_save_since = Some(deadline);
+        assert!(!second.take_due_save(100, deadline));
+        assert!(first.take_due_save(100, deadline));
+        assert!(!first.take_due_save(100, deadline));
+        assert!(!second.take_due_save(0, deadline));
+        assert!(second.auto_save_since.is_none());
+    }
+
+    #[test]
     fn scroll_limits_keep_the_last_line_at_the_bottom_and_allow_wide_lines() {
         let viewport = ViewportMetrics { viewport_height_px: 200.0, line_height_px: 20.0, ..Default::default() };
         assert_eq!(viewport.max_vertical_scroll(4), 0.0);
+        for n in [0, 1, 4, 10, 68] {
+            for beyond in [false, true] {
+                let row = ViewportMetrics::last_top_row(n, 10, beyond);
+                assert_eq!(viewport.max_vertical_scroll_with_beyond(n, beyond), row as f32 * 20.0);
+            }
+        }
         assert_eq!(viewport.max_vertical_scroll(68), 1160.0);
         assert_eq!(ViewportMetrics::max_horizontal_scroll(300, 8.0, 400.0), 2016.0);
         assert_eq!(ViewportMetrics::max_horizontal_scroll(20, 8.0, 400.0), 0.0);
+    }
+
+    #[test]
+    fn scrollbar_reuses_width_during_typing_then_remeasures() {
+        let mut ed = EditorViewState::from_text(2, "abc\nlonger");
+        assert_eq!(ed.longest_line_columns(), 6);
+        ed.pending_change_since = Some(std::time::Instant::now());
+        ed.buffer.apply_edits(vec![editor_core::TextEdit { range: 4..10, new_text: "x".into() }], vec![], vec![], false);
+        assert_eq!(ed.longest_line_columns(), 6);
+        ed.pending_change_since = None;
+        assert_eq!(ed.longest_line_columns(), 3);
     }
 
     #[test]
@@ -353,7 +556,7 @@ mod tests {
         let before = vec![Selection::caret(0)];
         let replacement = editor_core::TextEdit { range: 6..306, new_text: "tiny".into() };
         assert!(state.buffer.apply_edits(vec![replacement], before.clone(), before, false));
-        assert_eq!(state.longest_line_columns(), 6);
+        assert_eq!(state.longest_line_columns(), "short".chars().count());
     }
 
     #[test]
@@ -363,6 +566,38 @@ mod tests {
         let range = vm.visible_row_range(100_000);
         assert!(range.len() <= 50, "only visible + overscan rows should render");
         assert!(range.start >= 49_996 && range.end <= 50_050);
+    }
+
+    #[test]
+    fn word_boundaries_and_pairs_respect_code_tokens() {
+        let ed = EditorViewState::from_text(3, "café.foo bar");
+        assert_eq!(ed.word_boundary(0, true), 5);
+        assert_eq!(ed.word_boundary(9, false), 6);
+        assert!(!ed.should_auto_close(0, "("));
+        assert!(!ed.should_auto_close(5, "'"));
+        assert!(ed.should_auto_close(5, "("));
+        assert!(ed.should_auto_close(9, "["));
+    }
+
+    #[test]
+    fn block_indent_preserves_selection_and_undo() {
+        let mut ed = EditorViewState::from_text(3, "α\nb\nc");
+        ed.selections = vec![Selection { anchor: 5, head: 0, goal_column: None }];
+        ed.tab_size = 2;
+        assert!(ed.indent_selection("  ", false));
+        assert_eq!(ed.buffer.rope.to_string(), "  α\n  b\nc");
+        assert!(ed.indent_selection("  ", true));
+        assert_eq!(ed.buffer.rope.to_string(), "α\nb\nc");
+        assert_eq!(ed.selections[0].range(), 0..5);
+        ed.buffer.undo();
+        assert_eq!(ed.buffer.rope.to_string(), "  α\n  b\nc");
+    }
+
+    #[test]
+    fn enter_preserves_indent_and_expands_pairs() {
+        let ed = EditorViewState::from_text(1, "  {}\n\tfoo");
+        assert_eq!(ed.newline_at(3, "  "), ("\n    \n  ".into(), 8));
+        assert_eq!(ed.newline_at(9, "\t"), ("\n\t".into(), 11));
     }
 
     #[test]

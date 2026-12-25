@@ -634,7 +634,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
         .overflow_hidden()
         .bg(t.bg_editor)
         .child(tab_strip)
-        .child(breadcrumbs);
+        .when(!matches!(tab.kind, OpenDocumentKind::ExtensionWebview { .. }), |s| s.child(breadcrumbs));
 
     if ws.editor_find_open {
         let find_focused = ws.input_target == InputTarget::EditorFind;
@@ -1857,6 +1857,48 @@ fn render_code_document_preview(
     stage.child(scroll_pane)
 }
 
+fn styled_code_segment(
+    line: &str, range: std::ops::Range<usize>, colors: &[(std::ops::Range<usize>, Rgba)], tab: usize,
+) -> (gpui::StyledText, usize) {
+    use editor_view::wrap::display_width;
+    let segment = &line[range.clone()];
+    let mut expanded = String::with_capacity(segment.len());
+    let mut tabs = Vec::new();
+    let mut last = 0;
+    let mut cells = 0;
+    for (i,_) in segment.match_indices('\t') {
+        let run = &segment[last..i];
+        expanded.push_str(run);
+        cells += display_width(run,tab);
+        let pad = tab - cells % tab;
+        expanded.extend(std::iter::repeat_n(' ',pad));
+        cells += pad;
+        last = i+1;
+        tabs.push((last,expanded.len()-last));
+    }
+    expanded.push_str(&segment[last..]);
+    cells += display_width(&segment[last..],tab);
+    let index = |byte: usize| {
+        let at = byte - range.start;
+        let count = tabs.partition_point(|(end,_)| *end <= at);
+        at + if count==0 {0} else {tabs[count-1].1}
+    };
+    let first = colors.partition_point(|(span,_)| span.end <= range.start);
+    let mut runs = Vec::new();
+    let mut previous = range.start;
+    for (span, color) in &colors[first..] {
+        if span.start >= range.end { break; }
+        let a = span.start.max(previous);
+        let b = span.end.min(range.end);
+        if a < b && line.get(a..b).is_some() {
+            runs.push((index(a)..index(b), gpui::HighlightStyle {color:Some((*color).into()), ..Default::default()}));
+            previous = b;
+        }
+    }
+    if expanded.is_empty() { expanded.push(' '); }
+    (gpui::StyledText::new(expanded).with_highlights(runs),cells)
+}
+
 fn render_code_editor(
     ws: &NakrothRootWindow,
     ed: &editor_view::EditorViewState,
@@ -1866,7 +1908,8 @@ fn render_code_editor(
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let split_same_tab = right_pane && ws.primary_tab_idx == ws.split_tab_idx;
-    let viewport = if split_same_tab { &ws.split_viewport } else { &ed.viewport };    let t = &ws.theme;
+    let viewport = if split_same_tab { &ws.split_viewport } else { &ed.viewport };
+    let t = &ws.theme;
     let palette = ws.project_palette();
     let lang = LanguageId::from_path(path);
     let is_large_file = ed.buffer.len_bytes() >= crate::v112_features::LARGE_FILE_GUARD_BYTES;
@@ -1898,20 +1941,22 @@ fn render_code_editor(
     let line_h = ws.editor_line_height_px();
     let editor_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
     let cursor_style = ws.settings.editor_cursor_style.as_str();
-    let visible_rows = ws.editor_visible_rows();
-    let available_width = ws.last_viewport_w - 50.0
-        - if ws.docks.left_visible { ws.docks.left_width } else { 0.0 }
-        - if ws.docks.right_visible { ws.docks.right_width } else { 0.0 }
-        - if ws.web_preview_split.open { 420.0 } else { 0.0 };
-    let pane_width = if ws.split_tab_idx.is_some() { available_width / 2.0 } else { available_width };
-    let editor_width = (pane_width - 90.0
-        - if ws.settings.minimap_enabled && !is_large_file { 84.0 } else { 0.0 }).max(120.0);
-    let max_y = (total_lines as f32 - visible_rows as f32).max(0.0) * line_h;
-    let first_row = ((viewport.scroll_offset_y.min(max_y) / line_h).floor() as usize)
-        .min(total_lines.saturating_sub(1));
-    let end_row = (first_row + visible_rows + 2).min(total_lines);
-    let focused_editor = ws.input_target == InputTarget::Editor;
-
+    let visible_rows = ws.pane_rows(right_pane);
+    let (layout,editor_width) = ws.editor_layout(ed,right_pane);
+    let char_w = ws.editor_cell_width();
+    let wrap_enabled = layout.cols > 0;
+    let scroll_x = if wrap_enabled {0.} else {viewport.scroll_offset_x};
+    let total_visual_lines = layout.total;
+    let (active_visual_row, active_visual_col) = layout.position(&ed.buffer,active_pt);
+    let max_y = editor_view::ViewportMetrics::last_top_row(layout.total,visible_rows,ws.settings.scroll_beyond_last_line) as f32 * line_h;
+    let visual_row_start = ((viewport.scroll_offset_y.min(max_y) / line_h).floor() as usize).min(layout.total.saturating_sub(1));
+    let visual_end = (visual_row_start + visible_rows + 3).min(layout.total);
+    let first_row = layout.source_row(visual_row_start);
+    let end_row = layout.source_row(visual_end.saturating_sub(1)) + 1;
+    let focused_editor = ws.input_target == InputTarget::Editor && ws.active_tab_idx == Some(tab_idx)
+        && (ws.split_tab_idx.is_none() || ws.split_focused_right == right_pane);
+    let bounds_slot = ws.editor_bounds[right_pane as usize].clone();
+    let tab_size = layout.tab;
     let mut lines_col = v_flex()
         .relative()
         .flex_1()
@@ -1921,9 +1966,11 @@ fn render_code_editor(
         .bg(ws.surface_bg_for(crate::v112_features::GlassSurfaceKind::Content, t.bg_editor))
         .font_family(editor_font)
         .overflow_hidden()
+        .child(gpui::canvas(|_,_,_| (), move |bounds,(),window,_| {
+            if bounds_slot.replace(Some(bounds)).is_none_or(|old| old.size != bounds.size) { window.refresh(); }
+        }).absolute().inset_0())
         .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
             let line_h = this.editor_line_height_px();
-            let visible_rows = this.editor_visible_rows();
             let dy = ev.delta.pixel_delta(px(line_h)).y;
             let delta_f: f32 = dy.into();
             let dx: f32 = ev.delta.pixel_delta(px(line_h)).x.into();
@@ -1933,20 +1980,20 @@ fn render_code_editor(
                 ..
             }) = this.open_tabs.get_mut(tab_idx)
             {
-                let total = ed_mut.buffer.len_lines();
-                let longest = if !this.settings.word_wrap { ed_mut.longest_line_columns() } else { 0 };
+                let total = if wrap_enabled { total_visual_lines } else { ed_mut.buffer.len_lines() };
+                let longest = if !wrap_enabled { ed_mut.longest_with_tabs(tab_size) } else { 0 };
                 let viewport = if split_same_tab { &mut this.split_viewport }
                     else { &mut ed_mut.viewport };
                 viewport.line_height_px = line_h;
                 viewport.viewport_height_px = visible_rows as f32 * line_h;
-                let max_y = viewport.max_vertical_scroll(total);
+                let max_y = viewport.max_vertical_scroll_with_beyond(total, this.settings.scroll_beyond_last_line);
                 if !ev.modifiers.shift || dx.abs() >= 0.5 {
                     viewport.scroll_offset_y =
                         (viewport.scroll_offset_y - delta_f).clamp(0.0, max_y);
                 }
                 if !this.settings.word_wrap && horizontal.abs() >= 0.5 {
                     let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
-                        longest, (this.settings.editor_font_size * 0.60).max(5.5), editor_width,
+                        longest, char_w, editor_width,
                     );
                     viewport.scroll_offset_x =
                         (viewport.scroll_offset_x - horizontal).clamp(0.0, max_x);
@@ -2075,10 +2122,6 @@ fn render_code_editor(
 
     for row in first_row..end_row {
         let is_active = row == active_pt.row;
-        let extra_col_on_row = secondary_carets
-            .iter()
-            .find(|(r, _)| *r == row)
-            .map(|(_, c)| *c);
         let is_selected_row = has_selection && row >= sel_start_row && row <= sel_end_row;
         let text = ed.buffer.line_text(row);
         let spans = if is_large_file {
@@ -2088,7 +2131,7 @@ fn render_code_editor(
         };
 
         // Inline 3-Way Git Merge Conflict Action Strip above `<<<<<<<` markers
-        if text.trim_start().starts_with("<<<<<<<") {
+        if layout.top(row) >= visual_row_start && text.trim_start().starts_with("<<<<<<<") {
             let mk_btn = |lbl: &'static str, choice: u8, col_accent: Rgba, cx: &mut Context<NakrothRootWindow>| {
                 div()
                     .px(px(6.0))
@@ -2126,336 +2169,174 @@ fn render_code_editor(
             );
         }
 
-        let row_line_len = text.len();
-        let mut code_row = h_flex()
-            .w(px((text.chars().count() as f32 * (font_sz * 0.60).max(5.5) + 24.0)
-                .max(editor_width + viewport.scroll_offset_x)))
-            .flex_shrink_0()
-            .relative()
-            .left(px(-viewport.scroll_offset_x))
-            .pl(px(10.0))
-            .pr(px(12.0))
-            .items_center()
-            .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, _cx| {
-                if !this.lsp_popup_completions.is_empty() || row_line_len == 0 {
-                    return;
+        let colors: Vec<_> = if spans.is_empty() && !is_large_file {
+            let ext = path.extension().and_then(|e|e.to_str()).unwrap_or_default();
+            ws.vsix_runtime.highlight_line(ext,&text).into_iter().map(|(r,k)| (r,vsix_token_color(k,&t.syntax))).collect()
+        } else {
+            spans.into_iter().map(|s| (s.byte_range,s.capture.color(&t.syntax))).collect()
+        };
+        let line = layout.segments(&text);
+        let start = layout.top(row);
+        let selected = if row == sel_start_row {sel_start_pt.column} else {0}
+            ..if row == sel_end_row {sel_end_pt.column} else {text.len()};
+        for (visual_line, range) in line.wrap_ranges().iter().enumerate()
+            .take(visual_end.saturating_sub(start)).skip(visual_row_start.saturating_sub(start)) {
+            let visual = start + visual_line;
+            let segment = &text[range.clone()];
+            let (styled, width) = styled_code_segment(&text, range.clone(), &colors, tab_size);
+            let mut code_row = div().relative().flex_shrink_0().h(px(line_h)).whitespace_nowrap()
+                .w(px((width as f32 * char_w + 24.0).max(editor_width+scroll_x)))
+                .left(px(-scroll_x)).text_size(px(font_sz)).line_height(px(line_h)).text_color(t.text_primary)
+                .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, _cx| {
+                    if !this.lsp_popup_completions.is_empty() || this.active_tab_idx != Some(tab_idx) { return; }
+                    let byte = this.editor_hit(tab_idx,right_pane,visual,ev.position.x.into());
+                    let Some(crate::OpenTab{kind:OpenDocumentKind::Code(ed),..}) = this.open_tabs.get(tab_idx) else {return};
+                    let Some(source) = ed.buffer.rope.get_line(row) else { return };
+                    let scalar = source.byte_to_char(byte.min(source.len_bytes()));
+                    if !this.editor_hover_pending.is_some_and(|(r,c,_)| r==row && c.abs_diff(scalar)<=2) {
+                        this.provider_requests.remove("hov");
+                        this.editor_hover_pending = Some((row,scalar,std::time::Instant::now()));
+                    }
+                }));
+            let x_at = |byte: usize| {
+                let local = byte.clamp(range.start,range.end)-range.start;
+                10. + editor_view::wrap::display_width(&segment[..editor_view::wrap::floor_char_boundary(segment,local)],tab_size) as f32 * char_w
+            };
+            if is_selected_row {
+                let from = selected.start.max(range.start);
+                let to = selected.end.min(range.end);
+                let newline = row < sel_end_row && range.end==text.len();
+                if from < to || newline {
+                    let width = x_at(to) - x_at(from) + if newline { char_w } else { 0. };
+                    code_row = code_row.child(div().absolute().left(px(x_at(from))).top_0().h_full()
+                        .w(px(width.max(1.))).bg(Rgba{a:0.34,..palette.primary}));
                 }
-                let mx: f32 = ev.position.x.into();
-                let left_off = if this.docks.left_visible {
-                    44.0 + this.docks.left_width
-                } else {
-                    44.0
-                } + 62.0;
-                let char_w = font_sz.max(10.0) * 0.60;
-                let col_est = (((mx - left_off + this.open_tabs.get(tab_idx).and_then(|tab| {
-                    if split_same_tab { Some(this.split_viewport.scroll_offset_x) }
-                    else if let OpenDocumentKind::Code(ed) = &tab.kind { Some(ed.viewport.scroll_offset_x) }
-                    else { None }
-                }).unwrap_or(0.0)) / char_w).round().max(0.0) as usize)
-                    .min(row_line_len.saturating_sub(1));
-                let same_cell = this
-                    .editor_hover_pending
-                    .is_some_and(|(pr, pc, _)| pr == row && pc.abs_diff(col_est) <= 2);
-                if !same_cell {
-                    this.editor_hover_pending = Some((row, col_est, std::time::Instant::now()));
+            }
+            code_row = code_row.child(div().absolute().top_0().left(px(10.)).whitespace_nowrap().child(styled));
+            if focused_editor {
+                for &(_, byte) in secondary_carets.iter().filter(|(r,_)| *r == row)
+                    .chain(std::iter::once(&(active_pt.row, active_pt.column)).filter(|(r,_)| *r==row)) {
+                    if line.visual_position(byte).0 != visual_line { continue; }
+                    let (w,h,y) = match cursor_style {
+                        "block" => (char_w,line_h-4.,2.),
+                        "underline" => (char_w,2.,line_h-3.),
+                        _ => (2.,line_h-4.,2.),
+                    };
+                    code_row = code_row.child(div().absolute().left(px(x_at(byte))).top(px(y)).w(px(w)).h(px(h))
+                        .bg(Rgba{a:if cursor_style=="block" {0.55} else {1.},..palette.primary}));
                 }
-            }));
-        if !ws.settings.word_wrap {
-            code_row = code_row.whitespace_nowrap();
-        }
-        if is_selected_row {
-            let mut s_col = if row == sel_start_row {
-                sel_start_pt.column.min(text.len())
+                if is_active && !has_selection && visual==active_visual_row && active_pt.column==range.end {
+                    if let Some(ghost)=ws.editor_ghost_text.as_deref().filter(|s| !s.is_empty()) {
+                        let count = ghost.lines().count().saturating_sub(1);
+                        let hint = if count > 0 {format!("+{count}L · Tab")} else {"Tab".into()};
+                        code_row = code_row.child(h_flex().absolute().left(px(x_at(active_pt.column)+2.)).top_0()
+                            .gap(px(6.)).text_color(t.text_muted).child(ghost.lines().next().unwrap_or_default().to_owned())
+                            .child(div().text_size(px(10.)).bg(t.bg_elevated).child(hint)));
+                    }
+                }
+            }
+            let row_bg = if is_active {
+                Rgba { a: 0.06, ..palette.primary }
             } else {
-                0
+                t.bg_editor
             };
-            let mut e_col = if row == sel_end_row {
-                sel_end_pt.column.min(text.len())
-            } else {
-                text.len()
-            };
-            while s_col > 0 && !text.is_char_boundary(s_col) {
-                s_col -= 1;
-            }
-            while e_col < text.len() && !text.is_char_boundary(e_col) {
-                e_col += 1;
-            }
-            if e_col < s_col {
-                e_col = s_col;
-            }
-            let pre = &text[..s_col];
-            let mid = &text[s_col..e_col];
-            let post = &text[e_col..];
-            if !pre.is_empty() {
-                code_row = code_row.child(
-                    div()
-                        .text_size(px(font_sz))
-                        .text_color(t.text_primary)
-                        .child(pre.to_string()),
-                );
-            }
-            code_row = code_row.child(
-                div()
-                    .bg(Rgba { a: 0.34, ..palette.primary })
-                    .rounded(px(2.0))
-                    .text_size(px(font_sz))
-                    .text_color(t.text_primary)
-                    .child(if mid.is_empty() { " ".to_string() } else { mid.to_string() }),
-            );
-            if !post.is_empty() {
-                code_row = code_row.child(
-                    div()
-                        .text_size(px(font_sz))
-                        .text_color(t.text_primary)
-                        .child(post.to_string()),
-                );
-            }
-        } else if ((is_active && !has_selection) || extra_col_on_row.is_some()) && focused_editor {
-            let col_b = if is_active && !has_selection {
-                active_pt.column.min(text.len())
-            } else {
-                extra_col_on_row.unwrap_or(0).min(text.len())
-            };
-            let mut split_at = col_b;
-            while split_at > 0 && !text.is_char_boundary(split_at) {
-                split_at -= 1;
-            }
-            let (left_part, right_part) = text.split_at(split_at);
-            code_row = code_row
+
+            let mut row_el = h_flex()
+                .flex_shrink_0()
+                .h(px(line_h))
+                .w_full()
+                .min_w_0()
+                .bg(row_bg)
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                        this.focus_editor_pane(tab_idx, right_pane);
+                        this.input_target = InputTarget::Editor;
+                        this.input_all_selected = false;
+                        this.active_context_menu = None;
+                        let mx: f32 = ev.position.x.into();
+                        let col = this.editor_hit(tab_idx, right_pane, visual, mx);
+                        if ev.click_count >= 3 {
+                            this.select_editor_line(row);
+                        } else if ev.click_count == 2 {
+                            this.select_editor_word_at(row, col);
+                        } else if ev.modifiers.shift {
+                            this.extend_editor_selection_to(row, col);
+                        } else {
+                            this.move_editor_cursor_to_point(row, col);
+                            this.editor_mouse_selecting = true;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, cx| {
+                    if this.editor_mouse_selecting {
+                        let mx: f32 = ev.position.x.into();
+                        let col = this.editor_hit(tab_idx, right_pane, visual, mx);
+                        this.extend_editor_selection_to(row, col);
+                        cx.notify();
+                    }
+                }))
                 .child(
                     div()
-                        .text_size(px(font_sz))
-                        .text_color(t.text_primary)
-                        .child(left_part.to_string()),
-                )
-                .child(match cursor_style {
-                    "block" => div()
-                        .w(px((font_sz * 0.6).max(7.0)))
-                        .h(px(line_h - 4.0))
-                        .bg(Rgba { a: 0.72, ..palette.primary }),
-                    "underline" => div()
-                        .w(px((font_sz * 0.6).max(7.0)))
-                        .h(px(2.0))
-                        .mt(px((line_h - 6.0).max(4.0)))
-                        .bg(palette.primary),
-                    _ => div()
                         .w(px(2.0))
-                        .h(px(line_h - 4.0))
-                        .bg(palette.primary),
-                });
-            if is_active && !has_selection {
-                if let Some(ghost) = ws.editor_ghost_text.as_deref() {
-                    if !ghost.is_empty() {
-                        let first_ghost = ghost.lines().next().unwrap_or(ghost);
-                        let extra_lines = ghost.lines().count().saturating_sub(1);
-                        let chip_txt = if extra_lines > 0 {
-                            format!("+{extra_lines}L · Tab")
+                        .h_full()
+                        .bg(if is_active {
+                            palette.primary
                         } else {
-                            "Tab".to_string()
-                        };
-                        code_row = code_row
-                            .child(
-                                div()
-                                    .text_size(px(font_sz))
-                                    .italic()
-                                    .text_color(Rgba { a: 0.46, ..t.text_muted })
-                                    .child(first_ghost.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(6.0))
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .bg(Rgba { a: 0.55, ..t.bg_elevated })
-                                    .border_1()
-                                    .border_color(t.border_hairline)
-                                    .text_size(px(9.5))
-                                    .text_color(t.text_muted)
-                                    .child(chip_txt),
-                            );
-                    }
-                }
-            }
-            code_row = code_row.child(
-                div()
-                    .text_size(px(font_sz))
-                    .text_color(t.text_primary)
-                    .child(right_part.to_string()),
-            );
-        } else if spans.is_empty() {
-            let file_ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("");
-            let vsix_spans = ws.vsix_runtime.highlight_line(file_ext, &text);
-            if vsix_spans.is_empty() {
-                code_row = code_row.child(
-                    div()
-                        .text_size(px(font_sz))
-                        .text_color(t.text_primary)
-                        .child(if text.is_empty() { " ".to_string() } else { text.clone() }),
-                );
-            } else {
-                let mut cursor = 0usize;
-                for (range, kind) in vsix_spans {
-                    if range.start > cursor && range.start <= text.len() {
-                        code_row = code_row.child(
-                            div()
-                                .text_size(px(font_sz))
-                                .text_color(t.text_primary)
-                                .child(text[cursor..range.start].to_string()),
-                        );
-                    }
-                    if range.end <= text.len() && range.start < range.end {
-                        code_row = code_row.child(
-                            div()
-                                .text_size(px(font_sz))
-                                .text_color(vsix_token_color(kind, &t.syntax))
-                                .child(text[range.clone()].to_string()),
-                        );
-                        cursor = range.end;
-                    }
-                }
-                if cursor < text.len() {
-                    code_row = code_row.child(
-                        div()
-                            .text_size(px(font_sz))
-                            .text_color(t.text_primary)
-                            .child(text[cursor..].to_string()),
-                    );
-                }
-            }
-        } else {
-            let mut cursor = 0usize;
-            for sp in spans {
-                if sp.byte_range.start > cursor && sp.byte_range.start <= text.len() {
-                    code_row = code_row.child(
-                        div()
-                            .text_size(px(font_sz))
-                            .text_color(t.text_primary)
-                            .child(text[cursor..sp.byte_range.start].to_string()),
-                    );
-                }
-                if sp.byte_range.end <= text.len() && sp.byte_range.start < sp.byte_range.end {
-                    let color = sp.capture.color(&t.syntax);
-                    code_row = code_row.child(
-                        div()
-                            .text_size(px(font_sz))
-                            .text_color(color)
-                            .child(text[sp.byte_range.clone()].to_string()),
-                    );
-                    cursor = sp.byte_range.end;
-                }
-            }
-            if cursor < text.len() {
-                code_row = code_row.child(
-                    div()
-                        .text_size(px(font_sz))
-                        .text_color(t.text_primary)
-                        .child(text[cursor..].to_string()),
-                );
-            }
-        }
-
-        let row_bg = if is_active {
-            Rgba { a: 0.06, ..palette.primary }
-        } else {
-            t.bg_editor
-        };
-
-        let mut row_el = h_flex()
-            .h(px(line_h))
-            .w_full()
-            .min_w_0()
-            .bg(row_bg)
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
-                    this.focus_editor_pane(tab_idx, right_pane);
-                    this.input_target = InputTarget::Editor;
-                    this.input_all_selected = false;
-                    this.active_context_menu = None;
-                    let mx: f32 = ev.position.x.into();
-                    let col = this.estimate_editor_col_from_x(row, mx);
-                    if ev.click_count >= 3 {
-                        this.select_editor_line(row);
-                    } else if ev.click_count == 2 {
-                        this.select_editor_word_at(row, col);
-                    } else if ev.modifiers.shift {
-                        this.extend_editor_selection_to(row, col);
-                    } else {
-                        this.move_editor_cursor_to_point(row, col);
-                        this.editor_mouse_selecting = true;
-                    }
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, cx| {
-                if this.editor_mouse_selecting {
-                    let mx: f32 = ev.position.x.into();
-                    let col = this.estimate_editor_col_from_x(row, mx);
-                    this.extend_editor_selection_to(row, col);
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .w(px(2.0))
-                    .h_full()
-                    .bg(if is_active {
-                        palette.primary
-                    } else {
-                        Rgba { a: 0.0, ..t.bg_editor }
-                    }),
-            );
-        if ws.settings.line_numbers {
-            let line_1based = row + 1;
-            let has_bp = ws
-                .debug_breakpoints
-                .iter()
-                .any(|(f, l, en)| *en && *l == line_1based && (f == &bp_file_str || bp_file_str.ends_with(f)));
-            let bp_file_click = bp_file_str.clone();
-            row_el = row_el.child(
-                h_flex()
-                    .w(px(54.0))
-                    .flex_shrink_0()
-                    .pl(px(4.0))
-                    .pr(px(10.0))
-                    .gap(px(4.0))
-                    .items_center()
-                    .justify_end()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            cx.stop_propagation();
-                            this.toggle_editor_breakpoint(&bp_file_click, line_1based);
-                            cx.notify();
+                            Rgba { a: 0.0, ..t.bg_editor }
                         }),
-                    )
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .rounded(px(4.0))
-                            .bg(if has_bp {
-                                palette.primary
-                            } else {
-                                Rgba { a: 0.0, ..t.bg_editor }
+                );
+            if ws.settings.line_numbers && visual_line > 0 {
+                row_el = row_el.child(div().w(px(54.0)).flex_shrink_0());
+            } else if ws.settings.line_numbers {
+                let line_1based = row + 1;
+                let has_bp = ws
+                    .debug_breakpoints
+                    .iter()
+                    .any(|(f, l, en)| *en && *l == line_1based && (f == &bp_file_str || bp_file_str.ends_with(f)));
+                let bp_file_click = bp_file_str.clone();
+                row_el = row_el.child(
+                    h_flex()
+                        .w(px(54.0))
+                        .flex_shrink_0()
+                        .pl(px(4.0))
+                        .pr(px(10.0))
+                        .gap(px(4.0))
+                        .items_center()
+                        .justify_end()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.toggle_editor_breakpoint(&bp_file_click, line_1based);
+                                cx.notify();
                             }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(if is_active { t.text_primary } else { t.text_muted })
-                            .child(format!("{line_1based}")),
-                    ),
-            );
+                        )
+                        .child(
+                            div()
+                                .size(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(if has_bp {
+                                    palette.primary
+                                } else {
+                                    Rgba { a: 0.0, ..t.bg_editor }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(if is_active { t.text_primary } else { t.text_muted })
+                                .child(format!("{line_1based}")),
+                        ),
+                );
+            }
+            lines_col = lines_col.child(row_el.child(
+                div().flex_1().min_w_0().overflow_hidden().child(code_row)
+            ));
         }
-        lines_col = lines_col.child(row_el.child(
-            div().flex_1().min_w_0().overflow_hidden().child(code_row)
-        ));
     }
 
     // VS Code-style Floating Caret-Anchored IntelliSense, SVG Icon Preview, Hover, Signature Help & Quick Fix
@@ -2464,12 +2345,10 @@ fn render_code_editor(
         || ws.editor_signature_help.is_some()
         || !ws.editor_code_actions.is_empty();
     if has_editor_overlay {
-        let caret_vis_row = active_pt.row.saturating_sub(first_row);
-        let sticky_off = if ws.settings.sticky_scroll_enabled && first_row > 0 { 22.0 } else { 0.0 };
-        let caret_y = sticky_off + (caret_vis_row as f32 + 1.0) * line_h + 4.0;
-        let caret_x = (60.0 + (active_pt.column as f32) * (font_sz * 0.60)
-            - viewport.scroll_offset_x).clamp(58.0, 440.0);
-        let flip_up = caret_vis_row + 10 > visible_rows && caret_y > 240.0;
+        let caret_y = (active_visual_row.saturating_sub(visual_row_start) + 1) as f32 * line_h + 4.0;
+        let caret_x = ((if ws.settings.line_numbers {66.0} else {12.0}) + active_visual_col as f32 * char_w - scroll_x)
+            .clamp(0., (editor_width-160.).max(0.));
+        let flip_up = active_visual_row.saturating_sub(visual_row_start) + 10 > visible_rows && caret_y > 240.0;
 
         let mut lsp_overlay = v_flex()
             .absolute()
@@ -2925,7 +2804,7 @@ fn render_code_editor(
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
-                            this.active_tab_idx = Some(tab_idx);
+                            this.focus_editor_pane(tab_idx,right_pane);
                             this.scroll_editor_to_row(row);
                             cx.notify();
                         }),
@@ -2942,9 +2821,7 @@ fn render_code_editor(
         .h(px(14.0)).w_full().flex_shrink_0()
         .bg(t.bg_panel).border_t_1().border_color(t.border_hairline);
     let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
-        (0..total_lines).map(|row| ed.buffer.line_text(row).trim_end_matches(['\r', '\n']).chars().count())
-            .max().unwrap_or(0),
-        (font_sz * 0.60).max(5.5), editor_width);
+        ed.longest_with_tabs(tab_size), char_w, editor_width);
     let thumb_position = if max_x > 0.0 {
         (viewport.scroll_offset_x / max_x * 19.0).round() as usize
     } else { 0 };
@@ -3787,27 +3664,14 @@ pub fn render_extension_detail_viewer(
                 .ext_activated_ids
                 .iter()
                 .any(|aid| aid.eq_ignore_ascii_case(&rt_meta.id));
-            let (rt_badge, rt_color) = match rt_meta.capability {
-                vsix_ext::runtime::VsixRuntimeCapability::WebviewAndNodeHost => (
-                    if is_activated {
-                        "Level 2+3 · Node Host Active + Edge WebView2 Ready"
-                    } else {
-                        "Level 2+3 · Lazy Node Host + Edge WebView2 Ready"
-                    },
-                    t.accent_emerald,
-                ),
-                vsix_ext::runtime::VsixRuntimeCapability::NodeExtensionHost => (
-                    if is_activated {
-                        "Level 2 · Node Extension Host Active"
-                    } else {
-                        "Level 2 · Lazy Node Extension Host"
-                    },
-                    palette.primary,
-                ),
-                vsix_ext::runtime::VsixRuntimeCapability::NativeDeclarative => (
-                    "Level 1 · Native Rust Declarative (0 MB RAM)",
-                    t.accent_emerald,
-                ),
+            let (rt_badge, rt_color) = if rt_meta.js_disabled {
+                ("JavaScript disabled", t.text_secondary)
+            } else if rt_meta.main_js.is_none() {
+                ("Native contributions", t.accent_emerald)
+            } else if is_activated {
+                ("JavaScript active", t.accent_emerald)
+            } else {
+                ("JavaScript inactive", t.text_secondary)
             };
             let mut rt_row = h_flex().w_full().flex_wrap().items_center().gap(px(8.0)).child(
                 div()
@@ -3821,7 +3685,23 @@ pub fn render_extension_detail_viewer(
                     .text_color(rt_color)
                     .child(rt_badge),
             );
-            if !rt_meta.webview_views.is_empty() {
+            if rt_meta.main_js.is_some() {
+                let id = rt_meta.id.clone();
+                let enable = rt_meta.js_disabled;
+                rt_row = rt_row.child(
+                    div().px(px(10.0)).py(px(5.0)).rounded(px(5.0))
+                        .bg(t.bg_elevated).border_1().border_color(t.border_subtle)
+                        .cursor_pointer().text_size(px(11.5)).text_color(t.text_primary)
+                        .hover(|style| style.border_color(palette.primary))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.set_extension_js_enabled(&id, enable);
+                            cx.notify();
+                        }))
+                        .child(i18n::tr(if enable { "Enable JavaScript" } else { "Disable JavaScript" })),
+                );
+            }
+            if !rt_meta.js_disabled && !rt_meta.webview_views.is_empty() {
                 let ext_id_wv = rt_meta.id.clone();
                 rt_row = rt_row.child(
                     div()
@@ -3840,12 +3720,12 @@ pub fn render_extension_detail_viewer(
                                 cx.notify();
                             }),
                         )
-                        .child(i18n::tr("Launch Webview (Edge WebView2)")),
+                        .child(i18n::tr("Open Extension View")),
                 );
             }
             contrib_card = contrib_card.child(rt_row);
 
-            if !rt_meta.commands.is_empty() {
+            if !rt_meta.js_disabled && !rt_meta.commands.is_empty() {
                 let mut cmd_chips = h_flex().w_full().flex_wrap().gap(px(6.0));
                 for (cid, ctitle) in &rt_meta.commands {
                     let cid_run = cid.clone();
@@ -4042,7 +3922,7 @@ pub fn render_extension_detail_viewer(
                                     div()
                                         .text_size(px(10.0))
                                         .text_color(t.accent_emerald)
-                                        .child(format!("LIVE GIF · {} frames", frames.len())),
+                                        .child(if frames.len() == 1 { "Preview".to_owned() } else { format!("Animated preview · {} frames", frames.len()) }),
                                 )
                                 .child(
                                     div()
@@ -5098,12 +4978,14 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 if this.terminal_split_open {
                                     this.ensure_primary_terminal_ready();
                                     this.ensure_split_terminal_ready();
+                                    this.clear_terminal_overlays();
                                     this.terminal_split_focused = true;
                                     this.input_target = InputTarget::TerminalInput;
                                 } else {
                                     if let Some(mut sp) = this.split_interactive_pty.take() {
                                         sp.close();
                                     }
+                                    this.clear_terminal_overlays();
                                     this.terminal_split_focused = false;
                                 }
                                 this.sync_terminal_pty_sizes();
@@ -5302,7 +5184,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 let term_bounds_move = term_bounds.clone();
                 let term_bounds_scroll = term_bounds.clone();
                 let term_cols = pty_opt.map(|p| p.grid_cols()).unwrap_or(120);
-                let term_rows_count = pty_opt.map(|p| p.plain_rows().len()).unwrap_or(24);
+                let term_rows_count = pty_opt.map(|p| usize::from(p.size().1)).unwrap_or(24);
                 let mut pane = v_flex()
                     .relative()
                     .flex_1()
@@ -5346,7 +5228,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 );
                                 if let Some(seq) = pty.wheel_sequence(dy > 0.0, col + 1, row + 1) {
                                     for _ in 0..steps {
-                                        let _ = pty.write_input(&seq);
+                                        if let Err(error) = pty.write_input(&seq) { this.settings_status_toast = format!("Terminal input failed: {error}"); }
                                     }
                                 }
                             } else {
@@ -5364,6 +5246,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _win, cx| {
                             this.input_target = InputTarget::TerminalInput;
+                            if this.terminal_split_focused != is_split { this.clear_terminal_overlays(); }
                             this.terminal_split_focused = is_split;
                             this.terminal_profile_menu_open = false;
                             if is_split {
@@ -5439,6 +5322,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         MouseButton::Right,
                         cx.listener(move |this, _ev, _win, cx| {
                             this.input_target = InputTarget::TerminalInput;
+                            if this.terminal_split_focused != is_split { this.clear_terminal_overlays(); }
                             this.terminal_split_focused = is_split;
                             // Smart right-click: copy active selection if present, else paste clipboard!
                             if this.terminal_sel_is_split == is_split {
@@ -5479,7 +5363,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     &mut this.interactive_pty
                                 };
                                 if let Some(pty) = target_pty {
-                                    let _ = pty.write_paste(&txt);
+                                    if let Err(error) = pty.write_paste(&txt) { this.settings_status_toast = format!("Terminal input failed: {error}"); }
                                 }
                             }
                             cx.notify();
@@ -5489,23 +5373,14 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 if let Some(pty) = pty_opt {
                     let grid_rows = pty.render_grid_rows(pane_focused);
                     let plain_rows = pty.plain_rows();
-                    let search_hit_list: Vec<usize> = if ws.terminal_search_open
-                        && !ws.terminal_search_query.trim().is_empty()
-                    {
-                        crate::v113_features::search_terminal_rows(
-                            &plain_rows,
-                            &ws.terminal_search_query,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    let active_search_row: Option<usize> = if search_hit_list.is_empty() {
-                        None
-                    } else {
-                        Some(search_hit_list[ws.terminal_search_match_idx % search_hit_list.len()])
-                    };
-                    let search_hits: std::collections::HashSet<usize> =
-                        search_hit_list.iter().copied().collect();
+                    let searching = ws.terminal_search_open && ws.terminal_split_focused == is_split;
+                    let top_row = pty.history_len().saturating_sub(scrollback_lines);
+                    let visible = |row: &usize| row.checked_sub(top_row).filter(|i| *i < term_rows_count);
+                    let active_search_row = ws.terminal_matches.get(ws.terminal_search_match_idx)
+                        .filter(|_| searching).and_then(visible);
+                    let first = ws.terminal_matches.partition_point(|r| *r < top_row);
+                    let search_hits = ws.terminal_matches[first..].iter().take_while(|_| searching)
+                        .map_while(visible).collect();
                     let sel_bounds = if ws.terminal_sel_is_split == is_split {
                         match (ws.terminal_sel_anchor, ws.terminal_sel_end) {
                             (Some(a), Some(b)) => Some(if a <= b { (a, b) } else { (b, a) }),
@@ -5556,11 +5431,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     for (row_idx, _) in grid_rows.iter().enumerate() {
                         let plain_line = plain_rows.get(row_idx).cloned().unwrap_or_default();
                         let plain_for_click = plain_line.clone();
-                        let row_link = if !alt_bg {
-                            crate::v113_features::extract_terminal_row_link(&plain_line)
-                        } else {
-                            None
-                        };
                         let is_error_row = !alt_bg
                             && (plain_line.contains("error[")
                                 || plain_line.contains("ERROR")
@@ -5578,9 +5448,9 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             .on_mouse_down(
                                 MouseButton::Left,
                                 {
-                                    let link_for_click = row_link.clone();
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
                                         this.input_target = InputTarget::TerminalInput;
+                                        if this.terminal_split_focused != is_split { this.clear_terminal_overlays(); }
                                         this.terminal_split_focused = is_split;
                                         let (_, col) = crate::workspace_ui_helpers::terminal_point_to_cell(
                                             ev.position,
@@ -5610,7 +5480,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             if let Some(pty) = target_pty {
                                                 let down = crate::pty_terminal::encode_sgr_mouse(0, col + 1, row_idx + 1, true);
                                                 let up = crate::pty_terminal::encode_sgr_mouse(0, col + 1, row_idx + 1, false);
-                                                let _ = pty.write_input(&format!("{down}{up}"));
+                                                if let Err(error) = pty.write_input(&format!("{down}{up}")) { this.settings_status_toast = format!("Terminal input failed: {error}"); }
                                             }
                                             cx.notify();
                                             return;
@@ -5625,28 +5495,13 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             cx.notify();
                                             return;
                                         }
-                                        if ev.modifiers.control {
-                                            if let Some(target) = &link_for_click {
-                                                match target {
-                                                    crate::v113_features::TerminalLinkTarget::FileLineCol { path, line, .. } => {
-                                                        let cand = std::path::PathBuf::from(path);
-                                                        let full = if cand.is_absolute() {
-                                                            cand
-                                                        } else {
-                                                            std::path::PathBuf::from(&this.project_path).join(cand)
-                                                        };
-                                                        if full.is_file() {
-                                                            this.mode = theme_core::WorkspaceMode::Editor;
-                                                            this.open_path_in_editor(full, Some(*line));
-                                                            cx.notify();
-                                                            return;
-                                                        }
-                                                    }
-                                                    crate::v113_features::TerminalLinkTarget::Url(u) => {
-                                                        crate::v113_features::open_url_external(u);
-                                                        return;
-                                                    }
-                                                }
+                                        if ev.modifiers.control && !alt_bg {
+                                            let pty = if is_split { &this.split_interactive_pty } else { &this.interactive_pty };
+                                            if let Some(target) = pty.as_ref().and_then(|p| p.link_at(row_idx, col, &plain_for_click)) {
+                                                cx.stop_propagation();
+                                                this.follow_terminal_link(is_split, target, cx);
+                                                cx.notify();
+                                                return;
                                             }
                                         }
                                         this.terminal_sel_is_split = is_split;
@@ -5751,47 +5606,6 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                     }
                                 }),
                             );
-                            if let Some(link_tgt) = row_link {
-                                let tgt_click = link_tgt.clone();
-                                line_div = line_div.child(
-                                    div()
-                                        .ml(px(6.0))
-                                        .px(px(5.0))
-                                        .rounded(px(3.0))
-                                        .bg(t.bg_elevated)
-                                        .border_1()
-                                        .border_color(t.border_subtle)
-                                        .cursor_pointer()
-                                        .hover(|s| s.border_color(palette.primary))
-                                        .text_size(px(9.5))
-                                        .text_color(t.accent_secondary)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _ev, _win, cx| {
-                                                cx.stop_propagation();
-                                                match &tgt_click {
-                                                    crate::v113_features::TerminalLinkTarget::FileLineCol { path, line, .. } => {
-                                                        let cand = std::path::PathBuf::from(path);
-                                                        let full = if cand.is_absolute() {
-                                                            cand
-                                                        } else {
-                                                            std::path::PathBuf::from(&this.project_path).join(cand)
-                                                        };
-                                                        if full.is_file() {
-                                                            this.mode = theme_core::WorkspaceMode::Editor;
-                                                            this.open_path_in_editor(full, Some(*line));
-                                                            cx.notify();
-                                                        }
-                                                    }
-                                                    crate::v113_features::TerminalLinkTarget::Url(u) => {
-                                                        crate::v113_features::open_url_external(u);
-                                                    }
-                                                }
-                                            }),
-                                        )
-                                        .child(i18n::tr("↗ Open")),
-                                );
-                            }
                             if is_error_row {
                                 let err_ctx = plain_line.clone();
                                 line_div = line_div.child(
@@ -5822,8 +5636,8 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             }
                         pane = pane.child(line_div);
                     }
-                    if ws.terminal_search_open && !is_split {
-                        let hit_total = search_hit_list.len();
+                    if searching {
+                        let hit_total = ws.terminal_matches.len();
                         let hit_lbl = if hit_total == 0 {
                             "0/0".to_string()
                         } else {
@@ -5845,7 +5659,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 .child(div().text_size(px(10.5)).text_color(t.text_muted).child(i18n::tr("Find:")))
                                 .child(
                                     div()
-                                        .min_w(px(120.0))
+                                        .min_w(px(80.0)).max_w(px(190.0)).overflow_hidden().whitespace_nowrap()
                                         .text_size(px(11.0))
                                         .text_color(t.text_primary)
                                         .child(if ws.terminal_search_query.is_empty() {
@@ -5872,13 +5686,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             MouseButton::Left,
                                             cx.listener(move |this, _ev, _win, cx| {
                                                 cx.stop_propagation();
-                                                if hit_total > 0 {
-                                                    this.terminal_search_match_idx = if this.terminal_search_match_idx == 0 {
-                                                        hit_total - 1
-                                                    } else {
-                                                        this.terminal_search_match_idx - 1
-                                                    };
-                                                }
+                                                this.select_terminal_match(-1);
                                                 cx.notify();
                                             }),
                                         )
@@ -5896,10 +5704,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             MouseButton::Left,
                                             cx.listener(move |this, _ev, _win, cx| {
                                                 cx.stop_propagation();
-                                                if hit_total > 0 {
-                                                    this.terminal_search_match_idx =
-                                                        (this.terminal_search_match_idx + 1) % hit_total;
-                                                }
+                                                this.select_terminal_match(1);
                                                 cx.notify();
                                             }),
                                         )
@@ -5915,9 +5720,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                             MouseButton::Left,
                                             cx.listener(|this, _ev, _win, cx| {
                                                 cx.stop_propagation();
-                                                this.terminal_search_open = false;
-                                                this.terminal_search_query.clear();
-                                                this.terminal_search_match_idx = 0;
+                                                this.clear_terminal_overlays();
                                                 cx.notify();
                                             }),
                                         )
@@ -5942,56 +5745,74 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                                 .child(osc_badge.chars().take(36).collect::<String>()),
                         );
                     }
-                    // Interactive VS Code-style proportional vertical scrollbar
-                    if !alt_bg {
-                        let max_sb = ws.settings.terminal_scrollback.max(100) as f32;
-                        let frac_from_bottom = (scrollback_lines as f32 / max_sb).clamp(0.0, 1.0);
-                        let thumb_top_pct = (1.0 - frac_from_bottom) * 0.72;
-                        pane = pane.child(
-                            v_flex()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .w(px(9.0))
-                                .bg(Rgba { a: 0.35, ..t.bg_panel })
-                                .border_l_1()
-                                .border_color(t.border_hairline)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
+                    if !alt_bg && pty.history_len() > 0 {
+                        let (top, size) = crate::terminal_actions::thumb(term_rows_count, pty.history_len(), scrollback_lines);
+                        let bounds = term_bounds.clone();
+                        pane = pane.child(div().absolute().top_0().bottom_0().right_0().w(px(10.0))
+                            .bg(Rgba { a: 0.35, ..t.bg_panel }).cursor_pointer().occlude()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                                cx.stop_propagation();
+                                let Some(b) = bounds.get() else { return };
+                                let y = f32::from(ev.position.y);
+                                let at = (y - f32::from(b.origin.y)) / f32::from(b.size.height).max(1.0);
+                                let grab = if (top..=top+size).contains(&at) { at - top } else { size / 2.0 };
+                                this.terminal_drag = Some((is_split, grab));
+                                this.drag_terminal_scrollbar(is_split, y, grab);
+                                cx.notify();
+                            }))
+                            .child(div().absolute().top(gpui::relative(top)).h(gpui::relative(size))
+                                .left(px(2.0)).w(px(6.0)).rounded(px(3.0))
+                                .bg(if scrollback_lines > 0 { palette.primary } else { t.text_muted })));
+                    }
+                    if !alt_bg && !searching {
+                        if let Some((cmd, code)) = pty.command_status() {
+                            let color = match code { Some(0) => t.accent_emerald, Some(_) => t.accent_danger, None => t.text_secondary };
+                            let status = code.map_or_else(|| "Command".to_owned(), |n| format!("Exit {n}"));
+                            let mut strip = h_flex().absolute().top(px(2.0)).left(px(4.0)).gap(px(6.0))
+                                .bg(t.bg_panel).border_l_2().border_color(color).px(px(6.0)).text_size(px(11.0))
+                                .text_color(color).child(status);
+                            if scrollback_lines > 0 && !cmd.is_empty() {
+                                strip = strip.child(div().text_color(t.text_primary).child(cmd.chars().take(64).collect::<String>()));
+                            }
+                            if let Some(fix) = code.filter(|n| *n != 0 && scrollback_lines == 0).and_then(|_| crate::terminal_actions::quick_fix(cmd)) {
+                                strip = strip.child(div().cursor_pointer().text_color(palette.primary).child(format!("Insert {fix}"))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        let target_pty = if is_split {
-                                            &mut this.split_interactive_pty
-                                        } else {
-                                            &mut this.interactive_pty
-                                        };
-                                        if let Some(pty) = target_pty {
-                                            let cur = pty.scrollback();
-                                            if cur > 0 {
-                                                pty.set_scrollback(0);
-                                            } else {
-                                                pty.set_scrollback(24);
-                                            }
-                                        }
+                                        this.insert_terminal_suggestion(is_split, &fix);
                                         cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(5.0))
-                                        .mx(px(2.0))
-                                        .mt(gpui::relative(thumb_top_pct))
-                                        .h(gpui::relative(0.26))
-                                        .rounded(px(3.0))
-                                        .bg(if scrollback_lines > 0 {
-                                            palette.primary
-                                        } else {
-                                            t.border_subtle
-                                        }),
-                                ),
-                        );
+                                    })));
+                            }
+                            if scrollback_lines > 0 || code.is_some_and(|n| n != 0) {
+                                pane = pane.child(strip);
+                            } else {
+                                pane = pane.child(div().absolute().left(px(2.0)).top(px(6.0 + pty.cursor_position().0.saturating_sub(1) as f32 * row_h))
+                                    .w(px(3.0)).h(px(row_h)).bg(color));
+                            }
+                        }
+                        if pane_focused && !ws.terminal_suggestions.is_empty() {
+                            let selected = ws.terminal_suggestion_idx;
+                            let limit = (term_rows_count / 2).clamp(2, 6);
+                            let start = (selected + 1).saturating_sub(limit);
+                            let mut menu = v_flex().absolute().bottom(px(row_h + 8.0)).left(px(12.0))
+                                .max_w(px(360.0)).bg(t.bg_popover).border_1().border_color(t.border_subtle).occlude();
+                            for (i, item) in ws.terminal_suggestions.iter().enumerate().skip(start).take(limit) {
+                                let text = item.clone();
+                                menu = menu.child(div().px(px(8.0)).py(px(2.0)).cursor_pointer().whitespace_nowrap()
+                                    .overflow_hidden().text_color(t.text_primary).bg(if selected == i { palette.subtle_bg } else { t.bg_popover })
+                                    .hover(|s| s.bg(t.bg_elevated)).child(item.clone())
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.insert_terminal_suggestion(is_split, &text);
+                                        cx.notify();
+                                    })));
+                            }
+                            pane = pane.child(menu);
+                        }
+                    }
+                    if ws.active_resize.is_some() {
+                        let (cols, rows) = ws.compute_terminal_grid_size();
+                        pane = pane.child(div().absolute().bottom(px(10.0)).right(px(16.0)).bg(t.bg_popover)
+                            .text_color(t.text_primary).px(px(6.0)).child(format!("{cols} × {rows}")));
                     }
                     if scrollback_lines > 0 && !alt_bg {
                         pane = pane.child(
@@ -6146,7 +5967,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         .ml_auto()
                         .text_size(px(10.0))
                         .text_color(t.text_muted)
-                        .child(i18n::tr("Right-click / Ctrl+V paste · Ctrl+C interrupt")),
+                        .child(i18n::tr("Ctrl+F Find · Ctrl+Space Suggest · Ctrl+click Open")),
                 );
 
             let primary_pane = render_pty_surface(ws.interactive_pty.as_ref(), primary_focused, false, cx);
@@ -6801,7 +6622,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
     panel = if ws.terminal_maximized {
         panel.flex_1().h_full().min_h_0()
     } else {
-        panel.h(px(ws.docks.bottom_height))
+        panel.h(px(ws.docks.bottom_height * ws.bottom_slide.progress)).min_h_0().overflow_hidden()
     };
 
     if ws.terminal_profile_menu_open {
@@ -6891,167 +6712,39 @@ pub fn render_extension_webview_viewer(
     panel_id: &str,
     title: &str,
     url: &str,
-    _html_preview: &str,
+    html_preview: &str,
     edge_launched: bool,
     cx: &mut Context<NakrothRootWindow>,
 ) -> Div {
     let t = &ws.theme;
-    let palette = ws.project_palette();
-    let pid_launch = panel_id.to_string();
-    let pid_stop = panel_id.to_string();
-    let url_open = url.to_string();
-
-    div()
-        .flex_1()
-        .size_full()
-        .min_h_0()
-        .min_w_0()
-        .overflow_hidden()
-        .bg(ws.surface_bg_for(crate::v112_features::GlassSurfaceKind::Content, t.bg_editor))
-        .child(
-            div()
-                .id("ext-webview-panel-scroll")
-                .size_full()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(820.0))
-                        .mx_auto()
-                        .flex_shrink_0()
-                        .px(px(32.0))
-                        .py(px(28.0))
-                        .gap(px(14.0))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .pb(px(12.0))
-                                .border_b_1()
-                                .border_color(t.border_hairline)
-                                .child(
-                                    v_flex()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(18.0))
-                                                .text_color(t.text_primary)
-                                                .child(title.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(t.text_muted)
-                                                .child(i18n::tr("Extension view opens in its own window")),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(t.bg_elevated)
-                                        .border_1()
-                                        .border_color(if edge_launched {
-                                            t.accent_emerald
-                                        } else {
-                                            palette.primary
-                                        })
-                                        .text_size(px(11.0))
-                                        .text_color(if edge_launched {
-                                            t.accent_emerald
-                                        } else {
-                                            palette.primary
-                                        })
-                                        .child(if edge_launched {
-                                            "Extension window open"
-                                        } else {
-                                            "Extension ready"
-                                        }),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .flex_wrap()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .px(px(14.0))
-                                        .py(px(7.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.primary)
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
-                                        .text_size(px(12.0))
-                                        .text_color(t.bg_void)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _ev, _win, cx| {
-                                                this.launch_extension_webview(&pid_launch);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(i18n::tr("Open extension window")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(7.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.bg_elevated)
-                                        .border_1()
-                                        .border_color(t.border_subtle)
-                                        .cursor_pointer()
-                                        .hover(|s| s.border_color(palette.primary))
-                                        .text_size(px(12.0))
-                                        .text_color(t.text_primary)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _ev, _win, _cx| {
-                                                this.open_external_url(&url_open);
-                                            }),
-                                        )
-                                        .child(i18n::tr("Open in browser ↗")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(7.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.bg_elevated)
-                                        .border_1()
-                                        .border_color(t.accent_danger)
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
-                                        .text_size(px(12.0))
-                                        .text_color(t.accent_danger)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _ev, _win, cx| {
-                                                this.stop_extension_webview(&pid_stop);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(i18n::tr("Stop Webview (Free RAM)")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .p(px(14.0))
-                                .rounded(px(8.0))
-                                .bg(t.bg_panel)
-                                .border_1()
-                                .border_color(t.border_hairline)
-                                .text_size(px(12.0))
-                                .text_color(t.text_secondary)
-                                .child(i18n::tr("Extension web content opens in a separate window.")),
-                        ),
-                ),
-        )
+    let _ = (title, edge_launched);
+    let panel_id = panel_id.to_owned();
+    let url = url.to_owned();
+    let content = div().flex_1().size_full().min_w_0().min_h_0().overflow_hidden().bg(t.bg_editor);
+    #[cfg(windows)]
+    if let Some(panel) = ws.embedded_panels.get(&panel_id) {
+        if ws.embedded_panel_obscured() { return content; }
+        if html_preview.is_empty() {
+            panel.hide();
+            return content.p(px(16.0)).text_color(t.text_secondary).child(format!("Waiting for {title} to provide its view…"));
+        }
+        if let Some(message) = panel.error.borrow().as_ref() {
+            return content.p(px(14.0)).text_color(t.text_secondary).child(format!("WebView2: {message}"));
+        }
+        let panel = std::rc::Rc::clone(panel);
+        return content.child(gpui::canvas(|_, _, _| (), move |bounds, (), window, _cx| {
+            panel.place(window, bounds, &url);
+        }).size_full());
+    }
+    let id = panel_id.clone();
+    content.p(px(16.0)).text_color(t.text_primary).child(
+        h_flex().gap(px(12.0)).child(div().cursor_pointer().on_mouse_down(MouseButton::Left,
+            cx.listener(move |this, _, _, _| this.open_external_url(&url))).child(i18n::tr("Open in browser")))
+            .child(div().cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.stop_extension_webview(&id);
+                cx.notify();
+            })).child(i18n::tr("Close View")))
+    )
 }
 
 #[inline]

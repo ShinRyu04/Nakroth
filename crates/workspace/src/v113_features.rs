@@ -363,7 +363,7 @@ pub fn check_disk_conflict(path: &Path, buffer_text: &str, is_dirty: bool) -> Op
     if !is_dirty || !path.is_file() {
         return None;
     }
-    let disk_content = std::fs::read_to_string(path).ok()?;
+    let disk_content = editor_core::encoding::decode_bytes(&std::fs::read(path).ok()?).text;
     if disk_content == buffer_text {
         return None;
     }
@@ -457,6 +457,14 @@ pub fn parse_osc_title_and_cwd(chunk: &[u8]) -> (Option<String>, Option<String>)
     (title, cwd)
 }
 
+pub fn terminal_link_at(line: &str, byte: usize) -> Option<TerminalLinkTarget> {
+    let rest = line.get(byte..)?;
+    if rest.chars().next()?.is_whitespace() { return None; }
+    let start = line[..byte].char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i,c)| i + c.len_utf8());
+    let end = byte + rest.find(char::is_whitespace).unwrap_or(rest.len());
+    extract_terminal_row_link(&line[start..end])
+}
+
 /// Extracts the first clickable URL or `file:line[:col]` reference from a terminal row.
 pub fn extract_terminal_row_link(row_text: &str) -> Option<TerminalLinkTarget> {
     for raw_tok in row_text.split_whitespace() {
@@ -545,7 +553,7 @@ pub fn run_composer_bang_shell(cwd: &Path, command_line: &str) -> (bool, String)
                 combined.push_str(stderr.trim_end());
             }
             if combined.len() > 8000 {
-                combined.truncate(8000);
+                combined.truncate(combined.floor_char_boundary(8000));
                 combined.push_str("\n... (truncated)");
             }
             let body = if combined.is_empty() {
@@ -683,6 +691,16 @@ pub fn render_confirm_close_modal(
     let t = &ws.theme;
     let palette = ws.project_palette();
     let dirty_count = ws.open_tabs.iter().filter(|tab| tab.is_dirty).count();
+    let closing_tabs = !ws.pending_tab_close.is_empty();
+    let description = if closing_tabs {
+        let names: Vec<_> = ws.pending_tab_close.iter().filter_map(|(index, path)| {
+            ws.open_tabs.get(*index).filter(|tab| tab.is_dirty && tab.path == *path).map(|tab| tab.title.as_str())
+        }).collect();
+        let preview = names.iter().copied().take(3).collect::<Vec<_>>().join(", ");
+        format!("{} ({}): {preview}{}", i18n::tr("Unsaved tabs"), names.len(), if names.len() > 3 { "..." } else { "" })
+    } else {
+        format!("{}: {dirty_count}. {}", i18n::tr("Unsaved tabs"), i18n::tr("Closing also stops active AI turns and Fleet workers."))
+    };
     div()
         .absolute()
         .inset_0()
@@ -704,13 +722,13 @@ pub fn render_confirm_close_modal(
                     div()
                         .text_size(px(14.0))
                         .text_color(t.text_primary)
-                        .child(i18n::tr("Close Nakroth?")),
+                        .child(i18n::tr(if closing_tabs { "Save changes before closing?" } else { "Close Nakroth?" })),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(t.text_secondary)
-                        .child(format!("{}: {dirty_count}. {}", i18n::tr("Unsaved tabs"), i18n::tr("Closing also stops active AI turns and Fleet workers."))),
+                        .child(description),
                 )
                 .child(
                     h_flex()
@@ -731,6 +749,7 @@ pub fn render_confirm_close_modal(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _ev, _win, cx| {
+                                        this.pending_tab_close.clear();
                                         this.confirm_close_modal_open = false;
                                         cx.notify();
                                     }),
@@ -749,6 +768,11 @@ pub fn render_confirm_close_modal(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _ev, window, cx| {
+                                        if !this.pending_tab_close.is_empty() {
+                                            this.finish_tab_close(true);
+                                            cx.notify();
+                                            return;
+                                        }
                                         let previous = this.active_tab_idx;
                                         for idx in 0..this.open_tabs.len() {
                                             if this.open_tabs[idx].is_dirty {
@@ -766,26 +790,31 @@ pub fn render_confirm_close_modal(
                                         window.remove_window();
                                     }),
                                 )
-                                .child(i18n::tr("Save All & Close")),
+                                .child(i18n::tr(if closing_tabs { "Save & Close" } else { "Save All & Close" })),
                         )
                         .child(
                             div()
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(palette.primary)
+                                .bg(if closing_tabs { t.bg_elevated } else { palette.primary })
                                 .cursor_pointer()
                                 .text_size(px(11.5))
-                                .text_color(t.text_on_accent)
+                                .text_color(if closing_tabs { t.text_primary } else { t.text_on_accent })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _ev, window, _cx| {
+                                    cx.listener(|this, _ev, window, cx| {
+                                        if !this.pending_tab_close.is_empty() {
+                                            this.finish_tab_close(false);
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.confirm_close_modal_open = false;
                                         this.on_clean_exit();
                                         window.remove_window();
                                     }),
                                 )
-                                .child(i18n::tr("Stop & Close")),
+                                .child(i18n::tr(if closing_tabs { "Discard Changes" } else { "Stop & Close" })),
                         ),
                 ),
         )
@@ -866,6 +895,14 @@ pub fn render_disk_conflict_modal(
         )
 }
 
+pub(super) fn symbols_for_picker(ws:&NakrothRootWindow, tab:&crate::OpenTab, ed:&editor_view::EditorViewState) -> Vec<FileSymbolItem> {
+    if ws.editor_ext_symbols.is_empty() {return extract_file_symbols(&tab.path.to_string_lossy(), &ed.buffer.rope.to_string());}
+    ws.editor_ext_symbols.iter().map(|symbol| FileSymbolItem {
+        name:symbol.name.clone(),line:symbol.line.saturating_add(1),
+        kind:match symbol.kind.as_str(){"4"=>"class","5"=>"method","10"=>"interface","11"=>"fn","12"=>"var","22"=>"struct",_=>"symbol"},
+    }).collect()
+}
+
 pub fn render_symbol_jump_modal(
     ws: &NakrothRootWindow,
     cx: &mut Context<NakrothRootWindow>,
@@ -878,7 +915,7 @@ pub fn render_symbol_jump_modal(
         .and_then(|tab| match &tab.kind {
             OpenDocumentKind::Code(ed) => Some((
                 tab.title.clone(),
-                extract_file_symbols(&tab.path.to_string_lossy(), &ed.buffer.rope.to_string()),
+                symbols_for_picker(ws, tab, ed),
             )),
             _ => None,
         })
@@ -1303,6 +1340,15 @@ pub fn render_ssh_host_key_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_hit_uses_only_the_clicked_link() {
+        let text = "hello https://example.com/a src/main.rs:21:7";
+        assert!(terminal_link_at(text, 0).is_none());
+        assert!(terminal_link_at(text, 5).is_none());
+        assert!(matches!(terminal_link_at(text, 8), Some(TerminalLinkTarget::Url(_))));
+        assert!(matches!(terminal_link_at(text, text.len()-2), Some(TerminalLinkTarget::FileLineCol { line: 21, col: Some(7), .. })));
+    }
 
     #[test]
     fn extracts_symbols_across_rust_ts_python_go() {

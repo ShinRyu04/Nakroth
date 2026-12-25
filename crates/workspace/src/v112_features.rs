@@ -508,12 +508,12 @@ impl NakrothRootWindow {
 
     /// Dispatch the oldest queued prompt for the visible originating thread when idle.
     pub fn maybe_dispatch_queued_prompt(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.mascot_agent_running {
+        if self.mascot_agent_running || self.prompt_queue.is_empty() || !self.pending_permissions.is_empty() {
             return false;
         }
         let in_chat = self.is_chat_pool_active();
         let thread_id = self.current_thread().id.clone();
-        let Some(idx) = self.prompt_queue.iter().position(|p| p.in_chat == in_chat && p.thread_id == thread_id && p.project_path == self.project_path) else {
+        let Some(idx) = self.prompt_queue.iter().position(|p| p.automatic && p.in_chat == in_chat && p.thread_id == thread_id && p.project_path == self.project_path) else {
             return false;
         };
         self.dispatch_queued_prompt(idx, cx)
@@ -527,12 +527,14 @@ impl NakrothRootWindow {
             self.settings_status_toast = "Select the queued prompt's original thread to run it".into();
             return false;
         }
+        let cursor = self.v114.composer_cursor;
         let previous_draft = std::mem::replace(&mut self.current_thread_mut().draft_input, next.text);
         let previous_attachments = std::mem::replace(&mut self.current_thread_mut().attachments, next.attachments);
         let old_blocks = self.current_thread().blocks.len();
         let is_compact = self.current_thread().draft_input.trim() == "/compact";
         self.send_ai_prompt(cx);
         let sent = is_compact || self.current_thread().blocks.len() > old_blocks;
+        self.v114.composer_cursor = cursor.min(previous_draft.len());
         self.current_thread_mut().draft_input = previous_draft;
         self.current_thread_mut().attachments = previous_attachments;
         if sent {
@@ -552,7 +554,7 @@ impl NakrothRootWindow {
             self.settings_status_toast = "Select the queued prompt's original thread to run it".into();
             return;
         }
-        self.stop_active_ai_turn();
+        if self.mascot_agent_running { self.stop_active_ai_turn(); }
         self.dispatch_queued_prompt(idx, cx);
     }
 

@@ -381,7 +381,20 @@ pub fn build_cli_command(bin_path: &Path) -> Command {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let mut cmd = if ext == "ps1" {
+        // PowerShell -File binds Codex's trailing stdin marker as a parameter name.
+        let codex_entry = bin_path.parent()
+            .filter(|_| matches!(ext.as_str(), "ps1" | "cmd" | "bat" | ""))
+            .filter(|_| bin_path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("codex")))
+            .map(|dir| (dir.join("node.exe"), dir.join("node_modules/@openai/codex/bin/codex.js")))
+            .filter(|(_, entry)| entry.is_file());
+        let mut cmd = if let Some((local_node, entry)) = codex_entry {
+            let node = if local_node.is_file() { local_node } else {
+                resolve_cli_path_cached("node.exe").unwrap_or_else(|| PathBuf::from("node.exe"))
+            };
+            let mut command = Command::new(node);
+            command.arg(entry);
+            command
+        } else if ext == "ps1" {
             let mut c = Command::new("powershell.exe");
             c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
             c.arg(bin_path);
@@ -5224,6 +5237,29 @@ Add PTY resize test</tool_call>
             Some("gemini-3.8-flash-low".to_string())
         );
         assert_eq!(normalize_agy_model_id("Default (recommended)", "low"), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_codex_npm_keeps_stdin_and_config_arguments_literal() {
+        let root = std::env::temp_dir().join(format!("nk codex {}", uuid::Uuid::new_v4()));
+        let entry = root.join("node_modules/@openai/codex/bin/codex.js");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&entry, r#"const fs=require('fs'); console.log(JSON.stringify([process.argv.slice(2),fs.readFileSync(0,'utf8')]))"#).unwrap();
+        let args = ["exec", "--json", "-c", "model_reasoning_effort=\"low\"", "-c", "mcp_servers.test.enabled=false", "-"];
+        for ext in ["ps1", "cmd"] {
+            let shim = root.join(format!("codex.{ext}"));
+            std::fs::write(&shim, "").unwrap();
+            let mut cmd = build_cli_command(&shim);
+            assert_eq!(cmd.get_args().next(), Some(entry.as_os_str()));
+            let mut child = cmd.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            let prompt = "halo ?\n& | $env:TEST \"quoted\"";
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), prompt.as_bytes()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(), serde_json::json!([args, prompt]));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

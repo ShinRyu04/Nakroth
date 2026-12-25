@@ -3,7 +3,7 @@
 //! caches real official extension PNG/SVG logos on disk, downloads real `.vsix` packages,
 //! and reads `package.json` icons/metadata for every installed extension.
 
-use crate::{install_local_vsix, InstalledVsixExtension, MarketplaceSortBy};
+use crate::{install_checked_vsix, InstalledVsixExtension, MarketplaceSortBy};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1249,7 +1249,9 @@ pub fn download_and_install_marketplace_vsix(
         )
     });
     let tmp = std::env::temp_dir().join(format!(
-        "nakroth-dl-{}-{}.vsix",
+        "nakroth-dl-{}-{}-{}-{}.vsix",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
         safe_filename(&item.id),
         safe_filename(&item.version)
     ));
@@ -1261,7 +1263,8 @@ pub fn download_and_install_marketplace_vsix(
     }
     let out = cmd
         .args([
-            "-sSL",
+            "-fsSL",
+            "--proto", "=https",
             "--compressed",
             "--max-time",
             "60",
@@ -1279,7 +1282,7 @@ pub fn download_and_install_marketplace_vsix(
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let res = install_local_vsix(&tmp, extensions_root);
+    let res = install_checked_vsix(&tmp, extensions_root, Some((&item.id, &item.version)));
     let _ = fs::remove_file(&tmp);
     res
 }

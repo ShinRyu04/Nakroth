@@ -47,6 +47,9 @@ vsix_ext.workspace = true
 vt100.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+webview2-com = "0.39.1"
+webview_windows = { package = "windows", version = "0.62", features = ["Win32_Foundation"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use storage::checkpoint::RewindMode;
 
-fn path_to_file_uri(p: &Path) -> String {
+pub(super) fn path_to_file_uri(p: &Path) -> String {
     let raw = p.to_string_lossy().replace('\\', "/");
     if raw.starts_with('/') {
         format!("file://{raw}")
@@ -39,6 +39,42 @@ fn lang_id_str(lang: LanguageId) -> &'static str {
         LanguageId::Markdown => "markdown",
         _ => "plaintext",
     }
+}
+
+pub(super) struct PendingDebug {
+    pub root: PathBuf,
+    pub bin: PathBuf,
+    pub args: Vec<String>,
+    pub launch: Value,
+}
+
+impl PendingDebug {
+    pub fn can_start(&self, project: &Path, code: i32) -> bool {
+        code == 0 && self.root == project
+    }
+}
+
+fn prepare_task_command(task: vsix_ext::launch::BeforeLaunch) -> std::process::Command {
+    let mut command = if task.shell {
+        let mut script = task.command;
+        for arg in task.args {
+            script.push_str(" '");
+            #[cfg(windows)]
+            script.push_str(&arg.replace('\'', "''"));
+            #[cfg(not(windows))]
+            script.push_str(&arg.replace('\'', "'\\''"));
+            script.push('\'');
+        }
+        #[cfg(windows)]
+        script.push_str("\nif (-not $?) { exit 1 }");
+        crate::hidden_shell_command(&script)
+    } else {
+        let mut command = crate::hidden_command(&task.command);
+        command.args(task.args);
+        command
+    };
+    command.current_dir(task.cwd).envs(task.env);
+    command
 }
 
 /// Discovers a real installed DAP adapter binary on PATH or standard install dirs.
@@ -300,6 +336,7 @@ impl NakrothRootWindow {
 
     /// Sends real `textDocument/didChange` to the live LSP server after an editor edit.
     pub fn notify_lsp_active_tab_changed(&mut self) {
+        if self.lsp_client.is_none() { return; }
         let Some(idx) = self.active_tab_idx else { return; };
         let Some((path, text)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
             OpenDocumentKind::Code(ed) => Some((t.path.clone(), ed.buffer.rope.to_string())),
@@ -316,38 +353,11 @@ impl NakrothRootWindow {
 
     /// Requests real LSP & VS Code Extension Host Hover at the current editor cursor position.
     pub fn trigger_lsp_hover_at_cursor(&mut self) {
-        let Some(idx) = self.active_tab_idx else { return; };
-        let Some((path, pt, full_text)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
-            OpenDocumentKind::Code(ed) => Some((
-                t.path.clone(),
-                ed.active_point(),
-                ed.buffer.slice_bytes(0..ed.buffer.len_bytes()),
-            )),
-            _ => None,
-        }) else {
-            return;
-        };
-        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
-            self.ensure_lazy_node_ext_host();
-        }
-        if let Some(host) = &self.node_ext_host {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let lang_id = self
-                .vsix_runtime
-                .language_for_ext(&ext)
-                .unwrap_or(ext.as_str());
-            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
-            let req_id = format!("hov-{}", self.ext_completion_req_seq);
-            host.request_hover(&req_id, &path, lang_id, &full_text, pt.row, pt.column);
-        }
+        let Some(path) = self.active_open_path().cloned() else { return };
         self.ensure_lsp_started_for_path(&path);
+        let Some((row, col)) = self.request_editor_provider("hov", None) else { return };
         if let Some(lsp) = self.lsp_client.as_mut() {
-            let uri = path_to_file_uri(&path);
-            let _ = lsp.request_hover(&uri, pt.row as u32, pt.column as u32);
+            let _ = lsp.request_hover(&path_to_file_uri(&path), row as u32, col as u32);
         }
     }
 
@@ -413,89 +423,151 @@ impl NakrothRootWindow {
         self.run_terminal_command_async(spec.command_line, cx);
     }
 
-    /// Starts a real DAP Debug Adapter session if installed (`codelldb`/`lldb-dap`/`debugpy`/`dlv`),
-    /// sending `initialize`, all enabled `debug_breakpoints`, and `launch`, with real build/run
-    /// streaming into the Debug Console (supports all 20+ languages via `resolve_run_or_compile_command`).
+    pub fn reload_debug_launches(&mut self) {
+        let selected = self.debug_config_name().to_string();
+        self.debug_launches = match vsix_ext::launch::load(Path::new(&self.project_path)) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.debug_console_lines.push(format!("launch.json: {error}"));
+                Vec::new()
+            }
+        };
+        if self.debug_config_idx >= 4 {
+            self.debug_config_idx = self.debug_launches.iter().position(|v| v["name"] == selected).map_or(0, |index| index + 4);
+        }
+    }
+
+    pub fn debug_config_count(&self) -> usize { 4 + self.debug_launches.len() }
+
+    pub fn debug_config_name(&self) -> &str {
+        match self.debug_config_idx {
+            0 => "Launch Active File",
+            1 => "Run All Tests (Cargo)",
+            2 => "Build / Check Active File",
+            3 => "Custom Launch",
+            n => self.debug_launches.get(n-4).and_then(|v| v["name"].as_str()).unwrap_or("Launch Active File"),
+        }
+    }
+
     pub fn start_real_debug_session(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.debug_running {
+            if self.debug_paused {
+                if let Some(dap) = &mut self.dap_client {
+                    if let Err(err) = dap.continue_exec() { self.debug_console_lines.push(err.to_string()); }
+                }
+            }
+            return;
+        }
+        if self.debug_config_idx == 2 { return self.run_active_file(true, cx); }
         self.save_active_tab();
-        let root = PathBuf::from(&self.project_path);
-        let resolved_active_cmd = self
-            .active_open_path()
-            .and_then(|p| vsix_ext::tasks_runner::resolve_run_or_compile_command(p, &root, false))
-            .map(|s| s.command_line)
-            .unwrap_or_else(|| "cargo run".to_string());
-        let resolved_check_cmd = self
-            .active_open_path()
-            .and_then(|p| vsix_ext::tasks_runner::resolve_run_or_compile_command(p, &root, true))
-            .map(|s| s.command_line)
-            .unwrap_or_else(|| "cargo check".to_string());
-        let configs = [
-            ("Launch Active File", resolved_active_cmd.as_str()),
-            ("Cargo Test (workspace)", "cargo test -- --nocapture"),
-            ("Build / Check Active File", resolved_check_cmd.as_str()),
-            ("Custom Launch", resolved_active_cmd.as_str()),
-        ];
-        let active_cfg = configs[self.debug_config_idx % configs.len()];
-        self.debug_running = true;
+        if self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)).is_some_and(|t| t.is_dirty) {
+            self.settings_status_toast = "Debug stopped because the file could not be saved.".into();
+            return;
+        }
+        if self.debug_config_idx == 1 {
+            return self.run_terminal_command_async("cargo test --workspace --lib --bins".into(), cx);
+        }
         self.debug_paused = false;
         self.debug_call_stack.clear();
         self.debug_variables.clear();
         self.docks.bottom_visible = true;
         self.docks.active_bottom_tab = crate::panels::BottomPanelTab::DebugConsole;
-        self.debug_console_lines
-            .push(format!("▶ Starting debug session: {} ({})", active_cfg.0, active_cfg.1));
-
-        let lang = self
-            .active_open_path()
-            .map(|p| LanguageId::from_path(p))
-            .unwrap_or(LanguageId::Rust);
-        if let Some((adapter_bin, adapter_args)) = discover_dap_adapter(lang) {
-            match vsix_ext::debugger::DapStdioClient::start(&adapter_bin, &adapter_args) {
-                Ok(mut dap) => {
-                    let _ = dap.initialize();
-                    // Sync all enabled breakpoints grouped by file path
-                    let mut by_file: std::collections::BTreeMap<String, Vec<usize>> =
-                        std::collections::BTreeMap::new();
-                    for (f, line, enabled) in &self.debug_breakpoints {
-                        if *enabled {
-                            by_file.entry(f.clone()).or_default().push(*line);
-                        }
-                    }
-                    for (file, lines) in by_file {
-                        let _ = dap.set_breakpoints(&file, &lines);
-                    }
-                    let target = self
-                        .active_open_path()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| self.project_path.clone());
-                    let _ = dap.launch(&target);
-                    self.dap_client = Some(dap);
-                    self.debug_console_lines.push(format!(
-                        "✓ Connected live DAP adapter: {}",
-                        adapter_bin.display()
-                    ));
-                    return;
-                }
-                Err(e) => {
-                    self.debug_console_lines
-                        .push(format!("DAP adapter fallback ({e}) — running via terminal runner"));
-                }
+        let root = PathBuf::from(&self.project_path);
+        let file = self.active_open_path().cloned();
+        let configured = self.debug_config_idx.checked_sub(4).and_then(|idx| self.debug_launches.get(idx));
+        let mut launch = if let Some(config) = configured {
+            match vsix_ext::launch::resolve(config, &root, file.as_deref()) {
+                Ok(value) => value,
+                Err(err) => { self.debug_console_lines.push(err.to_string()); return; }
             }
         } else {
-            self.debug_console_lines.push(
-                "No native DAP binary (`codelldb`/`lldb-dap`/`debugpy`/`dlv`) on PATH — running build/test target in terminal.".into(),
-            );
+            let Some(program) = &file else {
+                self.debug_console_lines.push("Open a file or choose a launch configuration.".into());
+                return;
+            };
+            json!({ "program":program,"cwd":root,"noDebug":false })
+        };
+        let debug_type = launch["type"].as_str();
+        let installed = if let Some(kind) = debug_type {
+            self.vsix_runtime.debug_adapters.get(kind)
+        } else {
+            let ext = file.as_deref().and_then(Path::extension).and_then(|s| s.to_str()).unwrap_or_default();
+            let language = self.vsix_runtime.language_for_ext(ext).unwrap_or(ext);
+            self.vsix_runtime.debug_adapters.iter().find(|(_, adapter)| adapter.languages.iter().any(|id| id == language))
+                .map(|(kind, adapter)| {
+                    launch["type"] = Value::String(kind.clone());
+                    adapter
+                })
+        };
+        let (bin, args) = if let Some(adapter) = installed {
+            (adapter.executable.clone(), adapter.args.clone())
+        } else {
+            let language = match launch["type"].as_str() {
+                Some("python" | "debugpy") => LanguageId::Python,
+                Some("go") => LanguageId::Go,
+                Some("lldb" | "lldb-dap" | "codelldb") => LanguageId::Rust,
+                Some(other) => { self.debug_console_lines.push(format!("No stdio adapter found for {other}.")); return; }
+                None => file.as_deref().map(LanguageId::from_path).unwrap_or(LanguageId::Rust),
+            };
+            let Some((bin, args)) = discover_dap_adapter(language) else {
+                if configured.is_some() {
+                    self.debug_console_lines.push("Install a matching debug adapter for this launch configuration.".into());
+                } else {
+                    self.debug_console_lines.push("No debug adapter. Running the active file without debugging.".into());
+                    self.run_active_file(false, cx);
+                }
+                return;
+            };
+            (bin, args.into_iter().map(str::to_owned).collect())
+        };
+        let pre = launch.as_object_mut().and_then(|v| v.remove("preLaunchTask")).unwrap_or_default();
+        let task = match vsix_ext::launch::pre_launch_task(&pre, &root, file.as_deref()) {
+            Ok(task) => task,
+            Err(error) => { self.debug_console_lines.push(format!("preLaunchTask: {error}")); return; }
+        };
+        let pending = PendingDebug { root, bin, args, launch };
+        if let Some(task) = task {
+            if self.terminal_cmd_running || self.active_lsp_command.is_some() {
+                self.debug_console_lines.push("Wait for the running terminal task before starting this configuration.".into());
+                return;
+            }
+            self.debug_console_lines.push(format!("Running preLaunchTask {}", task.label));
+            self.terminal_lines.push(format!("[preLaunchTask] {}", task.label));
+            self.docks.active_bottom_tab = crate::panels::BottomPanelTab::Terminal;
+            self.debug_running = true;
+            self.pending_debug = Some(pending);
+            self.stream_prepared_command(prepare_task_command(task));
+        } else {
+            self.launch_prepared_debug(pending);
         }
-        self.run_terminal_command_async(active_cfg.1.to_string(), cx);
+    }
+
+    pub(super) fn launch_prepared_debug(&mut self, pending: PendingDebug) {
+        let PendingDebug { bin, args, launch, .. } = pending;
+        self.docks.active_bottom_tab = crate::panels::BottomPanelTab::DebugConsole;
+        self.debug_running = false;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let result = vsix_ext::debugger::DapStdioClient::start(&bin, &args).and_then(|mut dap| {
+            dap.begin_launch(launch)?;
+            Ok(dap)
+        });
+        match result {
+            Ok(dap) => {
+                self.debug_running = true;
+                self.dap_client = Some(dap);
+                self.debug_console_lines.push(format!("Starting {} using {}", self.debug_config_name(), bin.display()));
+            }
+            Err(err) => self.debug_console_lines.push(format!("Debug adapter startup failed: {err}")),
+        }
     }
 
     pub fn stop_real_debug_session(&mut self) {
+        if self.pending_debug.take().is_some() { self.kill_running_terminal_process(); }
         self.debug_running = false;
         self.debug_paused = false;
         self.dap_client = None;
         self.debug_call_stack.clear();
         self.debug_variables.clear();
-        self.kill_running_terminal_process();
         self.debug_console_lines.push("■ Debug session stopped".into());
     }
 

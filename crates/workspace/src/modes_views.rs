@@ -238,6 +238,7 @@ pub fn render_companion_bar_interactive(
                                     if !this.prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == this.current_thread().id && p.in_chat == this.is_chat_pool_active() && p.project_path == this.project_path) {
                                         this.prompt_queue.push(crate::QueuedPrompt {
                                             text: "/compact".into(),
+                                            automatic: true,
                                             attachments: Vec::new(),
                                             in_chat: this.is_chat_pool_active(),
                                             thread_id: this.current_thread().id.clone(),
@@ -3571,7 +3572,7 @@ pub fn render_composer_box(
                         div()
                             .text_size(px(10.5))
                             .text_color(palette.primary)
-                            .child(format!("Queued Prompts ({}) — runs when its original thread is open", visible_queue_count)),
+                            .child(format!("Queued Prompts ({}) — select Run Now to send", visible_queue_count)),
                     )
                     .child(
                         div()
@@ -4795,7 +4796,7 @@ pub fn render_right_ai_panel_interactive(
             .bg(t.bg_panel)
     } else {
         v_flex()
-            .w(px(ws.docks.right_width))
+            .w(px(ws.docks.right_width * ws.right_slide.progress)).min_w_0().overflow_hidden()
             .h_full()
             .min_h_0()
             .overflow_hidden()

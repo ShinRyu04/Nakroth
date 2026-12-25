@@ -363,9 +363,11 @@ pub fn auto_detect_workspace_tasks(workspace_root: &Path) -> Vec<WorkspaceTask> 
     let vscode_tasks = workspace_root.join(".vscode").join("tasks.json");
     if vscode_tasks.is_file() {
         if let Ok(raw) = std::fs::read_to_string(&vscode_tasks) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let json = theme_core::strip_jsonc(raw.trim_start_matches('\u{feff}'));
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
                 if let Some(arr) = val.get("tasks").and_then(|t| t.as_array()) {
-                    for t in arr.iter().take(16) {
+                    for entry in arr {
+                        let t = crate::launch::effective_config_for_platform(entry, crate::launch::current_platform_key());
                         let label = t.get("label").and_then(|v| v.as_str()).unwrap_or("").trim();
                         let command = t.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
                         if !label.is_empty() && !command.is_empty() {
@@ -449,6 +451,19 @@ pub fn run_rustc_problem_matcher(output: &str) -> Vec<MatchedProblem> {
         }
     }
     problems
+}
+
+#[test]
+fn workspace_tasks_preserve_jsonc_and_unicode() {
+    let dir = std::env::temp_dir().join(format!("nakroth-config-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let raw = r#"{ // development
+        "tasks": [{"label":"Tes 日本語","command":"cargo","args":["check",],}],
+    }"#;
+    std::fs::write(dir.join(".vscode/tasks.json"), raw).unwrap();
+    let tasks = auto_detect_workspace_tasks(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(tasks.iter().any(|t| t.label == "Tes 日本語" && t.args == ["check"]));
 }
 
 #[cfg(test)]

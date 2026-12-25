@@ -58,6 +58,7 @@ pub struct InstalledVsixMeta {
     pub version: String,
     pub install_dir: PathBuf,
     pub main_js: Option<PathBuf>,
+    pub js_disabled: bool,
     pub capability: VsixRuntimeCapability,
     pub commands: Vec<(String, String)>,
     pub webview_views: Vec<(String, String)>,
@@ -67,8 +68,48 @@ pub struct InstalledVsixMeta {
     pub icon_theme_count: usize,
 }
 
+// Adapted from rokartur/rscode ca46d3a, native/crates/config/src/debuggers.rs.
+// Apache-2.0. See third-party/rscode for copyright and license notices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DebugAdapter {
+    pub extension_id: String,
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub languages: Vec<String>,
+}
+
+fn debugger_args(value: &Value) -> Option<Vec<String>> {
+    if value.is_null() { return Some(Vec::new()); }
+    value.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+}
+
+fn contributed_adapter(id: &str, dir: &Path, entry: &Value) -> Option<DebugAdapter> {
+    let entry = crate::launch::effective_config_for_platform(entry, crate::launch::current_platform_key());
+    let local_file = |name: &str| {
+        let path = Path::new(name);
+        if !path.components().all(|c| matches!(c, std::path::Component::CurDir | std::path::Component::Normal(_))) { return None; }
+        let path = dir.join(path);
+        (path.is_file() && path.canonicalize().ok()?.starts_with(dir.canonicalize().ok()?)).then_some(path)
+    };
+    let program = local_file(entry["program"].as_str()?)?;
+    let mut args = debugger_args(&entry["runtimeArgs"])?;
+    let executable = match entry["runtime"].as_str() {
+        None => program,
+        Some(runtime) => {
+            args.push(program.to_string_lossy().into_owned());
+            match runtime {
+                "node" | "python" | "python3" | "java" | "dotnet" => PathBuf::from(runtime),
+                _ => local_file(runtime)?,
+            }
+        }
+    };
+    args.extend(debugger_args(&entry["args"])?);
+    Some(DebugAdapter { extension_id: id.to_owned(), executable, args, languages: debugger_args(&entry["languages"])? })
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct VsixLanguageRuntime {
+    pub debug_adapters: std::collections::BTreeMap<String, DebugAdapter>,
     /// Maps lowercase file extension (without dot, e.g. `"yml"`, `"prisma"`, `"vue"`) -> language id
     pub ext_to_lang: HashMap<String, String>,
     /// Language id -> language configuration (line comment, auto-closing pairs)
@@ -79,10 +120,18 @@ pub struct VsixLanguageRuntime {
     pub snippets_by_lang: HashMap<String, Vec<VsixSnippetEntry>>,
     /// All discovered installed `.vsix` metadata including JS entrypoints, commands, and webviews
     pub installed_metas: Vec<InstalledVsixMeta>,
+    pub startup_host: bool,
+    pub use_vscode_host: bool,
+    pub any_language_host: bool,
+    pub host_languages: std::collections::HashSet<String>,
 }
 
 impl VsixLanguageRuntime {
     pub fn scan_installed(extensions_root: &Path) -> Self {
+        Self::scan_enabled(extensions_root, &[])
+    }
+
+    pub fn scan_enabled(extensions_root: &Path, disabled_js_extensions: &[String]) -> Self {
         let mut rt = Self::default();
         let dirs = crate::installed_extension_dirs(extensions_root);
 
@@ -106,21 +155,33 @@ impl VsixLanguageRuntime {
                 .to_string();
             let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("0.0.0").to_string();
 
-            let main_js = pkg
-                .get("main")
-                .and_then(|v| v.as_str())
-                .map(|m| {
-                    let clean = m.trim_start_matches("./");
-                    let mut p = dir.join(clean);
-                    if !p.is_file() && p.extension().is_none() {
-                        let js_p = p.with_extension("js");
-                        if js_p.is_file() {
-                            p = js_p;
-                        }
+            let main_js = pkg.get("main").and_then(Value::as_str).map(|main| {
+                crate::resolve_main(&dir, main).unwrap_or_else(|| {
+                    let path = Path::new(main);
+                    if path.components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                        let candidate = dir.join(path);
+                        if !candidate.exists() { return candidate; }
                     }
-                    p
-                });
+                    dir.clone()
+                })
+            });
 
+            let js_disabled = main_js.is_some() && disabled_js_extensions.iter().any(|name| name.eq_ignore_ascii_case(&id));
+            if !js_disabled && main_js.as_ref().is_some_and(|entry| entry.is_file()) {
+                rt.use_vscode_host |= pkg["engines"]["vscode"].is_string();
+                let events = crate::activation_events::read_activation_events(&id, &pkg);
+                // Older packages with no declarations are activated by the host at startup.
+                rt.startup_host |= events.is_empty();
+                for event in events {
+                    if event == "onLanguage" {
+                        rt.any_language_host = true;
+                    } else if let Some(id) = event.strip_prefix("onLanguage:") {
+                        rt.host_languages.insert(id.to_owned());
+                    } else if matches!(event.as_str(), "*" | "onStartupFinished") || event.starts_with("workspaceContains:") {
+                        rt.startup_host = true;
+                    }
+                }
+            }
             let contributes = pkg.get("contributes");
             let mut commands = Vec::new();
             let mut webview_views = Vec::new();
@@ -130,6 +191,14 @@ impl VsixLanguageRuntime {
             let mut icon_theme_count = 0usize;
 
             if let Some(c) = contributes {
+                if !disabled_js_extensions.iter().any(|name| name.eq_ignore_ascii_case(&id)) {
+                    for entry in c["debuggers"].as_array().into_iter().flatten() {
+                        let Some(kind) = entry["type"].as_str().filter(|kind| !kind.is_empty() && *kind != "*") else { continue };
+                        if let Some(adapter) = contributed_adapter(&id, &dir, entry) {
+                            rt.debug_adapters.entry(kind.into()).or_insert(adapter);
+                        }
+                    }
+                }
                 theme_count = c.get("themes").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
                 icon_theme_count = c
                     .get("iconThemes")
@@ -290,6 +359,7 @@ impl VsixLanguageRuntime {
                 version,
                 install_dir: dir,
                 main_js,
+                js_disabled,
                 capability,
                 commands,
                 webview_views,
@@ -304,7 +374,24 @@ impl VsixLanguageRuntime {
     }
 
     pub fn language_for_ext(&self, ext: &str) -> Option<&str> {
-        self.ext_to_lang.get(&ext.to_ascii_lowercase()).map(|s| s.as_str())
+        let lower = ext.to_ascii_lowercase();
+        if let Some(id) = self.ext_to_lang.get(&lower) { return Some(id); }
+        Some(match lower.as_str() {
+            "rs" => "rust", "ts" | "cts" | "mts" => "typescript", "tsx" => "typescriptreact",
+            "js" | "cjs" | "mjs" => "javascript", "jsx" => "javascriptreact",
+            "py" | "pyi" | "pyw" => "python", "md" | "mdx" => "markdown", "rb" => "ruby",
+            "cs" => "csharp", "h" | "cc" | "cxx" | "hpp" => "cpp", "kt" | "kts" => "kotlin",
+            "yml" => "yaml", "htm" => "html", "ps1" | "psm1" => "powershell",
+            "sh" | "bash" | "zsh" => "shellscript", "txt" | "" => "plaintext",
+            _ => return None,
+        })
+    }
+
+    pub fn needs_host_for_document(&self, path: &Path) -> bool {
+        if self.any_language_host { return true; }
+        if self.host_languages.is_empty() { return false; }
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+        self.host_languages.contains(self.language_for_ext(&ext).unwrap_or(&ext))
     }
 
     pub fn line_comment_for_ext(&self, ext: &str) -> String {
@@ -328,6 +415,10 @@ impl VsixLanguageRuntime {
 
     /// Expands a VS Code snippet matching `prefix` for file extension `ext`.
     pub fn expand_snippet(&self, ext: &str, prefix: &str) -> Option<String> {
+        self.snippet_template(ext,prefix).map(clean_snippet_tabstops)
+    }
+
+    pub fn snippet_template(&self, ext: &str, prefix: &str) -> Option<&str> {
         let p = prefix.trim();
         if p.is_empty() {
             return None;
@@ -341,7 +432,7 @@ impl VsixLanguageRuntime {
         for k in keys {
             if let Some(list) = self.snippets_by_lang.get(&k) {
                 if let Some(found) = list.iter().find(|s| s.prefix == p) {
-                    return Some(clean_snippet_tabstops(&found.body));
+                    return Some(&found.body);
                 }
             }
         }
@@ -366,7 +457,7 @@ impl VsixLanguageRuntime {
 
         while i < len {
             if let Some(lc) = lc_bytes {
-                if !lc.is_empty() && line[i..].as_bytes().starts_with(lc) {
+                if !lc.is_empty() && bytes[i..].starts_with(lc) {
                     spans.push((i..len, VsixTokenKind::Comment));
                     break;
                 }
@@ -422,7 +513,7 @@ impl VsixLanguageRuntime {
     pub fn js_extensions(&self) -> Vec<&InstalledVsixMeta> {
         self.installed_metas
             .iter()
-            .filter(|m| m.main_js.is_some())
+            .filter(|m| !m.js_disabled && m.main_js.is_some())
             .collect()
     }
 }
@@ -583,33 +674,8 @@ fn parse_vscode_snippets(raw: &str, source_ext: &str) -> Vec<VsixSnippetEntry> {
     out
 }
 
-fn clean_snippet_tabstops(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() {
-            if chars[i + 1] == '{' {
-                if let Some(close) = chars[i + 2..].iter().position(|&c| c == '}') {
-                    let inner: String = chars[i + 2..i + 2 + close].iter().collect();
-                    if let Some((_, def)) = inner.split_once(':') {
-                        out.push_str(def);
-                    }
-                    i += close + 3;
-                    continue;
-                }
-            } else if chars[i + 1].is_ascii_digit() {
-                i += 2;
-                while i < chars.len() && chars[i].is_ascii_digit() {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+fn clean_snippet_tabstops(raw:&str) -> String {
+    crate::snippet::for_file(raw, "").text
 }
 
 #[cfg(test)]
@@ -653,6 +719,76 @@ mod tests {
     }
 
     #[test]
+    fn installed_debugger_resolves_runtime_arguments_and_rejects_escaping_paths() {
+        let root = std::env::temp_dir().join(format!("nk-dap-pack-{}", std::process::id()));
+        let dir = root.join("test.debug-1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("adapter.js"), "").unwrap();
+        fs::write(root.join("outside.js"), "").unwrap();
+        fs::write(dir.join("package.json"), r#"{"publisher":"test","name":"debug","contributes":{"debuggers":[
+            {"type":"demo","runtime":"node","runtimeArgs":["--no-warnings"],"program":"./adapter.js","args":["--stdio"],"windows":{"args":["--windows"]},"languages":["sample"]},
+            {"type":"escape","program":"../outside.js"}, {"type":"factoryOnly"}]}}"#).unwrap();
+        let rt = VsixLanguageRuntime::scan_installed(&root);
+        assert_eq!(rt.debug_adapters.len(), 1);
+        let adapter = &rt.debug_adapters["demo"];
+        assert_eq!(adapter.executable, Path::new("node"));
+        assert_eq!(adapter.args[0], "--no-warnings");
+        assert_eq!(Path::new(&adapter.args[1]), dir.join("adapter.js"));
+        assert_eq!(adapter.args[2], if cfg!(windows) { "--windows" } else { "--stdio" });
+        assert!(VsixLanguageRuntime::scan_enabled(&root, &["test.debug".to_owned()]).debug_adapters.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disabling_js_preserves_native_contributions_and_reenables_without_reinstall() {
+        let root = std::env::temp_dir().join(format!("nk-toggle-{}", std::process::id()));
+        let dir = root.join("test.pack-1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("entry.mjs"), "").unwrap();
+        fs::write(dir.join("package.json"), r#"{"publisher":"Test","name":"pack","main":"./entry",
+            "activationEvents":["*","onLanguage:rust"],"contributes":{"languages":[{"id":"sample","extensions":[".sample"]}]}}"#).unwrap();
+        let rt = VsixLanguageRuntime::scan_enabled(&root, &["test.PACK".into()]);
+        assert!(rt.js_extensions().is_empty());
+        assert!(!rt.startup_host && !rt.needs_host_for_document(Path::new("main.rs")));
+        assert_eq!(rt.language_for_ext("sample"), Some("sample"));
+        let enabled = VsixLanguageRuntime::scan_installed(&root);
+        assert!(enabled.startup_host && enabled.needs_host_for_document(Path::new("main.rs")));
+        assert_eq!(enabled.js_extensions().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_host_only_starts_for_matching_events() {
+        let root = std::env::temp_dir().join(format!("nk-demand-{}", std::process::id()));
+        let dir = root.join("test.editor-1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("main.js"), "").unwrap();
+        for (event, startup, rust, python) in [
+            ("onCommand:test.edit", false, false, false), ("onView:test", false, false, false),
+            ("onLanguage:rust", false, true, false), ("onLanguage", false, true, true),
+            ("onStartupFinished", true, false, false), ("*", true, false, false),
+            ("workspaceContains:Cargo.toml", true, false, false),
+        ] {
+            let manifest = serde_json::json!({"publisher":"test", "name":"editor", "main":"./main.js", "activationEvents":[event]});
+            fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            let rt = VsixLanguageRuntime::scan_installed(&root);
+            assert_eq!(rt.startup_host, startup, "{event}");
+            assert_eq!(rt.needs_host_for_document(Path::new("main.rs")), rust, "{event}");
+            assert_eq!(rt.needs_host_for_document(Path::new("main.py")), python, "{event}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn builtin_language_ids_work_without_language_packs() {
+        let mut rt = VsixLanguageRuntime::default();
+        assert_eq!(rt.language_for_ext("RS"), Some("rust"));
+        assert_eq!(rt.language_for_ext("tsx"), Some("typescriptreact"));
+        rt.ext_to_lang.insert("rs".into(), "custom".into());
+        assert_eq!(rt.language_for_ext("rs"), Some("custom"));
+    }
+
+    #[test]
     fn parses_language_config_comments_and_pairs() {
         let raw = r##"{
             // comment inside jsonc
@@ -662,6 +798,11 @@ mod tests {
         let cfg = parse_language_config("python", raw).expect("parse cfg");
         assert_eq!(cfg.line_comment.as_deref(), Some("#"));
         assert_eq!(cfg.auto_closing_pairs.len(), 2);
+    }
+
+    #[test]
+    fn snippet_references_choices_and_nested_placeholders() {
+        assert_eq!(clean_snippet_tabstops(r"${1:hello} $1 ${2|red,blue|} ${3:${4:name}} \$5$0"), "hello hello red name $5");
     }
 
     #[test]
@@ -690,7 +831,7 @@ mod tests {
         let mut rt = VsixLanguageRuntime::default();
         rt.ext_to_lang.insert("prisma".into(), "prisma".into());
         rt.grammar_rules.insert("prisma".into(), rule);
-        let spans = rt.highlight_line("prisma", "model User // note");
+        let spans = rt.highlight_line("prisma", "model User \u{00e9} // note");
         assert!(spans.iter().any(|(_, k)| *k == VsixTokenKind::Keyword));
         assert!(spans.iter().any(|(_, k)| *k == VsixTokenKind::Comment));
     }

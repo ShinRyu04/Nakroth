@@ -130,6 +130,7 @@ pub fn encode_dap_message(payload: &Value) -> Vec<u8> {
 /// returning `(Value, consumed_bytes)` when a complete frame is available.
 pub fn decode_dap_message(buf: &[u8]) -> anyhow::Result<Option<(Value, usize)>> {
     let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        anyhow::ensure!(buf.len() < 8192, "DAP header exceeds 8 KiB");
         return Ok(None);
     };
     let header_str = std::str::from_utf8(&buf[..header_end])?;
@@ -140,6 +141,7 @@ pub fn decode_dap_message(buf: &[u8]) -> anyhow::Result<Option<(Value, usize)>> 
         }
     }
     let len = content_len.ok_or_else(|| anyhow::anyhow!("missing Content-Length header"))?;
+    anyhow::ensure!(len <= 32 * 1024 * 1024, "DAP message exceeds 32 MiB");
     let body_start = header_end + 4;
     if buf.len() < body_start + len {
         return Ok(None);
@@ -253,11 +255,16 @@ pub fn parse_dap_message(msg: &Value) -> Option<DapEvent> {
 /// Pure-std stdio Debug Adapter Protocol client using `Content-Length` framing and a
 /// background reader thread.
 pub struct DapStdioClient {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
+    attached: bool,
     stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
     rx: std::sync::mpsc::Receiver<DapEvent>,
     next_seq: u64,
     active_thread_id: i64,
+    pending_launch: Option<Value>,
+    supports_configuration_done: bool,
+    pending_breakpoints: std::collections::HashSet<u64>,
+    configuration_requested: bool,
 }
 
 impl DapStdioClient {
@@ -301,12 +308,20 @@ impl DapStdioClient {
             .spawn(move || {
                 let mut buf = Vec::with_capacity(8192);
                 let mut chunk = [0u8; 4096];
-                loop {
+                'reader: loop {
                     match stdout.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
-                            while let Ok(Some((msg, consumed))) = decode_dap_message(&buf) {
+                            loop {
+                                let (msg, consumed) = match decode_dap_message(&buf) {
+                                    Ok(Some(frame)) => frame,
+                                    Ok(None) => break,
+                                    Err(error) => {
+                                        let _ = tx.send(DapEvent::Output { category: "stderr".into(), output: error.to_string() });
+                                        break 'reader;
+                                    }
+                                };
                                 buf.drain(..consumed);
                                 if let Some(ev) = parse_dap_message(&msg) {
                                     let _ = tx.send(ev);
@@ -315,15 +330,37 @@ impl DapStdioClient {
                         }
                     }
                 }
+                let _ = tx.send(DapEvent::Terminated);
             })?;
 
         Ok(Self {
-            child,
+            child: Some(child),
+            attached: false,
             stdin: Arc::new(Mutex::new(stdin)),
             rx,
             next_seq: 1,
             active_thread_id: 1,
+            pending_launch: None,
+            supports_configuration_done: false,
+            pending_breakpoints: Default::default(),
+            configuration_requested: false,
         })
+    }
+
+    pub fn begin_launch(&mut self, config: Value) -> anyhow::Result<()> {
+        self.attached = config["request"] == "attach";
+        self.pending_launch = Some(config);
+        self.initialize()?;
+        Ok(())
+    }
+
+    pub fn initialized(&mut self, capabilities: &Value) -> anyhow::Result<()> {
+        self.supports_configuration_done = capabilities["supportsConfigurationDoneRequest"] == true;
+        if let Some(config) = self.pending_launch.take() {
+            self.send_request(if self.attached { "attach" } else { "launch" }, config)?;
+        }
+        self.finish_configuration()?;
+        Ok(())
     }
 
     pub fn initialize(&mut self) -> anyhow::Result<u64> {
@@ -332,7 +369,7 @@ impl DapStdioClient {
             json!({
                 "clientID": "nakroth",
                 "clientName": "Nakroth IDE",
-                "adapterID": "nakroth-dap",
+                "adapterID": self.pending_launch.as_ref().and_then(|v| v["type"].as_str()).unwrap_or("nakroth-dap"),
                 "linesStartAt1": true,
                 "columnsStartAt1": true,
                 "pathFormat": "path"
@@ -352,13 +389,15 @@ impl DapStdioClient {
 
     pub fn set_breakpoints(&mut self, file: &str, lines: &[usize]) -> anyhow::Result<u64> {
         let bps: Vec<Value> = lines.iter().map(|&line| json!({ "line": line })).collect();
-        self.send_request(
+        let seq = self.send_request(
             "setBreakpoints",
             json!({
                 "source": { "path": file },
                 "breakpoints": bps
             }),
-        )
+        )?;
+        self.pending_breakpoints.insert(seq);
+        Ok(seq)
     }
 
     pub fn continue_exec(&mut self) -> anyhow::Result<u64> {
@@ -384,6 +423,23 @@ impl DapStdioClient {
         self.send_request("pause", json!({ "threadId": self.active_thread_id }))
     }
 
+    pub fn configuration_done(&mut self) -> anyhow::Result<u64> {
+        self.configuration_requested = true;
+        self.finish_configuration()
+    }
+
+    fn finish_configuration(&mut self) -> anyhow::Result<u64> {
+        if !self.configuration_requested || self.pending_launch.is_some() || !self.pending_breakpoints.is_empty() {
+            return Ok(0);
+        }
+        self.configuration_requested = false;
+        if self.supports_configuration_done { self.send_request("configurationDone", json!({})) } else { Ok(0) }
+    }
+
+    pub fn request_scopes(&mut self, frame: i64) -> anyhow::Result<u64> {
+        self.send_request("scopes", json!({ "frameId": frame }))
+    }
+
     pub fn request_stack_trace(&mut self) -> anyhow::Result<u64> {
         self.send_request(
             "stackTrace",
@@ -402,12 +458,30 @@ impl DapStdioClient {
         )
     }
 
-    pub fn poll_events(&self) -> Vec<DapEvent> {
+    fn observe_event(&mut self, event: &DapEvent) -> anyhow::Result<()> {
+        if let DapEvent::Response { request_seq, command, .. } = event {
+            if command == "setBreakpoints" && self.pending_breakpoints.remove(request_seq) {
+                self.finish_configuration()?;
+            }
+        }
+        if let DapEvent::Stopped { thread_id: Some(id), .. } = event { self.active_thread_id = *id; }
+        Ok(())
+    }
+
+    pub fn poll_events(&mut self) -> Vec<DapEvent> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
+        for _ in 0..256 {
+            let Ok(ev) = self.rx.try_recv() else { break };
+            if let Err(err) = self.observe_event(&ev) {
+                out.push(DapEvent::Output { category: "stderr".into(), output: format!("Configuration failed: {err}") });
+            }
             out.push(ev);
         }
         out
+    }
+
+    fn disconnect_args(&self) -> Value {
+        json!({ "terminateDebuggee": !self.attached })
     }
 
     fn send_request(&mut self, command: &str, arguments: Value) -> anyhow::Result<u64> {
@@ -433,15 +507,128 @@ impl DapStdioClient {
 
 impl Drop for DapStdioClient {
     fn drop(&mut self) {
-        let _ = self.send_request("disconnect", json!({ "terminateDebuggee": true }));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let Some(mut child) = self.child.take() else { return };
+        if matches!(child.try_wait(), Ok(Some(_))) { return; }
+        let frame = encode_dap_message(&json!({"type":"request", "seq":self.next_seq,
+            "command":"disconnect", "arguments":self.disconnect_args()}));
+        let stdin = std::sync::Arc::clone(&self.stdin);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            if let Ok(mut writer) = stdin.lock() { let _ = writer.write_all(&frame); }
+        });
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) { return; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_sends_attach_and_detaches_without_terminating_target() {
+        let script = r#"
+const fs = require('fs');
+let bytes = Buffer.alloc(0);
+process.stdin.on('data', b => {
+  bytes = Buffer.concat([bytes,b]);
+  while (true) {
+    const i = bytes.indexOf('\r\n\r\n');
+    if (i < 0) return;
+    const n = Number(bytes.toString('ascii', 0, i).split(':')[1]);
+    if (bytes.length < i + 4 + n) return;
+    const req = JSON.parse(bytes.toString('utf8',i+4,i+4+n));
+    bytes = bytes.subarray(i+4+n);
+    const body = JSON.stringify({type:'response', request_seq:req.seq, command:req.command, success:true, body:req.arguments});
+    process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
+  }
+});"#;
+        let mut dap = DapStdioClient::start("node", &["-e", script]).unwrap();
+        dap.begin_launch(json!({"type":"fixture", "request":"attach", "processId":123})).unwrap();
+        let receive = |client: &DapStdioClient| client.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let DapEvent::Response { body, .. } = receive(&dap) else { panic!("no initialize") };
+        assert_eq!(body["adapterID"], "fixture");
+        assert_eq!(dap.disconnect_args()["terminateDebuggee"], false);
+        dap.initialized(&json!({})).unwrap();
+        assert!(matches!(receive(&dap), DapEvent::Response {command, body, ..} if command == "attach" && body["processId"] == 123));
+    }
+
+    #[test]
+    fn stdio_launch_waits_for_initialization_and_tracks_nondefault_thread() {
+        let script = r#"
+const assert = require('node:assert/strict');
+const expected = ['initialize', 'launch', 'setBreakpoints', 'configurationDone', 'stackTrace', 'scopes', 'variables'];
+let incoming = Buffer.alloc(0);
+function send(obj) {
+  const body = JSON.stringify(obj);
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
+}
+process.stdin.on('data', bytes => {
+  incoming = Buffer.concat([incoming, bytes]);
+  while (true) {
+    const end = incoming.indexOf('\r\n\r\n');
+    if (end < 0) return;
+    const size = Number(incoming.toString('ascii', 0, end).split(':')[1]);
+    if (incoming.length < end + 4 + size) return;
+    const req = JSON.parse(incoming.toString('utf8', end + 4, end + 4 + size));
+    incoming = incoming.subarray(end + 4 + size);
+    if (req.command === 'disconnect') process.exit(0);
+    assert.equal(req.command, expected.shift());
+    const a = req.arguments;
+    if (req.command === 'launch') assert.equal(a.program, 'example.py');
+    if (req.command === 'setBreakpoints') assert.equal(a.breakpoints[0].line, 8);
+    if (req.command === 'stackTrace') assert.equal(a.threadId, 73);
+    if (req.command === 'scopes') assert.equal(a.frameId, 42);
+    if (req.command === 'variables') assert.equal(a.variablesReference, 95);
+    send({type:'response',request_seq:req.seq,command:req.command,success:true,body:{supportsConfigurationDoneRequest:true}});
+    if (req.command === 'launch') send({type:'event',event:'initialized'});
+    if (req.command === 'configurationDone') send({type:'event',event:'stopped',body:{threadId:73,reason:'breakpoint'}});
+  }
+});"#;
+        if std::process::Command::new("node").arg("--version").output().is_err() { return; }
+        let mut dap = DapStdioClient::start("node", &["-e", script]).unwrap();
+        dap.begin_launch(json!({"program":"example.py"})).unwrap();
+        let receive = |client: &DapStdioClient| client.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let DapEvent::Response { command, body, .. } = receive(&dap) else { panic!("missing initialize response") };
+        assert_eq!(command, "initialize");
+        assert_eq!(dap.next_seq, 2);
+        dap.initialized(&body).unwrap();
+        assert!(matches!(receive(&dap), DapEvent::Response {command, ..} if command == "launch"));
+        assert_eq!(receive(&dap), DapEvent::Initialized);
+        dap.set_breakpoints("example.py", &[8]).unwrap();
+        let next = dap.next_seq;
+        dap.configuration_done().unwrap();
+        assert_eq!(dap.next_seq, next, "configuration sent before the breakpoint response");
+        let response = receive(&dap);
+        assert!(matches!(&response, DapEvent::Response { command, .. } if command == "setBreakpoints"));
+        dap.observe_event(&response).unwrap();
+        dap.observe_event(&response).unwrap();
+        assert_eq!(dap.next_seq, next + 1);
+        assert!(matches!(receive(&dap), DapEvent::Response { command, .. } if command == "configurationDone"));
+        let stopped = receive(&dap);
+        dap.observe_event(&stopped).unwrap();
+        dap.request_stack_trace().unwrap();
+        dap.request_scopes(42).unwrap();
+        dap.request_variables(95).unwrap();
+        for command in ["stackTrace", "scopes", "variables"] {
+            assert!(matches!(receive(&dap), DapEvent::Response { command: observed, .. } if command == observed));
+        }
+    }
+
+    #[test]
+    fn invalid_dap_lengths_are_rejected_without_waiting_for_more_data() {
+        let frame = format!("Content-Length: {}\r\n\r\n", usize::MAX);
+        assert!(decode_dap_message(frame.as_bytes()).is_err());
+        assert!(decode_dap_message(&vec![b'x'; 8192]).is_err());
+        assert!(decode_dap_message(b"Content-Length: 32\r\n\r\n{").unwrap().is_none());
+    }
 
     #[test]
     fn dap_content_length_request_and_response_framing_roundtrips() {

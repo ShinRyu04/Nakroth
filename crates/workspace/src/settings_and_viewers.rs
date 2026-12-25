@@ -4269,6 +4269,7 @@ fn render_settings_editor_lsp(
                             this.settings.trim_trailing_whitespace =
                                 !this.settings.trim_trailing_whitespace
                         }
+                        9 => this.settings.scroll_beyond_last_line = !this.settings.scroll_beyond_last_line,
                         _ => {}
                     }
                     let _ = this.settings.save_to(&paths::settings_file());
@@ -4690,6 +4691,7 @@ fn render_settings_editor_lsp(
                 .child(toggle("Code Minimap", "Show compact overview bar on right edge of editor", ws.settings.minimap_enabled, 0, cx))
                 .child(toggle("Word Wrap", "Wrap long lines inside editor viewport", ws.settings.word_wrap, 4, cx))
                 .child(toggle("Show Line Numbers", "Display line gutter numbers", ws.settings.line_numbers, 5, cx))
+                .child(toggle("Scroll Beyond Last Line", "Allow scrolling past the final line (VS Code default)", ws.settings.scroll_beyond_last_line, 9, cx))
                 .child(toggle("Sticky Scroll Scope Header", "Pin enclosing function/struct header at top", ws.settings.sticky_scroll_enabled, 1, cx))
                 .child(toggle("Format on Save", "Auto-format buffer on Ctrl+S", ws.settings.format_on_save, 2, cx))
                 .child(toggle("Auto-Close Brackets & Quotes", "Automatically insert matching pairs while typing", ws.settings.auto_close_brackets, 7, cx))

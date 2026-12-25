@@ -1,7 +1,10 @@
 pub mod analytics_views;
+mod performance;
 pub mod center_views;
 pub mod chat_mode_view;
 pub mod chrome;
+#[cfg(windows)]
+mod embedded_panel;
 pub mod context_menus;
 pub mod crash;
 pub mod dev_mode;
@@ -14,9 +17,11 @@ pub mod modes_views;
 pub mod native_dialogs;
 pub mod workspace_ui_helpers;
 pub mod panels;
+mod transition;
 pub mod persistent_agent;
 pub mod ports;
 pub mod pty_terminal;
+mod terminal_actions;
 pub mod todo_bridge;
 pub mod rail_view;
 pub mod session_ipc;
@@ -113,6 +118,7 @@ use vsix_ext::MarketplaceSortBy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeDragTarget {
     LeftSidebar,
+    StandaloneExtensionsSidebar,
     RightAiPanel,
     BottomPanel,
     FleetLeftSidebar,
@@ -149,6 +155,7 @@ pub enum StandalonePage {
     None,
     Extensions,
     Usage,
+    Ram,
 }
 
 pub struct StandaloneExtensionDetail {
@@ -528,13 +535,117 @@ pub struct MediaLightboxState {
 #[derive(Clone)]
 pub struct QueuedPrompt {
     pub text: String,
+    pub automatic: bool,
     pub attachments: Vec<ContextAttachment>,
     pub in_chat: bool,
     pub thread_id: String,
     pub project_path: String,
 }
 
+fn hidden_input(target: InputTarget, docks: &DockLayoutState, fullscreen_ai: bool) -> bool {
+    match target {
+        InputTarget::AiComposer | InputTarget::ModelPickerSearch => !fullscreen_ai && !docks.right_visible,
+        InputTarget::TerminalInput => fullscreen_ai || !docks.bottom_visible || docks.active_bottom_tab != BottomPanelTab::Terminal,
+        InputTarget::GitCommitMsg | InputTarget::GlobalSearch | InputTarget::GlobalReplace
+        | InputTarget::SearchInclude | InputTarget::SearchExclude | InputTarget::TodoInput
+        | InputTarget::NewFileName => fullscreen_ai || !docks.left_visible,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GitChange { Stage, Unstage, UnstageAll, Restore, RemoveUntracked, Checkout, Stash, Pop }
+
+impl GitChange {
+    fn index_only(self) -> bool { matches!(self, Self::Stage | Self::Unstage | Self::UnstageAll) }
+
+    fn apply(self, root: &Path, target: &str) -> anyhow::Result<String> {
+        match self {
+            Self::Checkout => return git_ui::git_checkout_branch(root, target),
+            Self::Stash => return git_ui::git_stash_push(root, "nakroth-stash"),
+            Self::Pop => return git_ui::git_stash_pop(root),
+            Self::UnstageAll => {}
+            _ => anyhow::ensure!(valid_git_target(target), "Invalid workspace path"),
+        }
+        let mut cmd = hidden_command("git");
+        cmd.current_dir(root).arg("--literal-pathspecs");
+        let message = match self {
+            Self::Stage => { cmd.args(["add", "--", target]); format!("Staged {target}") }
+            Self::Unstage | Self::UnstageAll => {
+                let has_head = hidden_command("git").current_dir(root).args(["rev-parse", "--verify", "HEAD"]).output()?.status.success();
+                if has_head { cmd.args(["restore", "--staged", "--", target]); }
+                else { cmd.args(["rm", "--cached", "-r", "--", target]); }
+                if self == Self::UnstageAll { "Unstaged workspace changes".into() } else { format!("Unstaged {target}") }
+            }
+            Self::Restore | Self::RemoveUntracked => {
+                let status = git_status_porcelain(root)?.into_iter().find(|e| e.path == target).and_then(|e| e.working);
+                anyhow::ensure!(status.is_some() && (status == Some(git_ui::GitFileStatus::Untracked)) == (self == Self::RemoveUntracked),
+                    "File status changed. Review the change before discarding it.");
+                if self == Self::RemoveUntracked {
+                    let path = root.join(target);
+                    let parent = path.parent().ok_or_else(|| anyhow::anyhow!("Invalid file path"))?;
+                    anyhow::ensure!(parent.canonicalize()?.starts_with(root.canonicalize()?) && (path.is_file() || path.is_symlink()), "Expected an untracked workspace file");
+                    std::fs::remove_file(path)?;
+                    return Ok(format!("Discarded {target}"));
+                }
+                cmd.args(["restore", "--worktree", "--", target]);
+                format!("Discarded changes in {target}")
+            }
+            _ => unreachable!(),
+        };
+        let output = cmd.output()?;
+        anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
+        Ok(message)
+    }
+}
+
+fn valid_git_target(target: &str) -> bool {
+    !target.is_empty() && Path::new(target).components().all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn project_thread<'a>(projects: &'a std::collections::HashMap<String, session_ipc::SavedProjectThreads>, root: &str, tid: &str) -> Option<&'a AgentThread> {
+    projects.get(root)?.threads.iter().find(|thread| thread.id == tid)
+}
+
+struct GitSnapshot {
+    root: PathBuf,
+    branch: String,
+    changes: Vec<GitStatusEntry>,
+    worktrees: Vec<WorktreeEntry>,
+    history: Vec<CommitGraphNode>,
+    branches: Vec<String>,
+    ram_mb: Option<u64>,
+}
+
+struct DockSlide {
+    animation: transition::Transition<1>,
+    progress: f32,
+}
+
+impl DockSlide {
+    fn new(visible: bool) -> Self {
+        let progress = if visible { 1.0 } else { 0.0 };
+        Self {
+            animation: transition::Transition::new([progress], std::time::Duration::from_millis(150), transition::ease_out, std::time::Instant::now()),
+            progress,
+        }
+    }
+
+    fn advance(&mut self, visible: bool, now: std::time::Instant, animate: bool) -> bool {
+        self.animation.set([if visible { 1.0 } else { 0.0 }], now, animate);
+        self.progress = self.animation.value(now)[0];
+        self.animation.moving(now)
+    }
+}
+
 pub struct NakrothRootWindow {
+    left_slide: DockSlide,
+    right_slide: DockSlide,
+    bottom_slide: DockSlide,
+    git_refresh: Option<std::sync::mpsc::Receiver<GitSnapshot>>,
+    git_refresh_pending: bool,
+    git_action: Option<std::sync::mpsc::Receiver<(PathBuf, String)>>,
+    git_action_queue: std::collections::VecDeque<(GitChange, String)>,
     pub theme: NakrothTheme,
     pub themes: ThemeRegistry,
     pub mode: WorkspaceMode,
@@ -572,6 +683,8 @@ pub struct NakrothRootWindow {
     pub global_search_report: Option<GlobalSearchReport>,
 
     pub git_commit_draft: String,
+    git_inputs: std::collections::HashMap<String, (git_ui::history::HistoryNavigator, String)>,
+    committing: bool,
     pub git_changes: Vec<GitStatusEntry>,
     pub git_worktrees: Vec<WorktreeEntry>,
 
@@ -640,6 +753,9 @@ pub struct NakrothRootWindow {
     pub primary_tab_idx: Option<usize>,
     pub split_focused_right: bool,
     pub split_viewport: editor_view::ViewportMetrics,
+    editor_bounds: [std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 2],
+    editor_advance: f32,
+    last_editor_position: Option<(usize, bool, u64, usize, usize, usize, u32, u32)>,
     pub terminal_history: Vec<String>,
     pub terminal_history_idx: Option<usize>,
     pub terminal_scroll: usize,
@@ -719,11 +835,8 @@ pub struct NakrothRootWindow {
     pub cu_scanned_windows: Vec<computer_use::DesktopWindowInfo>,
     pub cu_test_clipboard_preview: String,
     pub shell_integration_status: win_shell_integration::ShellIntegrationStatus,
-    pub ext_detail_cache: Vec<(
-        String,
-        vsix_ext::market::ExtensionReadmeContent,
-        Vec<(PathBuf, Vec<std::sync::Arc<gpui::RenderImage>>)>,
-    )>,
+    ext_detail_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    retired_previews: Vec<std::sync::Arc<gpui::RenderImage>>,
     pub drag_tab_idx: Option<usize>,
     pub drag_lane_idx: Option<usize>,
     pub drag_layer_idx: Option<usize>,
@@ -783,6 +896,7 @@ pub struct NakrothRootWindow {
     pub settings_open: bool,
     pub standalone_page: StandalonePage,
     pub standalone_ext_detail: Option<StandaloneExtensionDetail>,
+    performance: performance::Monitor,
     pub active_settings_tab: SettingsTab,
     pub notification_popover_open: bool,
     pub input_all_selected: bool,
@@ -791,6 +905,7 @@ pub struct NakrothRootWindow {
     pub ext_filter_dropdown_open: bool,
     pub explorer_view_mode: ExplorerViewMode,
     pub explorer_selected_dir: PathBuf,
+    terminal_env: vsix_ext::environment_collection::EnvironmentCollections,
     pub terminal_shell_profile: String,
     pub terminal_profile_menu_open: bool,
     pub terminal_maximized: bool,
@@ -801,7 +916,9 @@ pub struct NakrothRootWindow {
     pub fleet_right_width: f32,
     pub fleet_bottom_height: f32,
     pub debug_config_idx: usize,
+    debug_launches: Vec<serde_json::Value>,
     pub debug_running: bool,
+    pending_debug: Option<ide_runtime::PendingDebug>,
     pub debug_paused: bool,
     pub debug_breakpoints: Vec<(String, usize, bool)>,
     pub debug_watches: Vec<(String, String)>,
@@ -834,6 +951,7 @@ pub struct NakrothRootWindow {
     pub last_bg_frame_at: std::time::Instant,
     pub last_memtrim_at: std::time::Instant,
     pub window_is_focused: bool,
+    title_bar_press: chrome::TitleBarPress,
     pub usage_events: Vec<storage::UsageEventRow>,
     pub analytics_current_session_only: bool,
     pub analytics_range: analytics_views::AnalyticsRange,
@@ -871,7 +989,6 @@ pub struct NakrothRootWindow {
     pub ai_done_toast: Option<(String, std::time::Instant)>,
     pub composer_suggest_selected: usize,
     pub composer_suggest_scroll_handle: gpui::ScrollHandle,
-    pub last_editor_edit_at: Option<std::time::Instant>,
     pub last_applied_blur_mode: String,
     pub voice_preview_idx: usize,
     pub doc_preview_scroll_handle: gpui::ScrollHandle,
@@ -879,11 +996,14 @@ pub struct NakrothRootWindow {
     // Level 1 + 2 + 3 VSIX Extension Runtime (Grammars, Snippets, LangConfig, Lazy Node Host, Lazy WebView2)
     pub vsix_runtime: vsix_ext::runtime::VsixLanguageRuntime,
     pub node_ext_host: Option<vsix_ext::node_host::NodeExtensionHost>,
+    extension_crashes: Vec<std::time::Instant>,
     pub ext_activated_ids: std::collections::HashSet<String>,
     pub ext_commands: Vec<(String, String)>,
     pub ext_status_items: std::collections::HashMap<String, String>,
     pub ext_webview_providers: Vec<String>,
     pub webview_servers: Vec<vsix_ext::webview_host::WebviewBridgeServer>,
+    #[cfg(windows)]
+    embedded_panels: std::collections::HashMap<String, std::rc::Rc<embedded_panel::EmbeddedPanel>>,
 
     // Batch 1 (Fase 52-65): Soundboard, Universal Context Menus, Editor Mouse Drag, Streaming Terminal, SQLite/Hex, Diff Side-by-Side
     pub mascot_soundboard_open: bool,
@@ -907,16 +1027,19 @@ pub struct NakrothRootWindow {
     pub ui_zoom: power_studios::zoom_hud_healing::UiZoomController,
     pub frame_hud: power_studios::zoom_hud_healing::FrameTimeHud,
     pub zen_mode: bool,
+    pre_zen_docks: Option<DockLayoutState>,
     pub last_render_instant: std::time::Instant,
     pub power_studio_input_draft: String,
     pub persistent_claude_worker: Option<persistent_agent::PersistentClaudeWorker>,
     pub persistent_claude_meta: Option<(String, String, String, String, String, String, bool)>,
     pub persistent_claude_in_chat: bool,
     pub persistent_claude_target_thread: String,
+    persistent_claude_root: String,
     pub persistent_agy_worker: Option<persistent_agent::PersistentAgyWorker>,
     pub persistent_agy_meta: Option<(String, String, String, String, String, String)>,
     pub persistent_agy_in_chat: bool,
     pub persistent_agy_target_thread: String,
+    persistent_agy_root: String,
     pub fleet_worker_runner: persistent_agent::FleetWorkerRunner,
     pub interactive_pty: Option<pty_terminal::InteractivePtySession>,
     pub split_interactive_pty: Option<pty_terminal::InteractivePtySession>,
@@ -947,6 +1070,7 @@ pub struct NakrothRootWindow {
     pub persistent_protocol_meta: Option<(String, String, String, String, String, String, bool)>,
     pub persistent_protocol_in_chat: bool,
     pub persistent_protocol_target_thread: String,
+    persistent_protocol_root: String,
     pub active_worker_slot: u8,
     pub prewarm_pending: bool,
     pub prewarm_in_flight: bool,
@@ -962,10 +1086,11 @@ pub struct NakrothRootWindow {
     pub editor_ext_symbols: Vec<vsix_ext::node_host::HostDocumentSymbol>,
     pub editor_hover_pending: Option<(usize, usize, std::time::Instant)>,
     pub ai_ghost_gen: u64,
-    pub ai_ghost_last_edit: Option<std::time::Instant>,
-    pub ai_ghost_rx: Option<std::sync::mpsc::Receiver<(u64, String)>>,
+    pub ai_ghost_rx: Option<std::sync::mpsc::Receiver<(u64, PathBuf, editor_core::Point, String)>>,
     pub ext_completion_triggers: Vec<String>,
     pub ext_completion_req_seq: u64,
+    completion_request: Option<(u64, u64)>,
+    provider_requests: std::collections::HashMap<&'static str, ProviderRequest>,
     pub dap_client: Option<vsix_ext::debugger::DapStdioClient>,
     pub ipc_rx: Option<std::sync::mpsc::Receiver<session_ipc::IpcCommand>>,
     pub _ipc_guard: Option<session_ipc::IpcServerGuard>,
@@ -980,6 +1105,7 @@ pub struct NakrothRootWindow {
     pub past_sessions_show_all: bool,
     pub chat_inspected_editor_thread: Option<(String, usize)>,
     pub confirm_close_modal_open: bool,
+    pending_tab_close: Vec<(usize, PathBuf)>,
     pub disk_conflict_prompt: Option<v113_features::DiskConflictPrompt>,
     pub review_notes: ReviewNoteStore,
     pub review_note_target: Option<(PathBuf, usize, String)>,
@@ -1043,6 +1169,11 @@ pub struct NakrothRootWindow {
     pub primary_term_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub split_term_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub terminal_search_match_idx: usize,
+    terminal_matches: Vec<usize>,
+    terminal_search_refresh: Option<std::time::Instant>,
+    terminal_suggestions: Vec<String>,
+    terminal_suggestion_idx: usize,
+    terminal_drag: Option<(bool, f32)>,
     pub pending_osc52_clipboard: Option<String>,
     pub dev_runtime: dev_mode::DevRuntimeState,
     /// Auto-dismiss timers for bottom-right floating notifications & status toasts.
@@ -1113,10 +1244,119 @@ fn detect_git_branch(repo_root: &Path) -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "master".to_string())
+        .unwrap_or_default()
 }
 
-fn sample_current_ram_mb() -> u64 {
+#[derive(Default)]
+struct ToolGuard {
+    seen: std::collections::HashSet<(String, String)>,
+    consecutive_duplicates: usize,
+}
+
+fn stream_batch<T>(rx: &std::sync::mpsc::Receiver<T>) -> (Vec<T>, bool) {
+    use std::sync::mpsc::TryRecvError;
+    let mut items = Vec::new();
+    for _ in 0..128 {
+        match rx.try_recv() {
+            Ok(item) => items.push(item),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return (items, true),
+        }
+    }
+    (items, false)
+}
+
+fn finish_shell_block(blocks: &mut [TranscriptBlock], id: &str, output: String) -> bool {
+    for block in blocks.iter_mut().rev() {
+        if let TranscriptBlock::AssistantMarkdown { message_id, text } = block {
+            if message_id == id {
+                *text = output;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn tool_arguments(args: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let invalid = || "Invalid tool input. Resend the call with a complete JSON object.".to_owned();
+    match args {
+        None => Ok(serde_json::json!({})),
+        Some(value @ Value::Object(_)) => Ok(value.clone()),
+        Some(Value::String(s)) => {
+            let raw = s.trim();
+            let json = raw.strip_prefix("```json").and_then(|s| s.strip_suffix("```")).unwrap_or(raw);
+            serde_json::from_str::<Value>(json).ok().filter(Value::is_object).ok_or_else(invalid)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn normalize_tool_calls(calls: &mut [serde_json::Value], step: usize) -> Vec<Result<serde_json::Value, String>> {
+    let mut seen = std::collections::HashSet::new();
+    calls.iter_mut().enumerate().map(|(index, call)| {
+        let mut id = call["id"].as_str().unwrap_or_default().trim().to_owned();
+        if id.is_empty() { id = format!("tc-{step}-{index}"); }
+        while !seen.insert(id.clone()) { id.push_str(&format!("-{index}")); }
+        let name = call.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or_default().trim();
+        let valid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        let parsed = if valid { tool_arguments(call.pointer("/function/arguments")) }
+            else { Err("Missing or invalid tool name. Resend a named tool call.".into()) };
+        let args = parsed.as_ref().map_or_else(|_| "{}".to_owned(), ToString::to_string);
+        *call = serde_json::json!({"id":id,"type":"function","function":{
+            "name": if valid { name } else { "invalid_call" }, "arguments":args }});
+        parsed
+    }).collect()
+}
+
+fn prepare_anthropic_tools(blocks: &mut [serde_json::Value], step: usize) -> Vec<bool> {
+    let mut seen = std::collections::HashSet::new();
+    blocks.iter_mut().filter(|b| b["type"] == "tool_use").enumerate().map(|(i, block)| {
+        let mut id = block["id"].as_str().unwrap_or_default().trim().to_owned();
+        let unique = !id.is_empty() && seen.insert(id.clone());
+        if !unique {
+            id = format!("toolu_rejected_{step}_{i}");
+            while !seen.insert(id.clone()) { id.push('_'); }
+        }
+        block["id"] = id.into();
+        let named = block["name"].as_str().is_some_and(|n| !n.trim().is_empty());
+        if !named { block["name"] = "invalid_call".into(); }
+        let valid = unique && named && block["input"].is_object();
+        if !valid { block["input"] = serde_json::json!({}); }
+        valid
+    }).collect()
+}
+
+impl ToolGuard {
+    fn accept(&mut self, name: &str, args: &serde_json::Value) -> bool {
+        let signature = (name.to_owned(), args.to_string());
+        if self.seen.contains(&signature) {
+            self.consecutive_duplicates += 1;
+            return false;
+        }
+        self.consecutive_duplicates = 0;
+        // A mutation can make prior reads and verification commands stale.
+        if matches!(name, "write_file" | "edit_file" | "run_command") {
+            self.seen.clear();
+        }
+        self.seen.insert(signature);
+        true
+    }
+}
+
+fn is_gif(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0; 6];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+        && matches!(&magic, b"GIF87a" | b"GIF89a")
+}
+
+fn ram_label(mb: Option<u64>) -> String {
+    mb.map_or_else(|| "RAM: --".into(), |n| format!("RAM: {n} MiB"))
+}
+
+fn sample_current_ram_mb() -> Option<u64> {
     let mut sys = System::new();
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes_specifics(
@@ -1126,7 +1366,6 @@ fn sample_current_ram_mb() -> u64 {
     );
     sys.process(pid)
         .map(|p| p.memory() / (1024 * 1024))
-        .unwrap_or(48)
 }
 
 fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
@@ -1199,6 +1438,104 @@ fn load_user_ssh_hosts() -> Vec<SshHostEntry> {
         .unwrap_or_default()
 }
 
+fn close_targets_match(tabs: &[OpenTab], targets: &[(usize, PathBuf)]) -> bool {
+    targets.windows(2).all(|pair| pair[0].0 > pair[1].0)
+        && targets.iter().all(|(i, path)| tabs.get(*i).is_some_and(|tab| tab.path == *path))
+}
+
+fn trim_line_ends(buffer: &mut TextBuffer, selections: &mut Vec<Selection>) -> bool {
+    if buffer.read_only { return false; }
+    let mut changes = Vec::new();
+    let mut offset = 0;
+    let mut spaces = 0;
+    for c in buffer.rope.chars().chain(std::iter::once('\n')) {
+        if c == '\n' && spaces != 0 {
+            changes.push(TextEdit { range: offset - spaces..offset, new_text: String::new() });
+        }
+        spaces = if matches!(c, ' ' | '\t') { spaces + 1 } else { 0 };
+        offset += c.len_utf8();
+    }
+    let Some((changes, after)) = extension_transaction(buffer, selections, changes) else { return false };
+    if !buffer.apply_edits(changes, selections.clone(), after.clone(), false) { return false; }
+    *selections = after;
+    true
+}
+
+#[derive(Debug, PartialEq)]
+struct ProviderRequest {
+    id: String,
+    path: PathBuf,
+    version: u64,
+    caret: Option<usize>,
+}
+
+impl ProviderRequest {
+    fn matches(&self, id: &str, tab: &OpenTab) -> bool {
+        let OpenDocumentKind::Code(ed) = &tab.kind else { return false };
+        self.id == id && self.path == tab.path && self.version == ed.buffer.version
+            && self.caret.is_none_or(|head| ed.selections.first().is_some_and(|sel| sel.head == head))
+    }
+}
+
+fn symbol_at_byte(line: &str, column: usize) -> &str {
+    let col = line.floor_char_boundary(column.min(line.len()));
+    let separator = |c: char| !c.is_alphanumeric() && c != '_';
+    let start = line[..col].char_indices().rev().find(|(_, c)| separator(*c)).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = line[col..].find(separator).map_or(line.len(), |i| col + i);
+    &line[start..end]
+}
+
+fn expand_editor_snippet(template:&str, path:&Path, start:usize, line_before:&str, tab_size:usize, insert_spaces:bool) -> (String, Selection) {
+    let indent = &line_before[..line_before.len()-line_before.trim_start_matches([' ', '\t']).len()];
+    let snippet=vsix_ext::snippet::expand(template, indent, true,
+        vsix_ext::snippet::Indentation {tab_size:tab_size.clamp(1,8),insert_spaces}, |name|match name {
+            "TM_FILENAME"=>Some(path.file_name()?.to_string_lossy().into_owned()),
+            "TM_FILENAME_BASE"=>Some(path.file_stem()?.to_string_lossy().into_owned()),
+            "TM_FILEPATH"=>Some(path.to_string_lossy().into_owned()),
+            "TM_DIRECTORY"=>Some(path.parent()?.to_string_lossy().into_owned()),
+            _=>None,
+        });
+    let byte=|index|start+snippet.text.char_indices().nth(index).map_or(snippet.text.len(),|(offset,_)|offset);
+    let selection=Selection{anchor:byte(snippet.selection.start),head:byte(snippet.selection.end),goal_column:None};
+    (snippet.text,selection)
+}
+
+fn extension_byte(buffer: &TextBuffer, row: usize, column: usize) -> Option<usize> {
+    let line = buffer.rope.get_line(row)?;
+    let mut offset = buffer.rope.line_to_byte(row);
+    let mut remaining = column;
+    for c in line.chars() {
+        if remaining == 0 || c == '\n' { break; }
+        remaining = remaining.checked_sub(c.len_utf16())?;
+        offset += c.len_utf8();
+    }
+    (remaining == 0).then_some(offset)
+}
+
+fn extension_transaction(buffer: &TextBuffer, selections: &[Selection], mut edits: Vec<TextEdit>)
+    -> Option<(Vec<TextEdit>, Vec<Selection>)>
+{
+    if buffer.read_only || edits.is_empty() { return None; }
+    edits.sort_by_key(|e| (e.range.start, e.range.end));
+    if edits.windows(2).any(|w| w[0].range.end > w[1].range.start) { return None; }
+    let mut after = selections.to_vec();
+    // Coordinates are relative to the original document, including equal-position inserts.
+    edits.reverse();
+    for edit in &mut edits {
+        if edit.range.start > edit.range.end || edit.range.end > buffer.len_bytes() { return None; }
+        if edit.new_text.contains("\r\n") { edit.new_text = edit.new_text.replace("\r\n", "\n"); }
+        let adjust = |p: usize| {
+            if p < edit.range.start { p } else { edit.range.start + edit.new_text.len() + p.saturating_sub(edit.range.end) }
+        };
+        for sel in &mut after {
+            sel.anchor = adjust(sel.anchor);
+            sel.head = adjust(sel.head);
+            sel.goal_column = None;
+        }
+    }
+    Some((edits, after))
+}
+
 fn split_editor_target(active: Option<usize>, code_tabs: &[bool]) -> Option<usize> {
     active.filter(|&index| code_tabs.get(index) == Some(&true))
         .or_else(|| code_tabs.iter().position(|&code| code))
@@ -1207,6 +1544,9 @@ fn split_editor_target(active: Option<usize>, code_tabs: &[bool]) -> Option<usiz
 impl NakrothRootWindow {
     pub fn new(db: Option<StateDb>, initial_path: Option<String>, focus_handle: FocusHandle) -> Self {
         let settings = NakrothSettings::load_default().unwrap_or_default();
+        let vsix_runtime = vsix_ext::runtime::VsixLanguageRuntime::scan_enabled(
+            &paths::vscode_extensions_dir(), &settings.disabled_js_extensions,
+        );
         let is_safe_workspace_dir = |p: &Path| -> bool {
             if !p.is_dir() {
                 return false;
@@ -1357,11 +1697,11 @@ impl NakrothRootWindow {
             Some(&paths::vscode_extensions_dir()),
         );
 
-        let git_branch = detect_git_branch(&root_path);
-        let git_changes = git_status_porcelain(&root_path).unwrap_or_default();
-        let git_worktrees = list_git_worktrees(&root_path).unwrap_or_default();
-        let git_history_commits = load_commit_graph(&root_path, 24).unwrap_or_default();
-        let git_branches = git_ui::git_list_branches(&root_path);
+        let git_branch = String::new();
+        let git_changes = Vec::new();
+        let git_worktrees = Vec::new();
+        let git_history_commits = Vec::new();
+        let git_branches = Vec::new();
         let explorer = ExplorerTree::new(root_path.clone());
         let workspace_tasks = auto_detect_workspace_tasks(&root_path);
         let discovered_tests = discover_rust_tests_in_crates(&root_path.join("crates"));
@@ -1464,7 +1804,7 @@ impl NakrothRootWindow {
         let mut status = StatusBarSnapshot::default();
         status.git_branch = git_branch.clone();
         status.dirty_count = git_changes.len();
-        status.ram_label = format!("RAM: {} MB", sample_current_ram_mb());
+        status.ram_label = ram_label(sample_current_ram_mb());
         status.crashed_last_time = crashed_last;
 
         let todo_board = AutonomousTodoBoard::default();
@@ -1475,11 +1815,7 @@ impl NakrothRootWindow {
             &project_name,
             "thread-1",
             "Nakroth Ready",
-            &format!(
-                "Loaded {} workspace crates on branch {}",
-                crate_count,
-                git_branch
-            ),
+            &format!("Loaded {crate_count} workspace crates"),
         );
 
         let mut fleet = FleetState::new(&project_name, &git_branch);
@@ -1543,6 +1879,13 @@ impl NakrothRootWindow {
             color_manager,
             settings,
             keymap,
+            left_slide: DockSlide::new(docks.left_visible),
+            right_slide: DockSlide::new(docks.right_visible),
+            bottom_slide: DockSlide::new(docks.bottom_visible),
+            git_refresh: None,
+            git_refresh_pending: false,
+            git_action: None,
+            git_action_queue: Default::default(),
             docks,
             status,
             backdrop: AnimatedBackdropState {
@@ -1569,6 +1912,8 @@ impl NakrothRootWindow {
             global_search_query: String::new(),
             global_search_report: None,
             git_commit_draft: String::new(),
+            git_inputs: Default::default(),
+            committing: false,
             git_changes,
             git_worktrees,
             workspace_tasks,
@@ -1632,6 +1977,9 @@ impl NakrothRootWindow {
             primary_tab_idx: None,
             split_focused_right: false,
             split_viewport: editor_view::ViewportMetrics::default(),
+            editor_bounds: Default::default(),
+            editor_advance: 0.,
+            last_editor_position: None,
             terminal_history: Vec::new(),
             terminal_history_idx: None,
             terminal_scroll: 0,
@@ -1709,7 +2057,8 @@ impl NakrothRootWindow {
             cu_scanned_windows: Vec::new(),
             cu_test_clipboard_preview: String::new(),
             shell_integration_status: win_shell_integration::detect_status(),
-            ext_detail_cache: Vec::new(),
+            ext_detail_generation: Default::default(),
+            retired_previews: Vec::new(),
             drag_tab_idx: None,
             drag_lane_idx: None,
             drag_layer_idx: None,
@@ -1772,6 +2121,7 @@ impl NakrothRootWindow {
             settings_open: false,
             standalone_page: StandalonePage::None,
             standalone_ext_detail: None,
+            performance: Default::default(),
             active_settings_tab: SettingsTab::General,
             notification_popover_open: false,
             input_all_selected: false,
@@ -1780,6 +2130,7 @@ impl NakrothRootWindow {
             ext_filter_dropdown_open: false,
             explorer_view_mode: ExplorerViewMode::Tree,
             explorer_selected_dir: root_path.clone(),
+            terminal_env: Default::default(),
             terminal_shell_profile: initial_shell_profile,
             terminal_profile_menu_open: false,
             terminal_maximized: false,
@@ -1792,7 +2143,9 @@ impl NakrothRootWindow {
             fleet_right_width: 440.0,
             fleet_bottom_height: 150.0,
             debug_config_idx: 0,
+            debug_launches: Vec::new(),
             debug_running: false,
+            pending_debug: None,
             debug_paused: false,
             debug_breakpoints: Vec::new(),
             debug_watches: vec![("workspace_crates".to_string(), format!("{crate_count}"))],
@@ -1825,6 +2178,7 @@ impl NakrothRootWindow {
             last_bg_frame_at: std::time::Instant::now(),
             last_memtrim_at: std::time::Instant::now(),
             window_is_focused: true,
+            title_bar_press: Default::default(),
             usage_events,
             analytics_current_session_only: false,
             analytics_range: analytics_views::AnalyticsRange::Days30,
@@ -1860,17 +2214,19 @@ impl NakrothRootWindow {
             ai_done_toast: None,
             composer_suggest_selected: 0,
             composer_suggest_scroll_handle: gpui::ScrollHandle::new(),
-            last_editor_edit_at: None,
             last_applied_blur_mode: String::new(),
             voice_preview_idx: 0,
             doc_preview_scroll_handle: gpui::ScrollHandle::new(),
-            vsix_runtime: vsix_ext::runtime::VsixLanguageRuntime::scan_installed(&paths::vscode_extensions_dir()),
+            vsix_runtime,
             node_ext_host: None,
+            extension_crashes: Vec::new(),
             ext_activated_ids: std::collections::HashSet::new(),
             ext_commands: Vec::new(),
             ext_status_items: std::collections::HashMap::new(),
             ext_webview_providers: Vec::new(),
             webview_servers: Vec::new(),
+            #[cfg(windows)]
+            embedded_panels: Default::default(),
             mascot_soundboard_open: false,
             soundboard_tab_jp: initial_voice_pack == VoicePack::NakrothDimensionBreakerJp,
             soundboard_scroll: 0,
@@ -1890,16 +2246,19 @@ impl NakrothRootWindow {
             ui_zoom: power_studios::zoom_hud_healing::UiZoomController::default(),
             frame_hud: power_studios::zoom_hud_healing::FrameTimeHud::default(),
             zen_mode: false,
+            pre_zen_docks: None,
             last_render_instant: std::time::Instant::now(),
             power_studio_input_draft: String::new(),
             persistent_claude_worker: None,
             persistent_claude_meta: None,
             persistent_claude_in_chat: false,
             persistent_claude_target_thread: String::new(),
+            persistent_claude_root: String::new(),
             persistent_agy_worker: None,
             persistent_agy_meta: None,
             persistent_agy_in_chat: false,
             persistent_agy_target_thread: String::new(),
+            persistent_agy_root: String::new(),
             fleet_worker_runner: persistent_agent::FleetWorkerRunner::new(),
             interactive_pty: None,
             split_interactive_pty: None,
@@ -1932,6 +2291,7 @@ impl NakrothRootWindow {
             persistent_protocol_meta: None,
             persistent_protocol_in_chat: false,
             persistent_protocol_target_thread: String::new(),
+            persistent_protocol_root: String::new(),
             active_worker_slot: 0,
             prewarm_pending: false,
             prewarm_in_flight: false,
@@ -1947,10 +2307,11 @@ impl NakrothRootWindow {
             editor_ext_symbols: Vec::new(),
             editor_hover_pending: None,
             ai_ghost_gen: 0,
-            ai_ghost_last_edit: None,
             ai_ghost_rx: None,
             ext_completion_triggers: vec![".".into(), ":".into(), "-".into(), "<".into(), "/".into()],
             ext_completion_req_seq: 0,
+            completion_request: None,
+            provider_requests: Default::default(),
             dap_client: None,
             ipc_rx: None,
             _ipc_guard: None,
@@ -1964,6 +2325,7 @@ impl NakrothRootWindow {
             past_sessions_show_all: false,
             chat_inspected_editor_thread: None,
             confirm_close_modal_open: false,
+            pending_tab_close: Vec::new(),
             disk_conflict_prompt: None,
             review_notes: std::fs::read(paths::app_data_dir().join("review_notes.json"))
                 .ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default(),
@@ -2024,6 +2386,11 @@ impl NakrothRootWindow {
             primary_term_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             split_term_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             terminal_search_match_idx: 0,
+            terminal_matches: Vec::new(),
+            terminal_search_refresh: None,
+            terminal_suggestions: Vec::new(),
+            terminal_suggestion_idx: 0,
+            terminal_drag: None,
             pending_osc52_clipboard: None,
             dev_runtime: dev_mode::DevRuntimeState::new(&root_path.to_string_lossy()),
             settings_toast_shown: None,
@@ -2089,7 +2456,9 @@ impl NakrothRootWindow {
                     if let Some(hot_text) = session_ipc::load_hot_exit_buffer(&pb) {
                         if let Some(tab) = ws.open_tabs.iter_mut().find(|t| t.path == pb) {
                             if let OpenDocumentKind::Code(ed) = &mut tab.kind {
-                                ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &hot_text);
+                                let len = ed.buffer.len_bytes();
+                                ed.buffer.apply_edits(vec![TextEdit {range: 0..len, new_text: hot_text}], ed.selections.clone(), ed.selections.clone(), false);
+                                ed.pending_change_since = Some(std::time::Instant::now());
                                 ed.invalidate_horizontal_extent();
                                 tab.is_dirty = true;
                             }
@@ -2121,7 +2490,9 @@ impl NakrothRootWindow {
         }
         let _ = computer_use::ensure_agent_bridge_started(paths::app_data_dir().join("captures"));
         ws.sync_theme_translucency();
-        ws.ensure_lazy_node_ext_host();
+        ws.refresh_git_state();
+        ws.reload_debug_launches();
+        ws.prepare_extension_host();
         ws.load_fleet_ledger_for_project();
         let _ = paths::cleanup_empty_chat_folders(&ws.effective_chat_dir());
         ws.persist_session_snapshot(None);
@@ -2659,20 +3030,45 @@ impl NakrothRootWindow {
         self.reload_vsix_runtime_and_host();
     }
 
-    pub fn reload_vsix_runtime_and_host(&mut self) {
-        self.vsix_runtime =
-            vsix_ext::runtime::VsixLanguageRuntime::scan_installed(&paths::vscode_extensions_dir());
-        self.ext_activated_ids.clear();
-        self.ext_status_items.clear();
-        self.ext_webview_providers.clear();
-        self.ensure_lazy_node_ext_host();
+    fn set_extension_js_enabled(&mut self, id: &str, enabled: bool) {
+        let Some(meta) = self.vsix_runtime.installed_metas.iter().find(|m| m.id.eq_ignore_ascii_case(id)) else { return };
+        if meta.main_js.is_none() || meta.js_disabled != enabled { return; }
+        let mut updated = self.settings.clone();
+        updated.disabled_js_extensions.retain(|item| !item.eq_ignore_ascii_case(id));
+        if !enabled { updated.disabled_js_extensions.push(id.to_ascii_lowercase()); }
+        if let Err(err) = updated.save_to(&paths::settings_file()) {
+            self.settings_status_toast = format!("Could not save extension settings: {err}");
+            return;
+        }
+        self.settings = updated;
+        self.reload_vsix_runtime_and_host();
     }
 
-    /// Level 2 Lazy On-Demand Node.js Extension Host:
-    /// Spawns ONLY when at least one installed `.vsix` declares a JS `main` entrypoint (0 MB RAM when none).
-    pub fn ensure_lazy_node_ext_host(&mut self) {
+    pub fn reload_vsix_runtime_and_host(&mut self) {
+        self.extension_crashes.clear();
+        self.vsix_runtime =
+            vsix_ext::runtime::VsixLanguageRuntime::scan_enabled(&paths::vscode_extensions_dir(), &self.settings.disabled_js_extensions);
+        self.ext_activated_ids.clear();
+        self.ext_status_items.clear();
+        self.ext_completion_triggers.clear();
+        self.ext_webview_providers.clear();
+        for index in (0..self.open_tabs.len()).rev() {
+            if matches!(&self.open_tabs[index].kind, OpenDocumentKind::ExtensionWebview { .. }) {
+                self.close_tab_at(index);
+            }
+        }
+        self.node_ext_host = None;
+        self.prepare_extension_host();
+    }
+
+    fn prepare_extension_host(&mut self) {
+        self.terminal_env = Default::default();
+        self.completion_request = None;
+        self.provider_requests.clear();
         self.ext_commands.clear();
+        self.ext_commands.push(("nakroth.inlineAI".into(), "Nakroth: Request Inline AI Completion".into()));
         for meta in &self.vsix_runtime.installed_metas {
+            if meta.js_disabled { continue; }
             if let Some(main) = &meta.main_js {
                 if !main.is_file() {
                     self.output_channels.push(
@@ -2690,6 +3086,21 @@ impl NakrothRootWindow {
         }
         self.palette.extra_commands = self.ext_commands.clone();
 
+        if self.vsix_runtime.startup_host || self.open_tabs.iter().any(|tab| {
+            matches!(tab.kind, OpenDocumentKind::Code(_)) && self.vsix_runtime.needs_host_for_document(&tab.path)
+        }) {
+            self.ensure_lazy_node_ext_host();
+        }
+    }
+
+    fn ensure_document_host(&mut self, path: &Path) {
+        if self.node_ext_host.is_none() && self.vsix_runtime.needs_host_for_document(path) {
+            self.ensure_lazy_node_ext_host();
+        }
+    }
+
+    fn ensure_lazy_node_ext_host(&mut self) {
+        if self.node_ext_host.is_some() { return; }
         let js_exts: Vec<(String, PathBuf, PathBuf)> = self
             .vsix_runtime
             .js_extensions()
@@ -2707,30 +3118,47 @@ impl NakrothRootWindow {
             return;
         }
 
+        self.extension_crashes.retain(|crash| crash.elapsed().as_secs() < 300);
+        if self.extension_crashes.len() >= 3 { return; }
         let cache_dir = paths::app_data_dir().join("cache");
         let root = PathBuf::from(&self.project_path);
-        match vsix_ext::node_host::NodeExtensionHost::spawn(&cache_dir, &root, &js_exts) {
+        match vsix_ext::node_host::NodeExtensionHost::spawn_runtime(&cache_dir, &root, &js_exts, self.vsix_runtime.use_vscode_host) {
             Ok(host) => {
                 self.output_channels.push(
                     "Extensions",
                     format!(
-                        "Lazy Node Extension Host started ({} JS extension(s))",
+                        "Starting extension host for {} JavaScript extensions",
                         js_exts.len()
                     ),
                 );
+                // Open the focused document last so commands target the visible editor after a host restart.
+                let active = self.active_tab_idx;
+                for index in (0..self.open_tabs.len()).filter(|i| Some(*i) != active).chain(active) {
+                    let Some(tab) = self.open_tabs.get(index) else { continue };
+                    if let OpenDocumentKind::Code(ed) = &tab.kind {
+                        let ext = tab.path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+                        let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+                        host.notify_open_document(&tab.path, lang, &ed.buffer.rope.to_string());
+                    }
+                }
                 self.node_ext_host = Some(host);
             }
             Err(e) => {
                 self.node_ext_host = None;
                 self.output_channels.push(
                     "Extensions",
-                    format!("Node Extension Host unavailable (install Node.js to run JS extensions): {e}"),
+                    format!("Extension host unavailable: {e}"),
                 );
             }
         }
     }
 
     pub fn execute_extension_command(&mut self, command_id: &str) {
+        if command_id == "nakroth.inlineAI" {
+            self.input_target = InputTarget::Editor;
+            self.request_inline_ai();
+            return;
+        }
         if command_id == "git-graph.view" {
             self.open_visual_git_graph_tab();
             return;
@@ -2739,37 +3167,57 @@ impl NakrothRootWindow {
             self.ensure_lazy_node_ext_host();
         }
         if let Some(host) = &self.node_ext_host {
+            if let Some(OpenTab { path, kind: OpenDocumentKind::Code(ed), .. }) = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)) {
+                let selections: Vec<_> = ed.selections.iter().map(|s| {
+                    let (a, b) = ed.buffer.byte_to_utf16_col(s.anchor);
+                    let (c, d) = ed.buffer.byte_to_utf16_col(s.head);
+                    [a, b, c, d]
+                }).collect();
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+                let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+                let snapshot = ed.buffer.rope.clone();
+                host.queue_document_change(path, lang, move || snapshot.to_string());
+                host.focus_document(Some(path), &selections);
+            } else {
+                host.focus_document(None, &[]);
+            }
             host.execute_command(command_id);
             self.output_channels
                 .push("Extensions", format!("Command requested: {command_id}"));
         } else {
             self.settings_status_toast =
-                "Node Extension Host not running (no JS extension or node.exe missing)".to_string();
+                "Extension host unavailable. Check Extensions output.".to_string();
         }
     }
 
-    /// Level 3 Lazy Edge WebView2: launches/focuses the frameless Edge `--app=` window for a running bridge.
     pub fn launch_extension_webview(&mut self, panel_id: &str) {
-        let cache_dir = paths::app_data_dir().join("cache");
-        if let Some(srv) = self.webview_servers.iter().find(|s| s.panel_id == panel_id) {
-            let launched = srv.launch_edge_app_window(&cache_dir);
-            if let Some(tab) = self.open_tabs.iter_mut().find(|t| {
-                matches!(&t.kind, OpenDocumentKind::ExtensionWebview { panel_id: pid, .. } if pid == panel_id)
-            }) {
-                if let OpenDocumentKind::ExtensionWebview { edge_launched, .. } = &mut tab.kind {
-                    *edge_launched = launched;
-                }
+        if let Some(index) = self.open_tabs.iter().position(|tab| matches!(&tab.kind,
+            OpenDocumentKind::ExtensionWebview { panel_id: id, .. } if id == panel_id)) {
+            self.mode = WorkspaceMode::Editor;
+            self.settings_open = false;
+            self.standalone_page = StandalonePage::None;
+            self.active_tab_idx = Some(index);
+            if self.split_tab_idx.is_some() {
+                self.primary_tab_idx = Some(index);
+                self.split_focused_right = false;
             }
-            if launched {
-                self.output_channels.push(
-                    "Extensions",
-                    format!("Launched WebView2 window for {panel_id} ({})", srv.url),
-                );
-            } else {
-                self.settings_status_toast =
-                    "Microsoft Edge not found for WebView2 window; open loopback URL manually.".to_string();
-            }
+            self.terminal_maximized = false;
+            self.ai_panel_fullscreen = false;
+            self.input_target = InputTarget::None;
+            #[cfg(windows)]
+            self.embedded_panels.entry(panel_id.to_owned()).or_default();
         }
+    }
+
+    #[cfg(windows)]
+    fn embedded_panel_obscured(&self) -> bool {
+        self.mode != WorkspaceMode::Editor || self.settings_open || self.standalone_page != StandalonePage::None
+            || self.ai_panel_fullscreen || self.terminal_maximized || self.palette.open || self.confirm_close_modal_open
+            || !self.pending_tab_close.is_empty() || self.disk_conflict_prompt.is_some() || self.conn_modal_open
+            || self.notification_popover_open || self.thread_history_open || self.shortcut_sheet_open
+            || self.active_context_menu.is_some() || self.project_menu_open || self.ext_input_box.is_some()
+            || self.ext_quick_pick.is_some() || self.ssh_host_key_prompt.is_some() || self.project_details_modal.is_some()
+            || self.symbol_jump_open || self.update_changelog_open || self.review_note_target.is_some()
     }
 
     pub fn open_extension_webview_for_ext(&mut self, ext_id: &str) {
@@ -2782,6 +3230,7 @@ impl NakrothRootWindow {
         let Some(meta) = meta else {
             return;
         };
+        if meta.js_disabled { return; }
         if self.node_ext_host.is_none() {
             self.ensure_lazy_node_ext_host();
         }
@@ -2789,14 +3238,9 @@ impl NakrothRootWindow {
             if let Some(host) = &self.node_ext_host {
                 host.open_webview_view(view_id, view_name);
             }
-            // Ensure a bridge + control tab exist immediately even while extension builds HTML
-            let panel_id = view_id.clone();
-            let title = format!("{} · {}", meta.display_name, view_name);
-            let placeholder_html = format!(
-                "<!doctype html><html><body style='background:#14151a;color:#e5e7eb;font-family:Segoe UI,sans-serif;padding:24px'><h2>{}</h2><p>Waiting for extension webview payload from Node Extension Host (<code>{}</code>)...</p></body></html>",
-                title, meta.id
-            );
-            self.upsert_extension_webview_tab(&panel_id, &title, placeholder_html, true);
+            else {
+                self.settings_status_toast = "The extension host is unavailable.".into();
+            }
         } else if let Some((cmd_id, _)) = meta.commands.first() {
             self.execute_extension_command(cmd_id);
         }
@@ -2819,27 +3263,33 @@ impl NakrothRootWindow {
         panel_id: &str,
         title: &str,
         html: String,
-        auto_launch_edge: bool,
+        reveal: bool,
+        owner: &str,
     ) {
+        let preview: String = html.chars().take(1200).collect();
         let url = if let Some(srv) = self.webview_servers.iter().find(|s| s.panel_id == panel_id) {
-            srv.set_html(html.clone());
+            srv.set_html(html);
             srv.url.clone()
         } else {
             match vsix_ext::webview_host::WebviewBridgeServer::start(
                 panel_id.to_string(),
                 title.to_string(),
-                html.clone(),
+                html,
+                uuid::Uuid::new_v4().simple().to_string(),
+                self.vsix_runtime.installed_metas.iter().filter(|m| !m.js_disabled && m.id.eq_ignore_ascii_case(owner)).map(|m| m.install_dir.clone()).collect(),
             ) {
                 Ok(srv) => {
                     let u = srv.url.clone();
                     self.webview_servers.push(srv);
                     u
                 }
-                Err(_) => return,
+                Err(error) => {
+                    self.settings_status_toast = format!("Could not open extension panel: {error}");
+                    return;
+                }
             }
         };
 
-        let preview: String = html.chars().take(1200).collect();
         let virtual_path = PathBuf::from(format!("nakroth://webview/{panel_id}"));
         if let Some(pos) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[pos].title = title.to_string();
@@ -2854,7 +3304,7 @@ impl NakrothRootWindow {
                 *u_mut = url;
                 *html_preview = preview;
             }
-            self.active_tab_idx = Some(pos);
+            if reveal { self.active_tab_idx = Some(pos); }
         } else {
             self.mode = WorkspaceMode::Editor;
             self.open_tabs.push(OpenTab {
@@ -2871,37 +3321,41 @@ impl NakrothRootWindow {
             });
             self.active_tab_idx = Some(self.open_tabs.len() - 1);
         }
-        if auto_launch_edge {
-            self.launch_extension_webview(panel_id);
-        }
+        if reveal { self.launch_extension_webview(panel_id); }
     }
 
     pub fn poll_node_ext_host(&mut self) -> bool {
         let mut changed = false;
 
-        // Crash-isolation health check: if the out-of-process Node.js Extension Host sidecar ever
-        // exits unexpectedly, drop it cleanly and auto-restart without affecting core Rust/GPUI state!
-        let crashed = self
-            .node_ext_host
-            .as_mut()
-            .map(|h| !h.is_alive())
-            .unwrap_or(false);
+        let crashed = self.node_ext_host.as_mut().is_some_and(|host| !host.is_alive());
         if crashed {
             self.node_ext_host = None;
             self.ext_activated_ids.clear();
-            self.output_channels.push(
-                "Extensions",
-                "Isolated Node Extension Host exited unexpectedly — auto-restarting sidecar...",
-            );
-            self.settings_status_toast =
-                "Extension Host crashed in isolation — auto-restarting sidecar".into();
+            self.ext_completion_triggers.clear();
+            self.ext_status_items.clear();
+            self.ext_webview_providers.clear();
+            self.extension_crashes.push(std::time::Instant::now());
             self.ensure_lazy_node_ext_host();
+            let message = if self.extension_crashes.len() >= 3 {
+                "Extension host crashed three times in five minutes. Disable the failing extension to restart."
+            } else if self.node_ext_host.is_some() {
+                "Extension host restarted after a crash."
+            } else {
+                "Extension host could not restart. See Extensions output."
+            };
+            self.settings_status_toast = message.into();
+            self.output_channels.push("Extensions", message);
             changed = true;
         }
 
         // Forward inbound messages from Level 3 WebView2 bridges -> Level 2 Node Host
         if let Some(host) = &self.node_ext_host {
             for srv in &self.webview_servers {
+                #[cfg(windows)]
+                if let Some(panel) = self.embedded_panels.get(&srv.panel_id) {
+                    changed |= panel.error_changed();
+                    panel.forward(host, srv);
+                }
                 for msg in srv.drain_inbound_messages() {
                     host.post_webview_message(&srv.panel_id, msg);
                 }
@@ -2922,7 +3376,7 @@ impl NakrothRootWindow {
             match ev {
                 vsix_ext::node_host::NodeHostEvent::Ready => {
                     self.output_channels
-                        .push("Extensions", "Node Extension Host ready");
+                        .push("Extensions", "Extension host ready");
                 }
                 vsix_ext::node_host::NodeHostEvent::Activated { id, ok, error } => {
                     if ok {
@@ -2978,51 +3432,31 @@ impl NakrothRootWindow {
                         .filter(|p| p.severity != "error")
                         .count();
                 }
-                vsix_ext::node_host::NodeHostEvent::ApplyEdits { edits } => {
-                    for e in edits {
-                        let target_p = PathBuf::from(&e.path);
-                        if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.path == target_p) {
-                            if let OpenDocumentKind::Code(ev_state) = &mut tab.kind {
-                                let start_b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: e.start_line.min(ev_state.buffer.len_lines().saturating_sub(1)),
-                                    column: e.start_char,
-                                });
-                                let end_b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: e.end_line.min(ev_state.buffer.len_lines().saturating_sub(1)),
-                                    column: e.end_char,
-                                });
-                                let range = start_b.min(end_b)..start_b.max(end_b);
-                                let before = ev_state.selections.clone();
-                                if ev_state.buffer.apply_edits(
-                                    vec![TextEdit {
-                                        range,
-                                        new_text: e.new_text,
-                                    }],
-                                    before.clone(),
-                                    before,
-                                    false,
-                                ) {
-                                    tab.is_dirty = true;
-                                }
-                            }
-                        }
+                vsix_ext::node_host::NodeHostEvent::WorkspaceEdits { edits, request_id } => {
+                    let applied=self.apply_extension_edits(&edits);
+                    if let Some(host)=&self.node_ext_host { host.edits_applied(request_id,applied); }
+                }
+                vsix_ext::node_host::NodeHostEvent::ApplyEdits { edits, format_id } => {
+                    if let Some(request) = format_id {
+                        self.apply_saved_format(request, &edits);
+                    } else {
+                        self.apply_extension_edits(&edits);
                     }
                 }
-                vsix_ext::node_host::NodeHostEvent::WebviewOpen { panel_id, title, .. } => {
-                    let placeholder = format!(
-                        "<!doctype html><html><body style='background:#0f0f12;color:#e4e4e7;font-family:Segoe UI,sans-serif;padding:24px'><h2>{title}</h2><p>Connecting to Nakroth WebView2 host...</p></body></html>"
-                    );
-                    self.upsert_extension_webview_tab(&panel_id, &title, placeholder, false);
+                vsix_ext::node_host::NodeHostEvent::WebviewDisposed { panel_id } => {
+                    self.stop_extension_webview(&panel_id);
+                }
+                vsix_ext::node_host::NodeHostEvent::WebviewOpen { panel_id, title, owner, .. } => {
+                    self.upsert_extension_webview_tab(&panel_id, &title, String::new(), true, &owner);
                 }
                 vsix_ext::node_host::NodeHostEvent::WebviewHtml {
                     panel_id,
                     title,
                     html,
                 } => {
-                    let already_launched = self.open_tabs.iter().any(|t| {
-                        matches!(&t.kind, OpenDocumentKind::ExtensionWebview { panel_id: pid, edge_launched: true, .. } if pid == &panel_id)
-                    });
-                    self.upsert_extension_webview_tab(&panel_id, &title, html, !already_launched);
+                    if self.webview_servers.iter().any(|s| s.panel_id == panel_id) {
+                        self.upsert_extension_webview_tab(&panel_id, &title, html, false, "");
+                    }
                 }
                 vsix_ext::node_host::NodeHostEvent::WebviewReveal { panel_id } => {
                     self.launch_extension_webview(&panel_id);
@@ -3067,6 +3501,20 @@ impl NakrothRootWindow {
                     });
                     self.input_target = InputTarget::ExtInputBox;
                 }
+                vsix_ext::node_host::NodeHostEvent::FocusDocument { path, selections } => {
+                    let target = path.as_deref().unwrap_or_else(|| Path::new(&self.project_path));
+                    if let Some(index) = self.open_tabs.iter().position(|tab| tab.path == target) {
+                        self.active_tab_idx = Some(index);
+                        if let Some(&[row, start, end_row, end_col]) = selections.first() {
+                            if let OpenDocumentKind::Code(ed) = &mut self.open_tabs[index].kind {
+                                let start_b = ed.buffer.point_to_byte(editor_core::Point { row, column: start });
+                                let end_b = ed.buffer.point_to_byte(editor_core::Point { row: end_row, column: end_col });
+                                ed.selections = vec![Selection { anchor: start_b, head: end_b, goal_column: None }];
+                                self.sync_status_from_active_tab();
+                            }
+                        }
+                    }
+                }
                 vsix_ext::node_host::NodeHostEvent::OpenSettings { query } => {
                     self.settings_search_query = query;
                     self.open_settings_tab(crate::crash::SettingsTab::General);
@@ -3086,6 +3534,19 @@ impl NakrothRootWindow {
                 vsix_ext::node_host::NodeHostEvent::ClipboardWrite { text } => {
                     let _ = computer_use::clipboard_write_raw(&text);
                 }
+                vsix_ext::node_host::NodeHostEvent::TerminalEnvironment { root, collections } => {
+                    if root == Path::new(&self.project_path) { self.terminal_env = collections; }
+                }
+                vsix_ext::node_host::NodeHostEvent::ExtensionOutput { channel, line, clear, reveal } => {
+                    let channel = if channel == "Extensions" { channel } else { format!("Extension · {channel}") };
+                    if clear { self.output_channels.clear(&channel); }
+                    if !line.is_empty() || reveal { self.output_channels.push(&channel, line); }
+                    if reveal {
+                        self.docks.bottom_visible = true;
+                        self.docks.active_bottom_tab = BottomPanelTab::Output;
+                        self.output_selected_channel = channel;
+                    }
+                }
                 vsix_ext::node_host::NodeHostEvent::TerminalCommand { name, text } => {
                     self.output_channels.push("Extensions", format!("[term:{name}] {text}"));
                 }
@@ -3103,7 +3564,8 @@ impl NakrothRootWindow {
                         ),
                     );
                 }
-                vsix_ext::node_host::NodeHostEvent::CompletionsResult { items, .. } => {
+                vsix_ext::node_host::NodeHostEvent::CompletionsResult { items, request_id, path, line, character } => {
+                    if !self.current_completion(&request_id, &path, line, character) { continue; }
                     if !items.is_empty() {
                         let mut merged: Vec<EditorCompletionItem> = items
                             .into_iter()
@@ -3135,39 +3597,49 @@ impl NakrothRootWindow {
                 vsix_ext::node_host::NodeHostEvent::HoverResult {
                     contents,
                     icon_svg_path,
-                    ..
+                    request_id, ..
                 } => {
+                    if !self.accept_editor_provider("hov", &request_id) { continue; }
                     if !contents.trim().is_empty() || icon_svg_path.is_some() {
                         self.lsp_hover_tooltip = Some(contents);
                         self.lsp_hover_icon_svg = icon_svg_path;
                     }
                 }
-                vsix_ext::node_host::NodeHostEvent::InlineCompletionsResult { text, .. } => {
+                vsix_ext::node_host::NodeHostEvent::InlineCompletionsResult { text, request_id, path, line, character } => {
+                    if !self.current_completion(&request_id, &path, line, character) { continue; }
                     if !text.is_empty() {
                         self.editor_ghost_text = Some(text);
                     }
                 }
-                vsix_ext::node_host::NodeHostEvent::DefinitionResult { path, line, .. } => {
+                vsix_ext::node_host::NodeHostEvent::DefinitionResult { request_id, path, line, character } => {
+                    if !self.accept_editor_provider("def", &request_id) { continue; }
                     let target = PathBuf::from(&path);
                     if target.is_file() {
-                        self.open_path_in_editor(target, Some(line + 1));
+                        self.open_path_in_editor(target, Some(line.saturating_add(1)));
+                        if let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.active_tab_idx.and_then(|i| self.open_tabs.get_mut(i)) {
+                            if let Some(offset) = extension_byte(&ed.buffer, line, character) {
+                                ed.selections = vec![Selection::caret(offset)];
+                            }
+                        }
+                        self.sync_status_from_active_tab();
                     }
                 }
                 vsix_ext::node_host::NodeHostEvent::SignatureHelpResult {
                     label,
                     documentation,
-                    active_parameter,
-                    ..
+                    active_parameter, request_id,
                 } => {
+                    if !self.accept_editor_provider("sig", &request_id) { continue; }
                     if !label.trim().is_empty() {
                         self.editor_signature_help = Some((label, documentation, active_parameter));
                     }
                 }
-                vsix_ext::node_host::NodeHostEvent::CodeActionsResult { actions, .. } => {
+                vsix_ext::node_host::NodeHostEvent::CodeActionsResult { actions, request_id } => {
+                    if !self.accept_editor_provider("act", &request_id) { continue; }
                     self.editor_code_actions = actions;
                 }
-                vsix_ext::node_host::NodeHostEvent::DocumentSymbolsResult { symbols, .. } => {
-                    self.editor_ext_symbols = symbols;
+                vsix_ext::node_host::NodeHostEvent::DocumentSymbolsResult { symbols, request_id, .. } => {
+                    if self.symbol_jump_open && self.accept_editor_provider("sym", &request_id) { self.editor_ext_symbols = symbols; }
                 }
                 vsix_ext::node_host::NodeHostEvent::Log { level, message } => {
                     self.output_channels
@@ -4704,6 +5176,16 @@ impl NakrothRootWindow {
         .detach();
     }
 
+    fn release_extension_media(&mut self) {
+        self.ext_detail_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(detail) = self.standalone_ext_detail.take() {
+            for (_, frames) in detail.animated_frames {
+                self.retired_previews.extend(frames);
+            }
+        }
+        self.media_lightbox = None;
+    }
+
     pub fn open_extension_detail_tab(
         &mut self,
         item: MarketplaceExtensionItem,
@@ -4718,24 +5200,9 @@ impl NakrothRootWindow {
                 return;
             }
         }
-        // Instant 0ms RAM Cache Hit (up to 20 recently inspected extensions)!
-        if let Some((_, cached_rd, cached_anims)) = self
-            .ext_detail_cache
-            .iter()
-            .find(|(id, _, _)| id.eq_ignore_ascii_case(&item.id))
-            .cloned()
-        {
-            self.standalone_ext_detail = Some(StandaloneExtensionDetail {
-                item,
-                readme: cached_rd,
-                animated_frames: cached_anims,
-                anim_tick: 0,
-                loading: false,
-            });
-            self.ext_detail_scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
-            cx.notify();
-            return;
-        }
+        self.release_extension_media();
+        let generation = self.ext_detail_generation.clone();
+        let current = generation.load(std::sync::atomic::Ordering::Acquire);
         let target_id = item.id.clone();
         let installed_dir = self
             .installed_ext_infos
@@ -4802,7 +5269,8 @@ impl NakrothRootWindow {
                 });
             }
 
-            // Stage 2 (Non-blocking background): Download README images/badges + decode animated GIFs & cache!
+            if generation.load(std::sync::atomic::Ordering::Acquire) != current { return; }
+            let decoding = generation.clone();
             let mut item_bg = item.clone();
             let (updated_icon, readme, decoded_gifs) = cx
                 .background_executor()
@@ -4822,26 +5290,26 @@ impl NakrothRootWindow {
                         installed_dir.as_deref(),
                         &media_cache_dir,
                     );
+                    let mut rd = rd;
                     let mut anims = Vec::new();
-                    for (_, p) in &rd.media_images {
-                        let frames = agent_panel::decode_animated_gif_frames(p, 60);
-                        if frames.len() > 1 {
-                            anims.push((p.clone(), frames));
-                        }
-                    }
+                    let mut remaining = 36 * 1024 * 1024;
+                    let count = rd.media_images.iter().filter(|(_,p)| is_gif(p)).count().max(1);
+                    let per_image = (remaining / count).min(12 * 1024 * 1024);
+                    rd.media_images.retain(|(_, p)| {
+                        if decoding.load(std::sync::atomic::Ordering::Acquire) != current { return false; }
+                        if !is_gif(p) { return true; }
+                        if anims.iter().any(|(path,_)| path == p) { return true; }
+                        let frames = agent_panel::idle::decode_gif_preview(p, 36, per_image.min(remaining));
+                        if frames.is_empty() { return false; }
+                        remaining -= frames.iter().map(|f| f.as_bytes(0).map_or(0, <[u8]>::len)).sum::<usize>();
+                        anims.push((p.clone(),frames));
+                        true
+                    });
                     (item_bg.local_icon_path, rd, anims)
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                // Store in 20-entry RAM cache
-                ws.ext_detail_cache
-                    .retain(|(id, _, _)| !id.eq_ignore_ascii_case(&target_id));
-                if ws.ext_detail_cache.len() >= 20 {
-                    ws.ext_detail_cache.remove(0);
-                }
-                ws.ext_detail_cache
-                    .push((target_id.clone(), readme.clone(), decoded_gifs.clone()));
-
+                if generation.load(std::sync::atomic::Ordering::Acquire) != current { return; }
                 if let Some(detail) = &mut ws.standalone_ext_detail {
                     if detail.item.id.eq_ignore_ascii_case(&target_id) {
                         if detail.item.local_icon_path.is_none() {
@@ -4866,9 +5334,11 @@ impl NakrothRootWindow {
         }
         #[cfg(windows)]
         {
-            let _ = hidden_command("cmd")
-                .args(["/C", "start", "", trimmed])
-                .spawn();
+            if trimmed.chars().any(char::is_control) { return; }
+            use windows::core::{w, HSTRING};
+            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+            // SAFETY: ShellExecuteW receives a live UTF-16 HTTP(S) URI without a command interpreter.
+            unsafe { let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(trimmed), None, None, SW_SHOWNORMAL); }
         }
         #[cfg(target_os = "macos")]
         {
@@ -5028,48 +5498,30 @@ impl NakrothRootWindow {
         .detach();
     }
 
-    pub fn toggle_marketplace_extension(&mut self, ext_id: &str) {
-        if self.installed_extensions.iter().any(|e| e == ext_id) {
+    pub fn toggle_marketplace_extension(&mut self, ext_id: &str, cx: &mut Context<Self>) {
+        if self.installed_ext_infos.iter().any(|ext| ext.id.eq_ignore_ascii_case(ext_id) || ext.folder_name == ext_id) {
             self.uninstall_extension_id(ext_id);
+        } else if let Some(item) = self.marketplace_items.iter().find(|ext| ext.id.eq_ignore_ascii_case(ext_id)).cloned() {
+            self.install_marketplace_item_async(item, cx);
         } else {
-            let target = paths::vscode_extensions_dir().join(ext_id);
-            let _ = std::fs::create_dir_all(&target);
-            let manifest = serde_json::json!({
-                "name": ext_id,
-                "version": "1.0.0",
-                "publisher": ext_id.split('.').next().unwrap_or("nakroth"),
-                "source": "nakroth-marketplace"
-            });
-            let _ = std::fs::write(
-                target.join("package.json"),
-                serde_json::to_string_pretty(&manifest).unwrap_or_default(),
-            );
-            self.refresh_installed_extensions();
-            self.output_channels
-                .push("Nakroth", format!("Installed extension: {ext_id}"));
+            self.ext_error = Some(format!("Extension {ext_id} was not found in the current marketplace results."));
         }
     }
 
     pub fn uninstall_extension_id(&mut self, ext_id: &str) {
+        let Some(ext) = self.installed_ext_infos.iter().find(|ext| ext.id.eq_ignore_ascii_case(ext_id) || ext.folder_name == ext_id) else {
+            self.ext_error = Some(format!("Extension {ext_id} is not installed."));
+            return;
+        };
+        let id = ext.id.clone();
         let root = paths::vscode_extensions_dir();
-        let exact = root.join(ext_id);
-        if exact.exists() {
-            let _ = std::fs::remove_dir_all(&exact);
-        } else {
-            // Also remove folder matching `publisher.name-version`
-            let prefix = format!("{}-", ext_id.to_ascii_lowercase());
-            if let Ok(rd) = std::fs::read_dir(&root) {
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    if name == ext_id.to_ascii_lowercase() || name.starts_with(&prefix) {
-                        let _ = std::fs::remove_dir_all(entry.path());
-                    }
-                }
-            }
-        }
+        self.node_ext_host = None;
+        let result = vsix_ext::remove_installed_versions(&root, &id);
         self.refresh_installed_extensions();
-        self.output_channels
-            .push("Nakroth", format!("Removed extension: {ext_id}"));
+        match result {
+            Ok(()) => self.output_channels.push("Nakroth", format!("Removed extension: {id}")),
+            Err(error) => self.ext_error = Some(format!("Could not remove {id}: {error}")),
+        }
     }
 
     pub fn project_palette(&self) -> ProjectColorPalette {
@@ -5100,7 +5552,7 @@ impl NakrothRootWindow {
 
     pub fn persist_docks(&self) {
         if let Some(db) = &self.db {
-            let _ = self.docks.save(db, &self.project_path);
+            let _ = self.pre_zen_docks.as_ref().unwrap_or(&self.docks).save(db, &self.project_path);
         }
     }
 
@@ -5665,6 +6117,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn stop_active_ai_turn(&mut self) {
         use std::sync::atomic::Ordering;
         let was_running = self.mascot_agent_running;
+        if was_running && self.current_thread().attention == agent_panel::chat::ThreadAttentionState::Working {
+            self.current_thread_mut().attention = agent_panel::chat::ThreadAttentionState::Read;
+        }
         self.ai_cancel_flag.store(true, Ordering::SeqCst);
         if computer_use::is_global_computer_use_allowed() {
             self.computer_use.on_human_override_or_esc();
@@ -6009,7 +6464,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     /// Unified AI turn completion notifier: records to Bell Inbox, displays an in-app toast,
     /// fires a real Windows/macOS/Linux OS desktop notification when unfocused, and plays voice chime.
     pub fn notify_ai_turn_result(&mut self, is_error: bool, thread_title: &str, snippet: &str) {
-        if !is_error {
+        self.notify_stream_result(true, &self.project_path.clone(), is_error, thread_title, snippet);
+    }
+
+    fn notify_stream_result(&mut self, visible: bool, root: &str, is_error: bool, thread_title: &str, snippet: &str) {
+        let project = if root == self.project_path { self.project_name.as_str() } else {
+            Path::new(root).file_name().and_then(|name| name.to_str()).unwrap_or(root)
+        }.to_owned();
+        if visible && !is_error {
             self.maybe_ingest_captain_proposal_from_active_thread();
             self.maybe_auto_compact_current_thread();
         }
@@ -6019,9 +6481,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             thread_title.trim()
         };
         let body = if snippet.trim().is_empty() {
-            format!("{} — Response completed", self.project_name)
+            format!("{} — Response completed", project)
         } else {
-            format!("{} — {}", self.project_name, snippet.trim())
+            format!("{} — {}", project, snippet.trim())
         };
         let (prio, heading, chime) = if is_error {
             (
@@ -6037,7 +6499,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             )
         };
         if self.settings.notifications_enabled {
-            self.inbox.push(prio, &self.project_name, title_clean, &heading, &body);
+            self.inbox.push(prio, &project, title_clean, &heading, &body);
             // Check real OS foreground window (works even when Nakroth is minimized and GPUI pauses render)
             let is_focused = voice_and_awake::is_current_process_foreground()
                 .unwrap_or(self.window_is_focused);
@@ -6048,6 +6510,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 );
             }
         }
+        if !visible { return; }
         if is_error {
             self.mascot_animator.set_state(AgentActivityState::ErrorWarning);
         } else {
@@ -6122,9 +6585,6 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.mascot_idle_tick_div = self.mascot_idle_tick_div.wrapping_add(1);
 
         // Gentle idle-only MemTrim every 60s + release cached extension detail frames when leaving Extensions
-        if self.standalone_page != StandalonePage::Extensions && self.standalone_ext_detail.is_some() {
-            self.standalone_ext_detail = None;
-        }
         if self.fleet_news_events.len() > 60 {
             let ex = self.fleet_news_events.len() - 60;
             self.fleet_news_events.drain(..ex);
@@ -6134,8 +6594,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.fleet_decision_log.drain(..ex);
         }
         if self.settings.memtrim_enabled
+            && !self.window_is_focused
             && !self.mascot_agent_running
-            && self.last_memtrim_at.elapsed().as_secs() >= 60
+            && self.last_memtrim_at.elapsed().as_secs() >= 300
         {
             self.last_memtrim_at = now;
             self.trim_process_working_set();
@@ -6153,6 +6614,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         let mascot_visible = self.window_is_focused
             && self.docks.right_visible
+            && self.standalone_page == StandalonePage::None
             && !self.settings_open
             && self.mode == WorkspaceMode::Editor;
         let mascot_moved = if !mascot_visible {
@@ -6168,6 +6630,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let scene_visible = self.window_is_focused
             && !self.settings_open
             && self.mode == WorkspaceMode::Editor
+            && self.standalone_page == StandalonePage::None
             && self.backdrop.effective_kind() != AnimatedSceneKind::StaticNone;
         let scene_moved = if scene_visible && self.last_scene_frame_at.elapsed().as_millis() >= 62 {
             self.last_scene_frame_at = now;
@@ -6298,23 +6761,31 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 toast_changed = true;
             }
         }
-        if self.settings.auto_save_delay_ms > 0 {
-            if let Some(edited_at) = self.last_editor_edit_at {
-                if edited_at.elapsed().as_millis() as u64 >= self.settings.auto_save_delay_ms {
-                    self.last_editor_edit_at = None;
-                    if self
-                        .active_tab_idx
-                        .and_then(|i| self.open_tabs.get(i))
-                        .map(|t| t.is_dirty)
-                        .unwrap_or(false)
-                    {
-                        self.save_active_tab();
-                    }
+        if self.pending_tab_close.is_empty() && !self.confirm_close_modal_open && self.disk_conflict_prompt.is_none() {
+            let now = std::time::Instant::now();
+            let delay = self.settings.auto_save_delay_ms;
+            let due = self.open_tabs.iter_mut().position(|tab| {
+                if let OpenDocumentKind::Code(ed) = &mut tab.kind {
+                    return tab.is_dirty && ed.take_due_save(delay, now);
+                }
+                false
+            });
+            if let Some(index) = due { self.save_tab_at(index, true); }
+        }
+        let mut folds_changed = false;
+        for tab in &mut self.open_tabs {
+            if let OpenDocumentKind::Code(ed) = &mut tab.kind {
+                if ed.pending_change_since.is_some_and(|t| t.elapsed().as_millis() >= 180) {
+                    ed.pending_change_since = None;
+                    ed.recompute_basic_folds();
+                    folds_changed = true;
                 }
             }
         }
         let ext_changed = self.poll_node_ext_host();
         let fim_hover_changed = self.poll_ai_fim_ghost_and_hover();
+        let git_changed = self.poll_git_refresh() | self.poll_git_action();
+        let ram_changed = self.poll_performance();
         let term_changed = self.poll_streaming_terminal();
         let live_subsystems = self.poll_live_workers_and_relays();
         let caret_toggled = self.window_is_focused
@@ -6327,9 +6798,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             || (self.mascot_agent_running && self.mascot_idle_tick_div % 2 == 0)
             || ext_changed
             || fim_hover_changed
+            || git_changed
+            || ram_changed
             || term_changed
             || live_subsystems
             || caret_toggled
+            || folds_changed
             || toast_changed
     }
 
@@ -6394,15 +6868,33 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 th.mark_unread();
                 return;
             }
-            for pool in self.project_threads.values_mut() {
-                if let Some(th) = pool.threads.iter_mut().find(|t| t.id == target_thread_id) {
-                    let mut dummy_anim = self.mascot_animator.clone();
-                    th.apply_event(ev, &mut dummy_anim);
-                    th.mark_unread();
-                    return;
-                }
-            }
             self.output_channels.push("AI Routing", format!("Dropped stream event for missing editor thread {target_thread_id}"));
+        }
+    }
+
+    fn worker_visible(&self, root: &str, chat: bool, tid: &str) -> bool {
+        self.is_chat_pool_active() == chat && self.current_thread().id == tid
+            && (chat || self.project_path == root)
+    }
+
+    fn worker_thread(&self, root: &str, chat: bool, tid: &str) -> Option<&AgentThread> {
+        if chat {
+            if self.active_chat_thread.id == tid { return Some(&self.active_chat_thread); }
+            return self.chat_threads.iter().find(|thread| thread.id == tid);
+        }
+        if root != self.project_path { return project_thread(&self.project_threads, root, tid); }
+        if self.active_thread.id == tid { return Some(&self.active_thread); }
+        self.ai_threads.iter().find(|thread| thread.id == tid)
+    }
+
+    fn route_stream_event(&mut self, root: &str, in_chat: bool, tid: &str, event: AcpStreamEvent) {
+        if in_chat || self.project_path == root {
+            self.apply_event_to_target(in_chat, tid, event);
+        } else if let Some(thread) = self.project_threads.get_mut(root)
+            .and_then(|pool| pool.threads.iter_mut().find(|t| t.id == tid)) {
+            let mut animator = self.mascot_animator.clone();
+            thread.apply_event(event, &mut animator);
+            thread.mark_unread();
         }
     }
 
@@ -6421,7 +6913,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
-    fn clear_target_stale_session(&mut self, in_chat: bool, target_thread_id: &str) {
+    fn clear_target_stale_session(&mut self, root: &str, in_chat: bool, target_thread_id: &str) {
+        if !in_chat && root != self.project_path {
+            if let Some(thread) = self.project_threads.get_mut(root).and_then(|pool| pool.threads.iter_mut().find(|t| t.id == target_thread_id)) {
+                thread.external_session_id = None;
+                thread.external_session_provider = None;
+            }
+            return;
+        }
         if target_thread_id.is_empty() {
             return;
         }
@@ -6442,22 +6941,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
-    fn target_thread_usage_meta(&self, in_chat: bool, target_thread_id: &str) -> (String, String) {
-        if in_chat {
-            if !target_thread_id.is_empty() && self.active_chat_thread.id != target_thread_id {
-                if let Some(th) = self.chat_threads.iter().find(|t| t.id == target_thread_id) {
-                    return (th.id.clone(), th.model_id.clone());
-                }
-            }
-            (self.active_chat_thread.id.clone(), self.active_chat_thread.model_id.clone())
-        } else {
-            if !target_thread_id.is_empty() && self.active_thread.id != target_thread_id {
-                if let Some(th) = self.ai_threads.iter().find(|t| t.id == target_thread_id) {
-                    return (th.id.clone(), th.model_id.clone());
-                }
-            }
-            (self.active_thread.id.clone(), self.active_thread.model_id.clone())
-        }
+    fn target_thread_usage_meta(&self, root: &str, in_chat: bool, tid: &str) -> (String, String) {
+        let model = self.worker_thread(root, in_chat, tid).map(|t| t.model_id.clone()).unwrap_or_default();
+        (tid.to_owned(), model)
     }
 
     pub fn poll_live_workers_and_relays(&mut self) -> bool {
@@ -6476,6 +6962,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             changed = true;
             let in_chat = self.persistent_claude_in_chat;
             let target_tid = self.persistent_claude_target_thread.clone();
+            let origin = self.persistent_claude_root.clone();
+            let visible = self.worker_visible(&origin, in_chat, &target_tid);
             for item in claude_events {
                 match item {
                     Ok(ev) => {
@@ -6484,8 +6972,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             self.ai_active_tool_hint = title.chars().take(60).collect();
                         }
                         if let AcpStreamEvent::TodoListUpdated { ref items } = ev {
-                            if let Some(root) = self.todo_thread_roots.get(&target_tid).cloned() {
-                                self.import_agent_todos(&root, &format!("claude:{target_tid}"), items);
+                            if !origin.is_empty() {
+                                self.import_agent_todos(&origin, &format!("claude:{target_tid}"), items);
                             }
                         }
                         if let AcpStreamEvent::TokenUsageUpdated {
@@ -6495,7 +6983,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             ..
                         } = ev
                         {
-                            let (sid, mdl) = self.target_thread_usage_meta(in_chat, &target_tid);
+                            let (sid, mdl) = self.target_thread_usage_meta(&origin, in_chat, &target_tid);
                             self.record_usage_tokens(
                                 &sid,
                                 "claude",
@@ -6506,37 +6994,37 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                                 output_tokens,
                             );
                         }
-                        self.apply_event_to_target(in_chat, &target_tid, ev);
+                        self.route_stream_event(&origin, in_chat, &target_tid, ev);
                         if is_done {
-                            self.mascot_agent_running = false;
-                            if self.active_worker_slot == 1 {
+                            let owns_turn = self.active_worker_slot == 1;
+                            if owns_turn {
+                                self.mascot_agent_running = false;
                                 self.active_worker_slot = 0;
+                                self.ai_active_tool_hint.clear();
+                                self.ai_turn_started_at = None;
                             }
-                            self.ai_active_tool_hint.clear();
-                            self.ai_turn_started_at = None;
-                            self.sync_target_thread_to_pool(in_chat, &target_tid);
-                            let th_title = if in_chat {
-                                self.active_chat_thread.title.clone()
-                            } else {
-                                self.active_thread.title.clone()
-                            };
-                            self.notify_ai_turn_result(false, &th_title, "Claude Code response completed");
+                            if in_chat || origin == self.project_path {
+                                self.sync_target_thread_to_pool(in_chat, &target_tid);
+                            }
+                            let title = self.worker_thread(&origin, in_chat, &target_tid)
+                                .map_or_else(|| target_tid.clone(), |thread| thread.title.clone());
+                            self.notify_stream_result(visible && owns_turn, &origin, false, &title, "Claude Code response completed");
                         }
                     }
                     Err(err_msg) => {
                         if persistent_agent::is_stale_session_error(&err_msg) {
-                            self.clear_target_stale_session(in_chat, &target_tid);
+                            self.clear_target_stale_session(&origin, in_chat, &target_tid);
                         }
                         self.settings_status_toast = format!("Claude stream error: {err_msg}");
                         let ev = AcpStreamEvent::Error {
                             code: "claude-stream".into(),
                             message: err_msg,
                         };
-                        self.apply_event_to_target(in_chat, &target_tid, ev);
+                        self.route_stream_event(&origin, in_chat, &target_tid, ev);
                     }
                 }
             }
-            if self.transcript_auto_follow {
+            if visible && self.transcript_auto_follow {
                 self.transcript_scroll_handle.scroll_to_bottom();
             }
         }
@@ -6565,6 +7053,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             changed = true;
             let in_chat = self.persistent_agy_in_chat;
             let target_tid = self.persistent_agy_target_thread.clone();
+            let origin = self.persistent_agy_root.clone();
+            let visible = self.worker_visible(&origin, in_chat, &target_tid);
             for item in agy_events {
                 match item {
                     Ok(ev) => {
@@ -6588,7 +7078,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             ..
                         } = ev
                         {
-                            let (sid, mdl) = self.target_thread_usage_meta(in_chat, &target_tid);
+                            let (sid, mdl) = self.target_thread_usage_meta(&origin, in_chat, &target_tid);
                             self.record_usage_tokens(
                                 &sid,
                                 "agy",
@@ -6599,37 +7089,37 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                                 output_tokens,
                             );
                         }
-                        self.apply_event_to_target(in_chat, &target_tid, ev);
+                        self.route_stream_event(&origin, in_chat, &target_tid, ev);
                         if is_done {
-                            self.mascot_agent_running = false;
-                            if self.active_worker_slot == 2 {
+                            let owns_turn = self.active_worker_slot == 2;
+                            if owns_turn {
+                                self.mascot_agent_running = false;
                                 self.active_worker_slot = 0;
+                                self.ai_active_tool_hint.clear();
+                                self.ai_turn_started_at = None;
                             }
-                            self.ai_active_tool_hint.clear();
-                            self.ai_turn_started_at = None;
-                            self.sync_target_thread_to_pool(in_chat, &target_tid);
-                            let th_title = if in_chat {
-                                self.active_chat_thread.title.clone()
-                            } else {
-                                self.active_thread.title.clone()
-                            };
-                            self.notify_ai_turn_result(false, &th_title, "Antigravity response completed");
+                            if in_chat || origin == self.project_path {
+                                self.sync_target_thread_to_pool(in_chat, &target_tid);
+                            }
+                            let title = self.worker_thread(&origin, in_chat, &target_tid)
+                                .map_or_else(|| target_tid.clone(), |thread| thread.title.clone());
+                            self.notify_stream_result(visible && owns_turn, &origin, false, &title, "Antigravity response completed");
                         }
                     }
                     Err(err_msg) => {
                         if persistent_agent::is_stale_session_error(&err_msg) {
-                            self.clear_target_stale_session(in_chat, &target_tid);
+                            self.clear_target_stale_session(&origin, in_chat, &target_tid);
                         }
                         self.settings_status_toast = format!("Antigravity stream error: {err_msg}");
                         let ev = AcpStreamEvent::Error {
                             code: "agy-stream".into(),
                             message: err_msg,
                         };
-                        self.apply_event_to_target(in_chat, &target_tid, ev);
+                        self.route_stream_event(&origin, in_chat, &target_tid, ev);
                     }
                 }
             }
-            if self.transcript_auto_follow {
+            if visible && self.transcript_auto_follow {
                 self.transcript_scroll_handle.scroll_to_bottom();
             }
         }
@@ -6672,6 +7162,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             changed = true;
             let in_chat = self.persistent_protocol_in_chat;
             let target_tid = self.persistent_protocol_target_thread.clone();
+            let origin = self.persistent_protocol_root.clone();
+            let visible = self.worker_visible(&origin, in_chat, &target_tid);
             for item in proto_events {
                 match item {
                     Ok(ev) => {
@@ -6688,21 +7180,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             }
                             _ => {}
                         }
-                        self.apply_event_to_target(in_chat, &target_tid, ev);
+                        self.route_stream_event(&origin, in_chat, &target_tid, ev);
                         if is_done {
-                            self.mascot_agent_running = false;
-                            if self.active_worker_slot == 3 {
+                            let owns_turn = self.active_worker_slot == 3;
+                            if owns_turn {
+                                self.mascot_agent_running = false;
                                 self.active_worker_slot = 0;
+                                self.ai_active_tool_hint.clear();
+                                self.ai_turn_started_at = None;
                             }
-                            self.ai_active_tool_hint.clear();
-                            self.ai_turn_started_at = None;
-                            self.sync_target_thread_to_pool(in_chat, &target_tid);
-                            let th_title = if in_chat {
-                                self.active_chat_thread.title.clone()
-                            } else {
-                                self.active_thread.title.clone()
-                            };
-                            self.notify_ai_turn_result(false, &th_title, "Agent response completed");
+                            if in_chat || origin == self.project_path {
+                                self.sync_target_thread_to_pool(in_chat, &target_tid);
+                            }
+                            let title = self.worker_thread(&origin, in_chat, &target_tid)
+                                .map_or_else(|| target_tid.clone(), |thread| thread.title.clone());
+                            self.notify_stream_result(visible && owns_turn, &origin, false, &title, "Agent response completed");
                         }
                     }
                     Err(err_msg) => {
@@ -6711,11 +7203,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             code: "proto-stream".into(),
                             message: err_msg,
                         };
-                        self.apply_event_to_target(in_chat, &target_tid, ev);
+                        self.route_stream_event(&origin, in_chat, &target_tid, ev);
                     }
                 }
             }
-            if self.transcript_auto_follow {
+            if visible && self.transcript_auto_follow {
                 self.transcript_scroll_handle.scroll_to_bottom();
             }
             self.sync_mobile_relay_snapshot();
@@ -6767,6 +7259,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 };
             if hung {
                 let slot = self.active_worker_slot;
+                let origin = match slot {
+                    1 => self.persistent_claude_root.clone(),
+                    2 => self.persistent_agy_root.clone(),
+                    3 => self.persistent_protocol_root.clone(),
+                    _ => self.project_path.clone(),
+                };
                 let (target_chat, target_tid) = match slot {
                     1 => (self.persistent_claude_in_chat, self.persistent_claude_target_thread.clone()),
                     2 => (self.persistent_agy_in_chat, self.persistent_agy_target_thread.clone()),
@@ -6801,12 +7299,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.ai_active_tool_hint.clear();
                 self.mascot_animator.set_state(AgentActivityState::ErrorWarning);
                 self.settings_status_toast = "Agent produced no output for 180s and was reset".into();
-                self.apply_event_to_target(target_chat, &target_tid, AcpStreamEvent::Error {
+                self.route_stream_event(&origin, target_chat, &target_tid, AcpStreamEvent::Error {
                     code: "watchdog-timeout".into(),
                     message: self.settings_status_toast.clone(),
                 });
-                self.sync_target_thread_to_pool(target_chat, &target_tid);
-                self.notify_ai_turn_result(
+                if target_chat || origin == self.project_path { self.sync_target_thread_to_pool(target_chat, &target_tid); }
+                let visible = self.worker_visible(&origin, target_chat, &target_tid);
+                self.notify_stream_result(visible, &origin,
                     true,
                     "AI Agent",
                     "Agent produced no output for 180s and was reset.",
@@ -6906,22 +7405,36 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 spty_done = true;
             }
         }
+        for slot in &mut self.terminal_tabs {
+            if let Some(pty) = &mut slot.pty { pty.poll_bytes(); }
+        }
         if let Some(clip_txt) = osc52_clip {
             if !clip_txt.is_empty() {
                 self.pending_osc52_clipboard = Some(clip_txt);
                 changed = true;
             }
         }
-        if pty_dirty {
+        if pty_dirty && self.terminal_search_open && !self.terminal_search_query.is_empty() {
+            self.terminal_search_refresh.get_or_insert_with(std::time::Instant::now);
+        }
+        if self.terminal_search_refresh.is_some_and(|t| t.elapsed().as_millis() >= 250) {
+            self.refresh_terminal_find(false);
             changed = true;
         }
+        changed |= pty_dirty;
         if pty_done {
-            self.interactive_pty = None;
+            if let Some(mut pty) = self.interactive_pty.take() {
+                pty.set_scrollback(0);
+                self.terminal_lines.extend(pty.visible_text().lines().map(str::to_owned));
+            }
             self.terminal_lines.push("[PTY session closed]".into());
             changed = true;
         }
         if spty_done {
-            self.split_interactive_pty = None;
+            if let Some(mut pty) = self.split_interactive_pty.take() {
+                pty.set_scrollback(0);
+                self.terminal_lines.extend(pty.visible_text().lines().map(str::to_owned));
+            }
             changed = true;
         }
 
@@ -6941,17 +7454,27 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         // 2c. Background File Watcher Auto-Sync (Explorer + Clean Open Tabs)
-        let watched_paths = self
+        let file_events = self
             .file_watcher
             .as_mut()
             .map(|w| w.poll_changes())
             .unwrap_or_default();
-        if !watched_paths.is_empty() {
+        if !file_events.is_empty() {
+            if let Some(host) = &self.node_ext_host { host.notify_workspace_files(&file_events); }
+            let structural = file_events.iter().any(|(_, kind)| *kind != "change");
+            let watched_paths: std::collections::HashSet<_> = file_events.into_iter().map(|(p, _)| p).collect();
+            if watched_paths.iter().any(|p| p.ends_with(".vscode/launch.json")) { self.reload_debug_launches(); }
+            if watched_paths.iter().any(|p| p.ends_with(".vscode/tasks.json")) {
+                self.workspace_tasks = auto_detect_workspace_tasks(Path::new(&self.project_path));
+            }
+            if self.docks.active_activity == panels::LeftRailActivity::SourceControl { self.refresh_git_state(); }
             let root = PathBuf::from(&self.project_path);
-            self.explorer = ExplorerTree::new(root.clone());
-            self.palette.workspace_files = collect_workspace_files(&root, 400);
+            if structural {
+                let _ = self.explorer.refresh();
+                self.palette.workspace_files = collect_workspace_files(&root, 400);
+            }
             for tab in &mut self.open_tabs {
-                if watched_paths.iter().any(|p| p == &tab.path) {
+                if watched_paths.contains(&tab.path) {
                     if let OpenDocumentKind::Code(ed) = &mut tab.kind {
                         if tab.is_dirty {
                             if let Some(conflict) = v113_features::check_disk_conflict(
@@ -6963,10 +7486,30 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             }
                             continue;
                         }
-                        if let Ok(fresh) = std::fs::read_to_string(&tab.path) {
-                            if fresh != ed.buffer.rope.to_string() {
-                                ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &fresh);
+                        if let Ok(fresh) = TextBuffer::open_file(ed.buffer.id, &tab.path) {
+                            if fresh.rope != ed.buffer.rope {
+                                let next_version = ed.buffer.version.wrapping_add(1);
+                                ed.buffer = fresh;
+                                ed.buffer.version = next_version;
+                                ed.buffer.saved_version = next_version;
+                                ed.pending_format = None;
+                                if let Some(host) = &self.node_ext_host {
+                                    let ext = tab.path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+                                    let lang = self.vsix_runtime.language_for_ext(ext).unwrap_or(ext);
+                                    let snapshot = ed.buffer.rope.clone();
+                                    host.queue_document_change(&tab.path, lang, move || snapshot.to_string());
+                                }
+                                for sel in &mut ed.selections {
+                                    sel.head = ed.buffer.clamp_char_boundary(sel.head);
+                                    sel.anchor = ed.buffer.clamp_char_boundary(sel.anchor);
+                                }
                                 ed.invalidate_horizontal_extent();
+                                ed.pending_change_since = Some(std::time::Instant::now());
+                            } else {
+                                ed.buffer.disk_mtime = fresh.disk_mtime;
+                                ed.buffer.has_bom = fresh.has_bom;
+                                ed.buffer.encoding = fresh.encoding;
+                                ed.buffer.line_ending = fresh.line_ending;
                             }
                         }
                     }
@@ -7109,6 +7652,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     } else if !trimmed.is_empty() {
                         self.prompt_queue.push(QueuedPrompt {
                             text: trimmed,
+                            automatic: true,
                             attachments: Vec::new(),
                             in_chat: self.is_chat_pool_active(),
                             thread_id: self.current_thread().id.clone(),
@@ -7212,10 +7756,33 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         let mut dap_request_stack = false;
-        if let Some(dap) = &self.dap_client {
+        if let Some(dap) = &mut self.dap_client {
             for ev in dap.poll_events() {
                 changed = true;
                 match ev {
+                    vsix_ext::debugger::DapEvent::Initialized => {
+                        let mut files = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+                        for (path, line, enabled) in &self.debug_breakpoints {
+                            if *enabled { files.entry(path).or_default().push(*line); }
+                        }
+                        for (path, lines) in files {
+                            if let Err(err) = dap.set_breakpoints(path, &lines) {
+                                self.debug_console_lines.push(format!("Breakpoints: {err}"));
+                            }
+                        }
+                        if let Err(err) = dap.configuration_done() {
+                            self.debug_console_lines.push(format!("Debug configuration failed: {err}"));
+                        }
+                    }
+                    vsix_ext::debugger::DapEvent::Continued { .. } => {
+                        self.debug_paused = false;
+                        self.debug_call_stack.clear();
+                        self.debug_variables.clear();
+                    }
+                    vsix_ext::debugger::DapEvent::Response { command, success: false, message, .. } => {
+                        self.debug_console_lines.push(format!("{command} failed: {}", message.unwrap_or_default()));
+                        if matches!(command.as_str(), "initialize" | "launch" | "attach") { self.debug_running = false; }
+                    }
                     vsix_ext::debugger::DapEvent::Output { output, .. } => {
                         let line = output.trim_end().to_string();
                         if !line.is_empty() {
@@ -7236,8 +7803,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         self.debug_console_lines.push("■ Debuggee exited".to_string());
                     }
                     vsix_ext::debugger::DapEvent::Response { command, success, body, .. } if success => {
-                        if command == "stackTrace" {
+                        if command == "initialize" {
+                            if let Err(err) = dap.initialized(&body) {
+                                self.debug_console_lines.push(format!("Launch failed: {err}"));
+                                self.debug_running = false;
+                            }
+                        } else if command == "stackTrace" {
                             if let Some(frames) = body.get("stackFrames").and_then(|v| v.as_array()) {
+                                if let Some(frame) = frames.first().and_then(|f| f["id"].as_i64()) {
+                                    let _ = dap.request_scopes(frame);
+                                }
                                 self.debug_call_stack = frames
                                     .iter()
                                     .map(|f| {
@@ -7246,6 +7821,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                                         format!("{name} (L{line})")
                                     })
                                     .collect();
+                            }
+                        } else if command == "scopes" {
+                            if let Some(scopes) = body["scopes"].as_array() {
+                                if let Some(reference) = scopes.iter().filter(|s| s["expensive"] != true)
+                                    .filter_map(|s| s["variablesReference"].as_u64()).find(|r| *r > 0) {
+                                    let _ = dap.request_variables(reference);
+                                }
                             }
                         } else if command == "variables" {
                             if let Some(vars) = body.get("variables").and_then(|v| v.as_array()) {
@@ -7270,10 +7852,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.debug_console_lines.drain(..excess);
             }
         }
+        if !self.debug_running { self.dap_client = None; }
         if dap_request_stack {
             if let Some(dap) = self.dap_client.as_mut() {
                 let _ = dap.request_stack_trace();
-                let _ = dap.request_variables(1);
             }
         }
 
@@ -7350,6 +7932,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
             }
             self.refresh_git_state();
+            if let Some(pending) = self.pending_debug.take() {
+                if pending.can_start(Path::new(&self.project_path), code) {
+                    self.launch_prepared_debug(pending);
+                } else {
+                    self.debug_running = false;
+                    self.debug_console_lines.push(format!("Debug cancelled after preLaunchTask (exit {code})."));
+                }
+            }
             if let Some((label, cmd, is_update)) = self.active_lsp_command.take() {
                 self.refresh_lsp_servers();
                 let action = if is_update { "Updated" } else { "Installed" };
@@ -7377,6 +7967,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn kill_running_terminal_process(&mut self) {
+        if self.pending_debug.take().is_some() { self.debug_running = false; }
         let pid = self
             .terminal_running_pid
             .swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -8401,6 +8992,20 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn switch_workspace_root(&mut self, root: PathBuf) {
         if self.project_path != root.to_string_lossy() {
+            if self.zen_mode { self.toggle_zen_mode(); }
+            if self.pending_debug.is_some() { self.stop_real_debug_session(); }
+            self.debug_config_idx = 0;
+            self.git_inputs.entry(self.project_path.clone()).or_default().1 = std::mem::take(&mut self.git_commit_draft);
+            self.git_commit_draft = std::mem::take(&mut self.git_inputs.entry(root.to_string_lossy().into_owned()).or_default().1);
+            self.git_changes.clear();
+            self.git_discard_pending = None;
+            self.git_action_queue.clear();
+            self.git_branch.clear();
+            self.status.git_branch.clear();
+            self.status.dirty_count = 0;
+            self.git_worktrees.clear();
+            self.git_history_commits.clear();
+            self.git_branches.clear();
             for index in (0..self.open_tabs.len()).rev() {
                 if matches!(self.open_tabs[index].kind, OpenDocumentKind::GitGraph { .. }) {
                     self.close_tab_at(index);
@@ -8428,8 +9033,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         self.project_path = root.to_string_lossy().into_owned();
-        if let Some(host) = &self.node_ext_host {
-            host.set_workspace_root(&root);
+        if let Some(db) = &self.db {
+            self.docks.extensions_width = DockLayoutState::load(db, &self.project_path).extensions_width;
+        }
+        self.clear_terminal_overlays();
+        self.terminal_env = Default::default();
+        if self.node_ext_host.is_some() {
+            self.reload_vsix_runtime_and_host();
         }
         self.project_name = root
             .file_name()
@@ -9379,54 +9989,61 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.explorer_scroll = 0;
     }
 
+    fn editor_cell_width(&self) -> f32 {
+        if self.editor_advance > 0.0 { self.editor_advance } else { (self.settings.editor_font_size * 0.6).max(5.5) }
+    }
+
+    fn editor_content_width(&self, right: bool, large: bool) -> f32 {
+        let width = self.editor_bounds[right as usize].get().map(|b| f32::from(b.size.width)).unwrap_or_else(|| {
+            let available = self.last_viewport_w - 52.0
+                - if self.docks.left_visible { self.docks.left_width + 6.0 } else { 0.0 }
+                - if self.docks.right_visible { self.docks.right_width + 4.0 } else { 0.0 };
+            let pane = if self.split_tab_idx.is_some() { available / 2.0 }
+                else if self.web_preview_split.open { available - 420.0 } else { available };
+            pane - if self.settings.minimap_enabled && !large { 84.0 } else { 0.0 }
+        });
+        let gutter = if self.settings.line_numbers { 56.0 } else { 2.0 };
+        (width - gutter - 22.0).max(1.0)
+    }
+
+    fn editor_layout(&self, ed: &editor_view::EditorViewState, right: bool) -> (editor_view::wrap::Layout, f32) {
+        let width = self.editor_content_width(right, ed.buffer.len_bytes() >= v112_features::LARGE_FILE_GUARD_BYTES);
+        let cols = if self.settings.word_wrap { (width / self.editor_cell_width()).floor().max(1.0) as usize } else { 0 };
+        (ed.layout_for(cols, self.settings.tab_size.clamp(1,8)), width)
+    }
+
     pub fn ensure_editor_cursor_visible(&mut self) {
-        let Some(idx) = self.active_tab_idx else {
-            return;
-        };
-        let line_h = self.editor_line_height_px();
-        let visible_rows = self.editor_visible_rows();
-        let Some(OpenTab {
-            kind: OpenDocumentKind::Code(ed),
-            ..
-        }) = self.open_tabs.get_mut(idx)
-        else {
-            return;
-        };
-        let point = ed.active_point();
-        let row = point.row;
-        let col = ed.buffer.line_text(row).get(..point.column)
-            .map(|s| s.chars().count()).unwrap_or(0);
-        let total = ed.buffer.len_lines();
-        let max_y = ((total as f32 * line_h) - visible_rows as f32 * line_h).max(0.0);
-        let viewport = if self.split_focused_right && self.primary_tab_idx == self.split_tab_idx {
-            &mut self.split_viewport
-        } else { &mut ed.viewport };
-        let first_row = (viewport.scroll_offset_y / line_h).floor() as usize;
-        if row < first_row {
-            viewport.scroll_offset_y = (row as f32 * line_h).clamp(0.0, max_y.max(0.0));
-        } else if row >= first_row + visible_rows {
-            viewport.scroll_offset_y =
-                (row.saturating_sub(visible_rows.saturating_sub(3)) as f32 * line_h)
-                    .clamp(0.0, max_y.max(0.0));
-        } else {
-            viewport.scroll_offset_y = viewport.scroll_offset_y.clamp(0.0, max_y.max(0.0));
-        }
-        if !self.settings.word_wrap {
-            let caret_x = col as f32 * (self.settings.editor_font_size * 0.60).max(5.5);
-            let visible_width = (self.last_viewport_w - 50.0
-                - if self.docks.left_visible { self.docks.left_width } else { 0.0 }
-                - if self.docks.right_visible { self.docks.right_width } else { 0.0 }
-                - if self.web_preview_split.open { 420.0 } else { 0.0 })
-                / if self.split_tab_idx.is_some() { 2.0 } else { 1.0 }
-                - 90.0;
-            let visible_width = visible_width.max(120.0);
-            if caret_x < viewport.scroll_offset_x {
-                viewport.scroll_offset_x = (caret_x - 20.0).max(0.0);
-            } else if caret_x > viewport.scroll_offset_x + visible_width {
-                viewport.scroll_offset_x = caret_x - visible_width + 24.0;
-            }
-        } else {
-            viewport.scroll_offset_x = 0.0;
+        let Some(idx) = self.active_tab_idx else { return };
+        let Some(OpenTab {kind: OpenDocumentKind::Code(ed), ..}) = self.open_tabs.get(idx) else { return };
+        let right = self.split_focused_right && self.split_tab_idx.is_some();
+        let (layout,width) = self.editor_layout(ed,right);
+        let cell = self.editor_cell_width();
+        let height = self.editor_line_height_px();
+        let rows = self.pane_rows(right);
+        let at = layout.position(&ed.buffer,ed.active_point());
+        let viewport = if right && self.primary_tab_idx == self.split_tab_idx { &mut self.split_viewport }
+            else if let OpenDocumentKind::Code(editor) = &mut self.open_tabs[idx].kind { &mut editor.viewport }
+            else { return };
+        viewport.line_height_px = height;
+        viewport.viewport_height_px = height * rows as f32;
+        layout.reveal(viewport, at, rows, width, cell, self.settings.scroll_beyond_last_line);
+    }
+
+    fn follow_editor_changes(&mut self, window: &Window) {
+        if self.mode != WorkspaceMode::Editor || self.settings_open || self.standalone_page != StandalonePage::None { return; }
+        let Some(idx) = self.active_tab_idx else { return };
+        let Some(OpenTab {kind:OpenDocumentKind::Code(ed),..}) = self.open_tabs.get(idx) else { return };
+        let font = gpui::font(resolved_mono_font(&self.settings.editor_font_family));
+        let system = window.text_system();
+        self.editor_advance = system.ch_advance(system.resolve_font(&font),px(self.settings.editor_font_size))
+            .map(f32::from).unwrap_or(0.0);
+        let right = self.split_focused_right && self.split_tab_idx.is_some();
+        let width = self.editor_content_width(right,ed.buffer.len_bytes() >= v112_features::LARGE_FILE_GUARD_BYTES);
+        let key = (idx,right,ed.buffer.version,ed.selections.first().map_or(0,|s| s.head),self.pane_rows(right),
+            if self.settings.word_wrap { self.settings.tab_size.max(1) } else { 0 },width.to_bits(),self.editor_cell_width().to_bits());
+        if self.last_editor_position != Some(key) && !self.editor_mouse_selecting {
+            self.last_editor_position = Some(key);
+            self.ensure_editor_cursor_visible();
         }
     }
 
@@ -9434,19 +10051,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         (self.settings.editor_font_size * self.settings.editor_line_height.clamp(1.1, 2.5)).round().max(14.0)
     }
 
-    pub fn editor_visible_rows(&self) -> usize {
-        let bottom_h = if self.docks.bottom_visible {
-            if self.terminal_maximized {
-                (self.last_viewport_h - 140.0).max(160.0)
-            } else {
-                self.docks.bottom_height
-            }
-        } else {
-            0.0
-        };
-        let overhead = 38.0 + 34.0 + 28.0 + bottom_h;
-        let avail_h = (self.last_viewport_h - overhead).max(120.0);
-        ((avail_h / self.editor_line_height_px()).floor() as usize).max(4)
+    pub fn editor_visible_rows(&self) -> usize { self.pane_rows(self.split_focused_right) }
+
+    fn pane_rows(&self, right: bool) -> usize {
+        let pane_h = self.editor_bounds[right as usize].get().map(|b| f32::from(b.size.height))
+            .unwrap_or_else(|| self.last_viewport_h - 130.0 - if self.docks.bottom_visible { self.docks.bottom_height } else { 0.0 });
+        let header = if self.settings.sticky_scroll_enabled { 22.0 } else { 0.0 };
+        ((pane_h - header).max(1.0) / self.editor_line_height_px()).floor().max(1.0) as usize
     }
 
     pub fn editor_find_next(&mut self, forward: bool) -> (usize, usize) {
@@ -9490,8 +10101,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let (r, c) = hits[chosen_idx];
         let b = ed.buffer.point_to_byte(editor_core::Point { row: r, column: c });
         ed.selections = vec![Selection::caret(b)];
-        let line_h = (self.settings.editor_font_size * self.settings.editor_line_height.clamp(1.1, 2.5)).round();
-        ed.viewport.scroll_offset_y = r.saturating_sub(4) as f32 * line_h;
+        self.scroll_editor_to_row(r.saturating_sub(4));
         self.sync_status_from_active_tab();
         (chosen_idx + 1, hits.len())
     }
@@ -9526,6 +10136,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return;
         }
 
+        if self.pending_debug.is_some() {
+            self.terminal_lines.push("A debug task is running. Stop it before starting another command.".into());
+            return;
+        }
         // Kill any previous streaming command before launching a new one
         if self.active_lsp_command.is_some() {
             self.active_lsp_command = None;
@@ -9546,8 +10160,32 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         } else {
             self.terminal_shell_profile.clone()
         };
+        let mut command = match profile.as_str() {
+            "cmd" => {
+                let mut c = hidden_command("cmd.exe");
+                c.args(["/C", &trimmed]);
+                c
+            }
+            "git-bash" => {
+                let mut c = hidden_command("bash");
+                c.args(["-lc", &trimmed]);
+                c
+            }
+            "wsl" => {
+                let mut c = hidden_command("wsl.exe");
+                c.args(["-e", "sh", "-lc", &trimmed]);
+                c
+            }
+            _ => hidden_shell_command(&trimmed),
+        };
+        command.current_dir(&cwd);
+        self.stream_prepared_command(command);
+    }
+
+    fn stream_prepared_command(&mut self, mut command: Command) {
+        self.terminal_running_pid = Default::default();
         let pid_arc = self.terminal_running_pid.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<TerminalStreamEvent>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TerminalStreamEvent>(1024);
         self.terminal_stream_rx = Some(rx);
         self.terminal_cmd_running = true;
         if !self.mascot_agent_running {
@@ -9557,29 +10195,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             use std::process::Stdio;
-            let mut command = match profile.as_str() {
-                "cmd" => {
-                    let mut c = hidden_command("cmd.exe");
-                    c.args(["/C", &trimmed]);
-                    c
-                }
-                "git-bash" => {
-                    let mut c = hidden_command("bash");
-                    c.args(["-lc", &trimmed]);
-                    c
-                }
-                "wsl" => {
-                    let mut c = hidden_command("wsl.exe");
-                    c.args(["-e", "sh", "-lc", &trimmed]);
-                    c
-                }
-                _ => hidden_shell_command(&trimmed),
-            };
-            command
-                .current_dir(&cwd)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
             match command.spawn() {
                 Ok(mut child) => {
                     pid_arc.store(child.id(), std::sync::atomic::Ordering::Relaxed);
@@ -9615,125 +10231,64 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         });
     }
 
-    pub fn git_stage_file(&mut self, rel: &str) {
-        match hidden_command("git")
-            .args(["add", "--", rel])
-            .current_dir(&self.project_path)
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                self.refresh_git_state();
-                self.output_channels.push("Git", format!("Staged {rel}"));
+    fn dispatch_git_action(&mut self, action: GitChange, target: String) {
+        if self.committing || self.git_action.is_some() {
+            if !self.committing && action.index_only() && self.git_action_queue.len() < 256 {
+                self.git_action_queue.push_back((action, target));
+            } else {
+                self.settings_status_toast = "Wait for the current Git operation to finish.".into();
             }
-            Ok(output) => self.output_channels.push("Git", format!("Stage failed for {rel}: {}", String::from_utf8_lossy(&output.stderr).trim())),
-            Err(error) => self.output_channels.push("Git", format!("Stage failed for {rel}: {error}")),
+            return;
         }
+        let root = PathBuf::from(&self.project_path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.git_action = Some(rx);
+        std::thread::spawn(move || {
+            let result = action.apply(&root, &target).unwrap_or_else(|err| format!("Git {action:?} failed: {err}"));
+            let _ = tx.send((root, result));
+        });
     }
 
-    pub fn git_unstage_file(&mut self, rel: &str) {
-        match hidden_command("git")
-            .args(["restore", "--staged", "--", rel])
-            .current_dir(&self.project_path)
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                self.refresh_git_state();
-                self.output_channels.push("Git", format!("Unstaged {rel}"));
+    fn poll_git_action(&mut self) -> bool {
+        let Some(rx) = &self.git_action else { return false };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            result => result,
+        };
+        self.git_action = None;
+        match result {
+            Ok((root, message)) => {
+                self.output_channels.push("Git", format!("{}: {message}", root.display()));
+                if root == Path::new(&self.project_path) {
+                    self.ai_done_toast = Some((message, std::time::Instant::now()));
+                }
             }
-            Ok(output) => self.output_channels.push("Git", format!("Unstage failed for {rel}: {}", String::from_utf8_lossy(&output.stderr).trim())),
-            Err(error) => self.output_channels.push("Git", format!("Unstage failed for {rel}: {error}")),
+            Err(_) => self.settings_status_toast = "Git worker stopped unexpectedly".into(),
         }
+        if let Some((action, target)) = self.git_action_queue.pop_front() {
+            self.dispatch_git_action(action, target);
+        } else { self.refresh_git_state(); }
+        true
     }
 
-    pub fn git_unstage_all(&mut self) {
-        match hidden_command("git")
-            .args(["restore", "--staged", "--", "."])
-            .current_dir(&self.project_path)
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                self.refresh_git_state();
-                self.output_channels.push("Git", "Unstaged workspace changes");
-            }
-            Ok(output) => self.output_channels.push("Git", format!("Unstage failed: {}", String::from_utf8_lossy(&output.stderr).trim())),
-            Err(error) => self.output_channels.push("Git", format!("Unstage failed: {error}")),
-        }
-    }
+    pub fn git_stage_file(&mut self, rel: &str) { self.dispatch_git_action(GitChange::Stage, rel.into()); }
+    pub fn git_unstage_file(&mut self, rel: &str) { self.dispatch_git_action(GitChange::Unstage, rel.into()); }
+    pub fn git_unstage_all(&mut self) { self.dispatch_git_action(GitChange::UnstageAll, ".".into()); }
 
     pub fn git_discard_file(&mut self, rel: &str) {
-        if self.git_discard_pending.as_deref() != Some(rel) {
-            return;
-        }
+        if self.git_discard_pending.as_deref() != Some(rel) { return; }
         self.git_discard_pending = None;
-        let path = Path::new(rel);
-        if path.is_absolute() || path.components().any(|component| !matches!(component, std::path::Component::Normal(_))) {
-            self.output_channels.push("Git", format!("Invalid path: {rel}"));
-            return;
-        }
-        let Some(entry) = self.git_changes.iter().find(|entry| entry.path == rel && entry.working.is_some()) else {
-            self.output_channels.push("Git", format!("Change no longer exists: {rel}"));
-            return;
-        };
-        let root = PathBuf::from(&self.project_path);
-        let result = if entry.working == Some(git_ui::GitFileStatus::Untracked) {
-            let target = root.join(path);
-            if target.is_file() || target.is_symlink() {
-                std::fs::remove_file(target).map_err(|e| e.to_string())
-            } else {
-                Err("Only untracked files can be discarded individually".to_string())
-            }
-        } else {
-            hidden_command("git")
-                .args(["restore", "--worktree", "--", rel])
-                .current_dir(&root)
-                .output()
-                .map_err(|e| e.to_string())
-                .and_then(|output| if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) })
-        };
-        match result {
-            Ok(()) => {
-                self.refresh_git_state();
-                self.output_channels.push("Git", format!("Discarded changes in {rel}"));
-            }
-            Err(error) => self.output_channels.push("Git", format!("Discard failed for {rel}: {error}")),
-        }
+        let Some(entry) = self.git_changes.iter().find(|e| e.path == rel && e.working.is_some()) else { return };
+        let action = if entry.working == Some(git_ui::GitFileStatus::Untracked) { GitChange::RemoveUntracked } else { GitChange::Restore };
+        self.dispatch_git_action(action, rel.into());
     }
 
     pub fn git_checkout_branch_action(&mut self, branch: &str) {
-        let root = PathBuf::from(&self.project_path);
-        match git_ui::git_checkout_branch(&root, branch) {
-            Ok(msg) => {
-                self.refresh_git_state();
-                self.output_channels.push("Nakroth", msg.clone());
-                self.ai_done_toast = Some((msg, std::time::Instant::now()));
-            }
-            Err(e) => {
-                let msg = format!("Git checkout `{branch}` failed: {e}");
-                self.output_channels.push("Nakroth", msg.clone());
-                self.ai_done_toast = Some((msg, std::time::Instant::now()));
-            }
-        }
+        self.dispatch_git_action(GitChange::Checkout, branch.into());
     }
 
     pub fn git_stash_action(&mut self, pop: bool) {
-        let root = PathBuf::from(&self.project_path);
-        let res = if pop {
-            git_ui::git_stash_pop(&root)
-        } else {
-            git_ui::git_stash_push(&root, "nakroth-stash")
-        };
-        match res {
-            Ok(msg) => {
-                self.refresh_git_state();
-                self.output_channels.push("Nakroth", msg.clone());
-                self.ai_done_toast = Some((msg, std::time::Instant::now()));
-            }
-            Err(e) => {
-                let msg = format!("Git stash failed: {e}");
-                self.output_channels.push("Nakroth", msg.clone());
-                self.ai_done_toast = Some((msg, std::time::Instant::now()));
-            }
-        }
+        self.dispatch_git_action(if pop { GitChange::Pop } else { GitChange::Stash }, String::new());
     }
 
     pub fn git_pull_or_push_async(&mut self, op: &'static str, cx: &mut Context<Self>) {
@@ -9812,76 +10367,53 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
-    pub fn git_commit_async(&mut self, _cx: &mut Context<Self>) {
-        let msg = self.git_commit_draft.trim().to_string();
-        if msg.is_empty() {
-            return;
-        }
-        match git_ui::git_has_staged_changes_outside_workspace(std::path::Path::new(&self.project_path)) {
-            Ok(false) => {}
-            Ok(true) => {
-                self.output_channels.push("Git", "Commit stopped: the parent repository has staged changes outside this workspace. Commit or unstage them first.");
-                return;
-            }
-            Err(error) => {
-                self.output_channels.push("Git", format!("Commit stopped: cannot inspect staged files: {error}"));
-                return;
-            }
-        }
-        self.git_commit_draft.clear();
-        let has_staged = self.git_changes.iter().any(|g| g.staged.is_some());
-        let cwd = self.project_path.clone();
-        self.docks.bottom_visible = true;
-        self.docks.active_bottom_tab = panels::BottomPanelTab::Terminal;
-        self.terminal_lines.push(format!("$ git commit -m \"{msg}\""));
-
-        let (tx, rx) = std::sync::mpsc::channel::<TerminalStreamEvent>();
-        self.terminal_stream_rx = Some(rx);
-        self.terminal_cmd_running = true;
-        if !self.mascot_agent_running {
-            self.mascot_animator.set_state(AgentActivityState::Typing);
-        }
-
-        // Execute `git` directly via argv (immune to cmd.exe `;` failure and PowerShell/bash injection).
-        std::thread::spawn(move || {
-            if !has_staged {
-                match hidden_command("git").args(["add", "-A", "--", "."]).current_dir(&cwd).output() {
-                    Ok(o) if !o.status.success() => {
-                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        if !err.is_empty() {
-                            let _ = tx.send(TerminalStreamEvent::Line(err));
-                        }
-                        let _ = tx.send(TerminalStreamEvent::Finished(o.status.code().unwrap_or(-1)));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(TerminalStreamEvent::Line(format!("git add failed: {e}")));
-                        let _ = tx.send(TerminalStreamEvent::Finished(-1));
-                        return;
-                    }
-                    _ => {}
+    pub fn git_commit_async(&mut self, cx: &mut Context<Self>) {
+        let draft = self.git_commit_draft.clone();
+        if self.committing || draft.trim().is_empty() { return; }
+        if self.git_action.is_some() { self.settings_status_toast = "Wait for staging to finish before committing.".into(); return; }
+        self.committing = true;
+        let root = self.project_path.clone();
+        let cwd = PathBuf::from(&root);
+        let msg = draft.trim().to_string();
+        let expected_staged = self.git_changes.iter().any(|entry| entry.staged.is_some());
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                if git_ui::git_has_staged_changes_outside_workspace(&cwd)? {
+                    anyhow::bail!("Staged changes outside this workspace. Review the parent repository first.");
                 }
-            }
-            match hidden_command("git")
-                .args(["commit", "-m", &msg])
-                .current_dir(&cwd)
-                .output()
-            {
-                Ok(out) => {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let _ = tx.send(TerminalStreamEvent::Line(line.to_string()));
-                    }
-                    for line in String::from_utf8_lossy(&out.stderr).lines() {
-                        let _ = tx.send(TerminalStreamEvent::Line(line.to_string()));
-                    }
-                    let _ = tx.send(TerminalStreamEvent::Finished(out.status.code().unwrap_or(-1)));
+                let staged = git_status_porcelain(&cwd)?.iter().any(|entry| entry.staged.is_some());
+                if staged != expected_staged {
+                    anyhow::bail!("The staged selection changed. Review Source Control and try again.");
                 }
-                Err(e) => {
-                    let _ = tx.send(TerminalStreamEvent::Line(format!("git commit failed: {e}")));
-                    let _ = tx.send(TerminalStreamEvent::Finished(-1));
+                if !staged {
+                    let add = hidden_command("git").args(["add", "-A", "--", "."]).current_dir(&cwd).output()?;
+                    if !add.status.success() { anyhow::bail!("{}", String::from_utf8_lossy(&add.stderr).trim()); }
                 }
-            }
-        });
+                let out = hidden_command("git").args(["commit", "-m", &msg]).current_dir(&cwd).output()?;
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                if !out.status.success() { anyhow::bail!("{}", text.trim()); }
+                Ok::<_, anyhow::Error>(text)
+            }).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.committing = false;
+                let message = match result {
+                    Ok(text) => {
+                        let (history, inactive) = ws.git_inputs.entry(root.clone()).or_default();
+                        history.committed(draft.trim());
+                        let current = if ws.project_path == root { &mut ws.git_commit_draft } else { inactive };
+                        if *current == draft { current.clear(); }
+                        format!("Commit succeeded. {}", text.trim())
+                    }
+                    Err(error) => format!("Commit failed. {error}"),
+                };
+                ws.output_channels.push("Git", message.clone());
+                if ws.project_path == root {
+                    ws.settings_status_toast = message.lines().next().unwrap_or_default().to_string();
+                    ws.refresh_git_state();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn is_settings_tab_active(&self) -> bool {
@@ -10075,18 +10607,52 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn refresh_git_state(&mut self) {
+        if self.git_refresh.is_some() {
+            self.git_refresh_pending = true;
+            return;
+        }
         let root = PathBuf::from(&self.project_path);
-        self.git_branch = detect_git_branch(&root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.git_refresh = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(GitSnapshot {
+                branch: detect_git_branch(&root),
+                changes: git_status_porcelain(&root).unwrap_or_default(),
+                worktrees: list_git_worktrees(&root).unwrap_or_default(),
+                history: load_commit_graph(&root, 24).unwrap_or_default(),
+                branches: git_ui::git_list_branches(&root),
+                ram_mb: sample_current_ram_mb(),
+                root,
+            });
+        });
+    }
+
+    fn poll_git_refresh(&mut self) -> bool {
+        let Some(rx) = &self.git_refresh else { return false };
+        let snapshot = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            result => result.ok(),
+        };
+        self.git_refresh = None;
+        if std::mem::take(&mut self.git_refresh_pending) { self.refresh_git_state(); }
+        let Some(git) = snapshot.filter(|git| git.root == Path::new(&self.project_path)) else { return false };
+        self.git_branch = git.branch;
         if !self.git_branch.is_empty() {
-            self.fleet.integration_branch = self.git_branch.clone();
+            self.fleet.integration_branch.clone_from(&self.git_branch);
+            for task in &mut self.fleet.tasks {
+                if task.worktree_path == git.root && task.branch_name.is_empty() {
+                    task.branch_name.clone_from(&self.git_branch);
+                }
+            }
         }
         self.status.git_branch = self.git_branch.clone();
-        self.git_changes = git_status_porcelain(&root).unwrap_or_default();
+        self.git_changes = git.changes;
         self.status.dirty_count = self.git_changes.len();
-        self.git_worktrees = list_git_worktrees(&root).unwrap_or_default();
-        self.git_history_commits = load_commit_graph(&root, 24).unwrap_or_default();
-        self.git_branches = git_ui::git_list_branches(&root);
-        self.status.ram_label = format!("RAM: {} MB", sample_current_ram_mb());
+        self.git_worktrees = git.worktrees;
+        self.git_history_commits = git.history;
+        self.git_branches = git.branches;
+        if self.standalone_page != StandalonePage::Ram { self.status.ram_label = ram_label(git.ram_mb); }
+        true
     }
 
     pub fn load_fleet_change_diff(&mut self, rel: &str) {
@@ -10186,6 +10752,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn refresh_tests_and_tasks(&mut self) {
         let root = PathBuf::from(&self.project_path);
         self.workspace_tasks = auto_detect_workspace_tasks(&root);
+        self.reload_debug_launches();
         self.discovered_tests = discover_rust_tests_in_crates(&root.join("crates"));
     }
 
@@ -10205,14 +10772,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn sync_status_from_active_tab(&mut self) {
-        self.status.ram_label = format!("RAM: {} MB", sample_current_ram_mb());
         if let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) {
             let lang = LanguageId::from_path(&tab.path);
             self.status.language = format!("{lang:?}");
             if let OpenDocumentKind::Code(ev) = &tab.kind {
                 let pt = ev.active_point();
                 self.status.cursor_line = pt.row + 1;
-                self.status.cursor_col = pt.column + 1;
+                self.status.cursor_col = ev.buffer.rope.byte_to_char(ev.buffer.rope.line_to_byte(pt.row) + pt.column)
+                    - ev.buffer.rope.line_to_char(pt.row) + 1;
+                self.status.encoding = if ev.buffer.encoding == editor_core::encoding::FileEncoding::Utf8 && ev.buffer.has_bom {
+                    "UTF-8 with BOM".to_owned()
+                } else { ev.buffer.encoding.label().to_owned() };
             }
         }
     }
@@ -10340,7 +10910,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         ) {
             self.ensure_lsp_started_for_path(&path);
         }
-        if let Some(host) = &self.node_ext_host {
+        if self.node_ext_host.is_none() {
+            self.ensure_document_host(&path);
+        } else if let Some(host) = &self.node_ext_host {
             if let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) {
                 if let OpenDocumentKind::Code(ed) = &tab.kind {
                     let lang_id = self
@@ -10356,8 +10928,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     fn load_code_or_hex(&mut self, path: &Path) -> OpenDocumentKind {
-        let bytes = std::fs::read(path).unwrap_or_default();
-        let is_binary = bytes.iter().take(4096).any(|&b| b == 0);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.settings_status_toast = format!("Could not read {}: {error}", path.display());
+                return OpenDocumentKind::HexBinary { format_label: self.settings_status_toast.clone(), rows: Vec::new() };
+            }
+        };
+        let utf16 = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
+        let is_binary = !utf16 && bytes.iter().take(4096).any(|&b| b == 0);
         if is_binary {
             let fmt = detect_binary_format(&bytes);
             let rows = read_hex_window(path, 0, 64).unwrap_or_default();
@@ -10366,10 +10945,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 rows,
             }
         } else {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
             let id = self.next_buffer_id;
             self.next_buffer_id += 1;
-            let buf = TextBuffer::from_str(BufferId(id), &text);
+            let buf = TextBuffer::from_file_bytes(BufferId(id), path, &bytes);
             OpenDocumentKind::Code(EditorViewState::new(buf))
         }
     }
@@ -10465,8 +11043,60 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn close_tab_at(&mut self, idx: usize) {
+        if self.open_tabs.get(idx).is_some_and(|tab| tab.is_dirty) {
+            self.request_tab_close(vec![idx]);
+        } else {
+            self.remove_closed_tab(idx);
+        }
+    }
+
+    fn request_tab_close(&mut self, indices: Vec<usize>) {
+        if indices.iter().any(|&i| self.open_tabs[i].is_dirty) {
+            self.pending_tab_close = indices.into_iter().map(|i| (i, self.open_tabs[i].path.clone())).collect();
+        } else {
+            for index in indices { self.remove_closed_tab(index); }
+        }
+    }
+
+    fn finish_tab_close(&mut self, save: bool) {
+        let targets = std::mem::take(&mut self.pending_tab_close);
+        if !close_targets_match(&self.open_tabs, &targets) { return; }
+        if save {
+            let active = self.active_tab_idx;
+            for &(index, _) in &targets {
+                if self.open_tabs[index].is_dirty {
+                    self.active_tab_idx = Some(index);
+                    self.save_active_tab();
+                    if self.open_tabs[index].is_dirty {
+                        self.sync_status_from_active_tab();
+                        return;
+                    }
+                }
+            }
+            self.active_tab_idx = active;
+        }
+        for (index, path) in targets {
+            if matches!(self.open_tabs[index].kind, OpenDocumentKind::Code(_)) {
+                session_ipc::clear_hot_exit_buffer(&path);
+            }
+            self.remove_closed_tab(index);
+        }
+    }
+
+    fn remove_closed_tab(&mut self, idx: usize) {
         if idx >= self.open_tabs.len() {
             return;
+        }
+        if let Some(host) = &self.node_ext_host {
+            if matches!(self.open_tabs[idx].kind, OpenDocumentKind::Code(_)) {
+                host.notify_close_document(&self.open_tabs[idx].path);
+            }
+        }
+        if let OpenDocumentKind::ExtensionWebview { panel_id, .. } = &self.open_tabs[idx].kind {
+            if let Some(host) = &self.node_ext_host { host.close_webview(panel_id); }
+            self.webview_servers.retain(|s| s.panel_id != *panel_id);
+            #[cfg(windows)]
+            self.embedded_panels.remove(panel_id);
         }
         self.open_tabs.remove(idx);
         self.active_tab_idx = match self.active_tab_idx {
@@ -10495,9 +11125,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let Some(idx) = self.active_tab_idx else {
             return;
         };
+        self.save_tab_at(idx, true);
+    }
+
+    fn save_tab_at(&mut self, idx: usize, format: bool) {
         let trim_ws = self.settings.trim_trailing_whitespace;
-        let fmt_save = self.settings.format_on_save;
-        let save_with_bom = self.status.encoding.eq_ignore_ascii_case("UTF-8 with BOM");
+        let fmt_save = format && self.settings.format_on_save;
         let Some(tab) = self.open_tabs.get_mut(idx) else {
             return;
         };
@@ -10519,39 +11152,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
         if let OpenDocumentKind::Code(ev) = &mut tab.kind {
             let p = tab.path.clone();
-            if trim_ws {
-                let mut lines: Vec<String> = (0..ev.buffer.len_lines())
-                    .map(|r| ev.buffer.line_text(r).trim_end().to_string())
-                    .collect();
-                while lines.len() > 1 && lines.last().map(|l| l.is_empty()).unwrap_or(false) {
-                    lines.pop();
-                }
-                let cleaned = lines.join("\n") + "\n";
-                let len = ev.buffer.len_bytes();
-                let before = ev.selections.clone();
-                let _ = ev.buffer.apply_edits(
-                    vec![TextEdit {
-                        range: 0..len,
-                        new_text: cleaned,
-                    }],
-                    before.clone(),
-                    before,
-                    false,
-                );
-                for sel in &mut ev.selections {
-                    sel.anchor = ev.buffer.clamp_char_boundary(sel.anchor);
-                    sel.head = ev.buffer.clamp_char_boundary(sel.head);
-                }
+            ev.auto_save_since = None;
+            ev.pending_format = None;
+            if trim_ws && trim_line_ends(&mut ev.buffer, &mut ev.selections) {
+                tab.is_dirty = true;
+                ev.pending_change_since = Some(std::time::Instant::now());
             }
-            let write_ok = if save_with_bom {
-                let text = ev.buffer.slice_bytes(0..ev.buffer.len_bytes());
-                let mut bytes = vec![0xEFu8, 0xBBu8, 0xBFu8];
-                bytes.extend_from_slice(text.trim_start_matches('\u{FEFF}').as_bytes());
-                std::fs::write(&p, bytes).is_ok()
-            } else {
-                ev.buffer.save_to_path(&p).is_ok()
-            };
-            if write_ok {
+            if let Err(err) = ev.buffer.save_to_path(&p) {
+                self.settings_status_toast = format!("Save failed for {}: {err}", p.display());
+                self.output_channels.push("Nakroth", self.settings_status_toast.clone());
+                return;
+            }
+            {
                 tab.is_dirty = false;
                 if let Some(srv) = &self.live_server {
                     srv.notify_reload();
@@ -10566,7 +11178,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     }
                     if let Ok(o) = cmd.output() {
                         if o.status.success() {
-                            if let Ok(reloaded) = std::fs::read_to_string(&p) {
+                            if let Ok(bytes) = std::fs::read(&p) {
+                                let reloaded = editor_core::encoding::decode_bytes(&bytes).text;
                                 let len = ev.buffer.len_bytes();
                                 let before = ev.selections.clone();
                                 let _ = ev.buffer.apply_edits(
@@ -10610,9 +11223,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     }
                 }
                 if let Some(host) = &self.node_ext_host {
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+                    let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+                    let snapshot = ev.buffer.rope.clone();
+                    host.queue_document_change(&p, lang, move || snapshot.to_string());
                     host.notify_save_document(&p);
                     if fmt_save && p.extension().and_then(|e| e.to_str()) != Some("rs") {
-                        host.format_document(&p, self.settings.tab_size);
+                        self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+                        ev.pending_format = Some((self.ext_completion_req_seq, ev.buffer.version));
+                        host.format_document(&p, self.settings.tab_size, self.ext_completion_req_seq);
                     }
                 }
             }
@@ -10624,36 +11243,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.move_editor_cursor_to_point(row, 0);
     }
 
-    pub fn estimate_editor_col_from_x(&self, row: usize, mouse_x: f32) -> usize {
-        let rail_w = 50.0_f32;
-        let left_w = if self.docks.left_visible {
-            self.docks.left_width
-        } else {
-            0.0
-        };
-        let gutter_w = if self.settings.line_numbers { 52.0 } else { 2.0 };
-        let code_origin_x = rail_w + left_w + gutter_w + 10.0;
-        let char_w = (self.settings.editor_font_size * 0.60).max(5.5);
-        let Some(idx) = self.active_tab_idx else {
-            return 0;
-        };
-        let Some(OpenTab {
-            kind: OpenDocumentKind::Code(ev),
-            ..
-        }) = self.open_tabs.get(idx)
-        else {
-            return 0;
-        };
-        let line = ev.buffer.line_text(row.min(ev.buffer.len_lines().saturating_sub(1)));
-        let rel_chars = ((mouse_x - code_origin_x + ev.viewport.scroll_offset_x).max(0.0) / char_w).round() as usize;
-        let mut byte_col = 0usize;
-        for (i, ch) in line.chars().enumerate() {
-            if i >= rel_chars {
-                break;
-            }
-            byte_col += ch.len_utf8();
-        }
-        byte_col.min(line.len())
+    fn editor_hit(&self, tab: usize, right: bool, visual: usize, mouse_x: f32) -> usize {
+        let Some(OpenTab {kind: OpenDocumentKind::Code(ed), ..}) = self.open_tabs.get(tab) else { return 0 };
+        let (layout,_) = self.editor_layout(ed,right);
+        let viewport = if right && self.primary_tab_idx == self.split_tab_idx { &self.split_viewport } else { &ed.viewport };
+        let origin = self.editor_bounds[right as usize].get().map_or(0.0, |b| f32::from(b.origin.x));
+        let gutter = if self.settings.line_numbers {56.0} else {2.0};
+        let scroll = if layout.cols==0 {viewport.scroll_offset_x} else {0.0};
+        let cell = ((mouse_x - origin - gutter - 10.0 + scroll) / self.editor_cell_width()).round().max(0.0) as usize;
+        layout.hit(&ed.buffer,visual,cell).column
     }
 
     pub fn move_editor_cursor_to_point(&mut self, row: usize, col: usize) {
@@ -10791,6 +11389,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             ) {
                 ev.selections = after;
                 tab.is_dirty = true;
+                ev.schedule_save();
             }
         }
         Some(text)
@@ -10807,11 +11406,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let sel = ev.selections.first().copied().unwrap_or(Selection::caret(0));
             let range = sel.range();
             let before = ev.selections.clone();
+            let text = text.replace("\r\n", "\n");
             let after = vec![Selection::caret(range.start + text.len())];
             if ev.buffer.apply_edits(
                 vec![TextEdit {
                     range,
-                    new_text: text.to_string(),
+                    new_text: text,
                 }],
                 before,
                 after.clone(),
@@ -10819,7 +11419,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             ) {
                 ev.selections = after;
                 tab.is_dirty = true;
-                self.last_editor_edit_at = Some(std::time::Instant::now());
+                ev.schedule_save();
             }
         }
     }
@@ -10866,6 +11466,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             ) {
                 ev.selections = after;
                 tab.is_dirty = true;
+                ev.schedule_save();
             }
         }
     }
@@ -10918,21 +11519,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if keep_idx >= self.open_tabs.len() {
             return;
         }
-        let keep = self.open_tabs.remove(keep_idx);
-        self.open_tabs.clear();
-        self.open_tabs.push(keep);
-        self.active_tab_idx = Some(0);
+        self.request_tab_close((0..self.open_tabs.len()).rev().filter(|&index| index != keep_idx).collect());
     }
 
     pub fn close_tabs_to_right(&mut self, keep_idx: usize) {
-        if keep_idx + 1 < self.open_tabs.len() {
-            self.open_tabs.truncate(keep_idx + 1);
-            if let Some(a) = self.active_tab_idx {
-                if a >= self.open_tabs.len() {
-                    self.active_tab_idx = Some(self.open_tabs.len().saturating_sub(1));
-                }
-            }
-        }
+        self.request_tab_close((keep_idx.saturating_add(1)..self.open_tabs.len()).rev().collect());
     }
 
     pub fn reveal_path_in_os_explorer(&self, path: &Path) {
@@ -11492,12 +12083,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn toggle_zen_mode(&mut self) {
         self.zen_mode = !self.zen_mode;
         if self.zen_mode {
+            self.pre_zen_docks = Some(self.docks.clone());
             self.docks.left_visible = false;
             self.docks.right_visible = false;
             self.docks.bottom_visible = false;
-        } else {
-            self.docks.left_visible = true;
-            self.docks.right_visible = true;
+        } else if let Some(previous) = self.pre_zen_docks.take() {
+            self.docks = previous;
         }
     }
 
@@ -11532,7 +12123,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
             SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
-        self.status.ram_label = format!("RAM: {} MB", sample_current_ram_mb());
+        self.status.ram_label = ram_label(sample_current_ram_mb());
     }
 
     pub fn launch_real_fleet_worker(&mut self, task_id: String, prompt: String) {
@@ -11581,6 +12172,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn start_interactive_pty_shell(&mut self, profile: &str, initial_cmd: Option<&str>) {
+        self.clear_terminal_overlays();
         if let Some(mut old) = self.interactive_pty.take() {
             old.close();
         }
@@ -11589,7 +12181,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.input_target = InputTarget::TerminalInput;
         let (cols, rows) = self.compute_terminal_grid_size();
         let scrollback = self.settings.terminal_scrollback;
-        match pty_terminal::InteractivePtySession::spawn_with_scrollback(
+        match pty_terminal::InteractivePtySession::spawn_configured(
+            &self.terminal_env, &self.project_path,
             profile,
             &self.project_path,
             cols,
@@ -11649,7 +12242,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return;
         }
         if let Some(pty) = self.interactive_pty.as_mut() {
-            let _ = pty.write_input("/model\r");
+            if let Err(error) = pty.write_input("/model\r") { self.settings_status_toast = format!("Terminal input failed: {error}"); }
         }
         self.terminal_split_focused = false;
         self.input_target = InputTarget::TerminalInput;
@@ -11672,6 +12265,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn kill_or_restart_active_terminal(&mut self) {
+        self.clear_terminal_overlays();
         if self.terminal_split_open && self.terminal_split_focused {
             if let Some(mut sp) = self.split_interactive_pty.take() {
                 sp.close();
@@ -11702,7 +12296,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn compute_terminal_grid_size(&self) -> (u16, u16) {
         let left_w = if self.docks.left_visible {
-            self.docks.left_width + 4.0
+            self.docks.left_width + 6.0
         } else {
             0.0
         };
@@ -11744,7 +12338,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let prof = self.terminal_shell_profile.clone();
             let (cols, rows) = self.compute_terminal_grid_size();
             let scrollback = self.settings.terminal_scrollback;
-            match pty_terminal::InteractivePtySession::spawn_with_scrollback(
+            match pty_terminal::InteractivePtySession::spawn_configured(
+                &self.terminal_env, &self.project_path,
                 &prof,
                 &self.project_path,
                 cols,
@@ -11770,7 +12365,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let prof = self.terminal_shell_profile.clone();
             let (cols, rows) = self.compute_terminal_grid_size();
             let scrollback = self.settings.terminal_scrollback;
-            match pty_terminal::InteractivePtySession::spawn_with_scrollback(
+            match pty_terminal::InteractivePtySession::spawn_configured(
+                &self.terminal_env, &self.project_path,
                 &prof,
                 &self.project_path,
                 cols,
@@ -11792,6 +12388,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn add_terminal_tab(&mut self, profile: &str) {
+        self.clear_terminal_overlays();
         if let Some(cur) = self.terminal_tabs.get_mut(self.active_terminal_tab_idx) {
             cur.pty = self.interactive_pty.take();
         }
@@ -11799,7 +12396,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let short_prof = profile.split_whitespace().next().unwrap_or("Shell");
         let (cols, rows) = self.compute_terminal_grid_size();
         let scrollback = self.settings.terminal_scrollback;
-        let spawned = pty_terminal::InteractivePtySession::spawn_with_scrollback(
+        let spawned = pty_terminal::InteractivePtySession::spawn_configured(
+            &self.terminal_env, &self.project_path,
             profile,
             &self.project_path,
             cols,
@@ -11821,6 +12419,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn switch_terminal_tab(&mut self, target_idx: usize) {
+        self.clear_terminal_overlays();
         if target_idx >= self.terminal_tabs.len() || target_idx == self.active_terminal_tab_idx {
             self.input_target = InputTarget::TerminalInput;
             self.terminal_split_focused = false;
@@ -11839,6 +12438,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn close_terminal_tab(&mut self, idx: usize) {
+        self.clear_terminal_overlays();
         if self.terminal_tabs.len() <= 1 || idx >= self.terminal_tabs.len() {
             return;
         }
@@ -12325,7 +12925,60 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
     }
 
+    fn current_completion(&self, id: &str, path: &str, line: usize, character: usize) -> bool {
+        let Some((seq, version)) = self.completion_request else { return false };
+        if id.rsplit_once('-').and_then(|(_, n)| n.parse::<u64>().ok()) != Some(seq) { return false; }
+        let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) else { return false };
+        let OpenDocumentKind::Code(ed) = &tab.kind else { return false };
+        let head = ed.selections.first().map_or(0, |s| s.head);
+        tab.path == Path::new(path) && ed.buffer.version == version
+            && ed.buffer.byte_to_utf16_col(head) == (line, character)
+    }
+
+    fn request_editor_provider(&mut self, kind: &'static str, mouse: Option<(usize, usize)>) -> Option<(usize, usize)> {
+        let tab = self.open_tabs.get(self.active_tab_idx?)?;
+        let OpenDocumentKind::Code(ed) = &tab.kind else { return None };
+        let caret = ed.selections.first()?.head;
+        let byte = if let Some((row, scalar)) = mouse {
+            let line = ed.buffer.rope.get_line(row)?;
+            let index = scalar.min(line.len_chars());
+            ed.buffer.rope.line_to_byte(row) + line.char_to_byte(index)
+        } else { caret };
+        let (row, column) = ed.buffer.byte_to_utf16_col(byte);
+        let path = tab.path.clone();
+        let version = ed.buffer.version;
+        self.ensure_document_host(&path);
+        if let Some(host) = &self.node_ext_host {
+            let ext = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_ascii_lowercase();
+            let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
+            let id = format!("{kind}-{}", self.ext_completion_req_seq);
+            let text = self.active_editor_text();
+            match kind {
+                "hov" => host.request_hover(&id, &path, lang, &text, row, column),
+                "sig" => host.request_signature_help(&id, &path, lang, &text, row, column),
+                "act" => host.request_code_actions(&id, &path, lang, &text, row, column),
+                "def" => host.request_definition(&id, &path, lang, &text, row, column),
+                "sym" => host.request_document_symbols(&id, &path, lang, &text),
+                _ => return None,
+            }
+            self.provider_requests.insert(kind, ProviderRequest { id, path, version, caret: mouse.is_none().then_some(caret) });
+        }
+        Some((row, column))
+    }
+
+    fn accept_editor_provider(&mut self, kind: &str, id: &str) -> bool {
+        let Some(request) = self.provider_requests.get(kind) else { return false };
+        if id != request.id { return false; }
+        let matches = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)).is_some_and(|tab| request.matches(id, tab));
+        self.provider_requests.remove(kind);
+        matches
+    }
+
     pub fn clear_editor_completions(&mut self) {
+        self.provider_requests.clear();
+        self.editor_hover_pending = None;
+        self.completion_request = None;
         self.lsp_popup_completions.clear();
         self.lsp_popup_selected = 0;
         self.lsp_hover_tooltip = None;
@@ -12336,111 +12989,102 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn trigger_editor_signature_help(&mut self) {
-        let Some((tab_path, ext, _, pt, full_text)) = self.active_editor_word_prefix() else {
-            return;
-        };
-        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
-            self.ensure_lazy_node_ext_host();
-        }
-        if let Some(host) = &self.node_ext_host {
-            let lang_id = self
-                .vsix_runtime
-                .language_for_ext(&ext)
-                .unwrap_or(ext.as_str());
-            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
-            let req_id = format!("sig-{}", self.ext_completion_req_seq);
-            host.request_signature_help(&req_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
-        }
+        self.request_editor_provider("sig", None);
     }
 
     pub fn trigger_editor_code_actions(&mut self) {
-        let Some((tab_path, ext, _, pt, full_text)) = self.active_editor_word_prefix() else {
-            return;
-        };
-        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
-            self.ensure_lazy_node_ext_host();
-        }
-        if let Some(host) = &self.node_ext_host {
-            let lang_id = self
-                .vsix_runtime
-                .language_for_ext(&ext)
-                .unwrap_or(ext.as_str());
-            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
-            let req_id = format!("act-{}", self.ext_completion_req_seq);
-            host.request_code_actions(&req_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
+        self.request_editor_provider("act", None);
+    }
+
+    fn apply_saved_format(&mut self, request: u64, edits: &[vsix_ext::node_host::HostTextEdit]) {
+        let Some(first) = edits.first() else { return };
+        if edits.iter().any(|e| e.path != first.path) || self.disk_conflict_prompt.is_some() { return; }
+        let path = Path::new(&first.path);
+        let Some(index) = self.open_tabs.iter().position(|tab| tab.path == path) else { return };
+        let tab = &mut self.open_tabs[index];
+        let OpenDocumentKind::Code(ed) = &mut tab.kind else { return };
+        if tab.is_dirty || !ed.accept_format(request) { return; }
+        let Some(saved) = ed.buffer.disk_mtime else { return };
+        if std::fs::metadata(path).and_then(|m| m.modified()).ok() != Some(saved) { return; }
+        if self.apply_extension_edits(edits) {
+            self.save_tab_at(index, false);
         }
     }
 
-    pub fn apply_editor_code_action(&mut self, action: &vsix_ext::node_host::HostCodeAction) {
-        for e in &action.edits {
-            let target_p = PathBuf::from(&e.path);
-            if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.path == target_p) {
-                if let OpenDocumentKind::Code(ev_state) = &mut tab.kind {
-                    let start_b = ev_state.buffer.point_to_byte(editor_core::Point {
-                        row: e.start_line.min(ev_state.buffer.len_lines().saturating_sub(1)),
-                        column: e.start_char,
-                    });
-                    let end_b = ev_state.buffer.point_to_byte(editor_core::Point {
-                        row: e.end_line.min(ev_state.buffer.len_lines().saturating_sub(1)),
-                        column: e.end_char,
-                    });
-                    let range = start_b.min(end_b)..start_b.max(end_b);
-                    let before = ev_state.selections.clone();
-                    if ev_state.buffer.apply_edits(
-                        vec![TextEdit {
-                            range,
-                            new_text: e.new_text.clone(),
-                        }],
-                        before.clone(),
-                        before,
-                        false,
-                    ) {
-                        tab.is_dirty = true;
+    fn apply_extension_edits(&mut self, edits: &[vsix_ext::node_host::HostTextEdit]) -> bool {
+        let mut groups = std::collections::BTreeMap::<usize, Vec<TextEdit>>::new();
+        let rejected = "Extension edit rejected: missing, read-only, or invalid document range";
+        for e in edits {
+            let Some((index, ed)) = self.open_tabs.iter().enumerate().find_map(|(index, tab)| {
+                if tab.path != Path::new(&e.path) { return None; }
+                match &tab.kind { OpenDocumentKind::Code(ed) => Some((index, ed)), _ => None }
+            }) else { self.settings_status_toast = rejected.into(); return false; };
+            let (Some(start), Some(end)) = (extension_byte(&ed.buffer, e.start_line, e.start_char),
+                extension_byte(&ed.buffer, e.end_line, e.end_char)) else {
+                self.settings_status_toast = rejected.into();
+                return false;
+            };
+            groups.entry(index).or_default().push(TextEdit { range: start..end, new_text: e.new_text.clone() });
+        }
+        let mut prepared = Vec::with_capacity(groups.len());
+        for (index, group) in groups {
+            let OpenDocumentKind::Code(ed) = &self.open_tabs[index].kind else { return false };
+            let snippet_start=if group.len()==1 {group.first().map(|edit|edit.range.start)} else {None};
+            let Some((changes, mut after)) = extension_transaction(&ed.buffer, &ed.selections, group) else {
+                self.settings_status_toast = rejected.into();
+                return false;
+            };
+            if let Some(start)=snippet_start {
+                if let Some([anchor,head])=edits.iter().find(|e|Path::new(&e.path)==self.open_tabs[index].path).and_then(|e|e.snippet_selection) {
+                    if changes[0].new_text.is_char_boundary(anchor) && changes[0].new_text.is_char_boundary(head) {
+                        after=vec![Selection{anchor:start+anchor,head:start+head,goal_column:None}];
                     }
                 }
             }
+            prepared.push((index, changes, after));
         }
-        if !action.command.trim().is_empty() {
-            self.execute_extension_command(&action.command);
+        let mut active_changed = false;
+        for (index, changes, after) in prepared {
+            let tab = &mut self.open_tabs[index];
+            let OpenDocumentKind::Code(ed) = &mut tab.kind else { return false };
+            if ed.buffer.apply_edits(changes, ed.selections.clone(), after.clone(), false) {
+                ed.selections = after;
+                tab.is_dirty = true;
+                ed.schedule_save();
+                active_changed |= self.active_tab_idx == Some(index);
+                if let Some(host) = &self.node_ext_host {
+                    let ext = tab.path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+                    let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+                    let snapshot = ed.buffer.rope.clone();
+                    host.queue_document_change(&tab.path, lang, move || snapshot.to_string());
+                }
+            }
+        }
+        if active_changed {
+            self.notify_lsp_active_tab_changed();
+            self.sync_status_from_active_tab();
+            self.clear_editor_completions();
+        }
+        true
+    }
+
+    pub fn apply_editor_code_action(&mut self, action: &vsix_ext::node_host::HostCodeAction) {
+        if self.apply_extension_edits(&action.edits) && !action.command.trim().is_empty() {
+            if action.arguments.is_empty() { self.execute_extension_command(&action.command); }
+            else if let Some(host)=&self.node_ext_host { host.execute_command_with_arguments(&action.command, &action.arguments); }
         }
         self.editor_code_actions.clear();
     }
 
     pub fn trigger_lsp_hover_at_pos(&mut self, row: usize, col: usize) {
-        let Some(idx) = self.active_tab_idx else { return; };
-        let Some((path, full_text)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
-            OpenDocumentKind::Code(ed) => Some((
-                t.path.clone(),
-                ed.buffer.slice_bytes(0..ed.buffer.len_bytes()),
-            )),
-            _ => None,
-        }) else {
-            return;
-        };
-        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
-            self.ensure_lazy_node_ext_host();
-        }
-        if let Some(host) = &self.node_ext_host {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let lang_id = self
-                .vsix_runtime
-                .language_for_ext(&ext)
-                .unwrap_or(ext.as_str());
-            self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
-            let req_id = format!("hov-{}", self.ext_completion_req_seq);
-            host.request_hover(&req_id, &path, lang_id, &full_text, row, col);
-        }
-        if let Some(lsp) = self.lsp_client.as_mut() {
-            let uri = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
-            let _ = lsp.request_hover(&uri, row as u32, col as u32);
+        let Some((row, col)) = self.request_editor_provider("hov", Some((row, col))) else { return };
+        if let Some(path) = self.active_open_path().cloned() {
+            if let Some(lsp) = self.lsp_client.as_mut() {
+                let _ = lsp.request_hover(&ide_runtime::path_to_file_uri(&path), row as u32, col as u32);
+            }
         }
     }
 
-    /// Polls automatic mouse hover dwell (380ms) and debounced AI FIM Ghost Text (450ms pause).
     pub fn poll_ai_fim_ghost_and_hover(&mut self) -> bool {
         let mut changed = false;
 
@@ -12456,9 +13100,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         // 2. Receive completed AI FIM Ghost Text from background thread
         if let Some(rx) = &self.ai_ghost_rx {
             match rx.try_recv() {
-                Ok((gen, suggestion)) => {
+                Ok((gen, path, point, suggestion)) => {
                     self.ai_ghost_rx = None;
                     if gen == self.ai_ghost_gen
+                        && self.active_editor_word_prefix().is_some_and(|(p, _, _, pt)| p == path && pt == point)
                         && self.input_target == InputTarget::Editor
                         && self.lsp_popup_completions.is_empty()
                         && !suggestion.is_empty()
@@ -12474,142 +13119,143 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
 
-        // 3. Debounced AI FIM Ghost Text dispatch (~450ms after typing pause when a BYOK connection exists)
-        if let Some(last_edit) = self.ai_ghost_last_edit {
-            if last_edit.elapsed().as_millis() >= 450 {
-                self.ai_ghost_last_edit = None;
-                if self.input_target == InputTarget::Editor
-                    && self.lsp_popup_completions.is_empty()
-                    && self.ai_ghost_rx.is_none()
-                    && !self.settings.saved_connections.is_empty()
-                {
-                    if let Some((tab_path, ext, _, pt, _)) = self.active_editor_word_prefix() {
-                        if let Some(OpenTab {
-                            kind: OpenDocumentKind::Code(ed),
-                            ..
-                        }) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i))
-                        {
-                            let line_txt = ed.buffer.line_text(pt.row);
-                            if line_txt.trim().len() >= 2 {
-                                let start_r = pt.row.saturating_sub(30);
-                                let end_r = (pt.row + 12).min(ed.buffer.len_lines());
-                                let mut prefix_ctx = String::new();
-                                for r in start_r..pt.row {
-                                    prefix_ctx.push_str(&ed.buffer.line_text(r));
-                                    prefix_ctx.push('\n');
-                                }
-                                let mut col_b = pt.column.min(line_txt.len());
-                                while col_b > 0 && !line_txt.is_char_boundary(col_b) {
-                                    col_b -= 1;
-                                }
-                                prefix_ctx.push_str(&line_txt[..col_b]);
-                                let mut suffix_ctx = line_txt[col_b..].to_string();
-                                for r in (pt.row + 1)..end_r {
-                                    suffix_ctx.push('\n');
-                                    suffix_ctx.push_str(&ed.buffer.line_text(r));
-                                }
-                                let conn = self.settings.saved_connections[0].clone();
-                                let api_key = self
-                                    .secret_box
-                                    .get(&conn.id)
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default();
-                                let mdl = conn
-                                    .fetched_models
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| "gpt-4o-mini".to_string());
-                                let fname = tab_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("file")
-                                    .to_string();
-                                let gen = self.ai_ghost_gen;
-                                let (tx, rx) = std::sync::mpsc::channel();
-                                self.ai_ghost_rx = Some(rx);
-                                std::thread::spawn(move || {
-                                    let base = conn.base_url.trim().trim_end_matches('/');
-                                    if base.is_empty() {
-                                        return;
-                                    }
-                                    let prompt = format!(
-                                        "You are an inline code autocomplete engine (Fill-in-the-Middle) for `{fname}` (.{ext}).\n\
-                                         Return ONLY the raw code continuation to insert at <CURSOR> (max 3 short lines, no markdown fences, no commentary, do not repeat text before <CURSOR>).\n\n\
-                                         <PREFIX>\n{prefix_ctx}<CURSOR>{suffix_ctx}\n</SUFFIX>"
-                                    );
-                                    let fmt_low = conn.api_format.to_ascii_lowercase();
-                                    let (url, body_json, mode) = if fmt_low.contains("anthropic") {
-                                        let ep = if base.ends_with("/messages") { base.to_string() } else { format!("{base}/messages") };
-                                        let body = serde_json::json!({
-                                            "model": mdl,
-                                            "max_tokens": 96,
-                                            "temperature": 0.1,
-                                            "messages": [{"role": "user", "content": prompt}]
-                                        });
-                                        (ep, body.to_string(), "anthropic")
-                                    } else if fmt_low.contains("gemini") {
-                                        let ep = format!("{base}/models/{mdl}:generateContent?key={api_key}");
-                                        let body = serde_json::json!({
-                                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                                            "generationConfig": {"maxOutputTokens": 96, "temperature": 0.1}
-                                        });
-                                        (ep, body.to_string(), "gemini")
-                                    } else {
-                                        let ep = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
-                                        let body = serde_json::json!({
-                                            "model": mdl,
-                                            "max_tokens": 96,
-                                            "temperature": 0.1,
-                                            "messages": [{"role": "user", "content": prompt}]
-                                        });
-                                        (ep, body.to_string(), "openai")
-                                    };
-                                    #[cfg(windows)]
-                                    let mut c = hidden_command("curl.exe");
-                                    #[cfg(not(windows))]
-                                    let mut c = hidden_command("curl");
-                                    c.args(["-sS", "--max-time", "7", "-X", "POST", &url, "-H", "Content-Type: application/json"]);
-                                    if mode == "anthropic" {
-                                        if !api_key.is_empty() {
-                                            c.args(["-H", &format!("x-api-key: {api_key}"), "-H", "anthropic-version: 2023-06-01"]);
-                                        }
-                                    } else if mode != "gemini" && !api_key.is_empty() {
-                                        c.args(["-H", &format!("Authorization: Bearer {api_key}")]);
-                                    }
-                                    c.args(["-d", &body_json]);
-                                    if let Ok(out) = c.output() {
-                                        let raw = String::from_utf8_lossy(&out.stdout);
-                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
-                                            let txt = match mode {
-                                                "anthropic" => val.pointer("/content/0/text").and_then(|v| v.as_str()).unwrap_or(""),
-                                                "gemini" => val.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()).unwrap_or(""),
-                                                _ => val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
-                                            };
-                                            let cleaned = txt
-                                                .trim_matches('\r')
-                                                .trim_start_matches("```")
-                                                .lines()
-                                                .filter(|l| !l.trim_start().starts_with("```"))
-                                                .take(3)
-                                                .collect::<Vec<_>>()
-                                                .join("\n");
-                                            if !cleaned.trim().is_empty() && cleaned.len() <= 240 {
-                                                let _ = tx.send((gen, cleaned));
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         changed
     }
 
-    pub fn active_editor_word_prefix(&self) -> Option<(PathBuf, String, String, editor_core::Point, String)> {
+    fn request_inline_ai(&mut self) {
+        if self.ai_ghost_rx.is_some() { return; }
+        let AgentProviderKind::NativeCustomOpenAiCompatible { base_url: id } = &self.current_thread().provider else {
+            self.settings_status_toast = "Select a saved BYOK connection for inline completion".into();
+            return;
+        };
+        let Some(conn) = self.settings.saved_connections.iter().find(|c| &c.id == id).cloned() else { return; };
+        self.clear_editor_completions();
+        if let Some((tab_path, ext, _, pt)) = self.active_editor_word_prefix() {
+            if let Some(OpenTab {
+                kind: OpenDocumentKind::Code(ed),
+                ..
+            }) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i))
+            {
+                let line_txt = ed.buffer.line_text(pt.row);
+                if line_txt.trim().len() >= 2 {
+                    let start_r = pt.row.saturating_sub(30);
+                    let end_r = (pt.row + 12).min(ed.buffer.len_lines());
+                    let mut prefix_ctx = String::new();
+                    for r in start_r..pt.row {
+                        prefix_ctx.push_str(&ed.buffer.line_text(r));
+                        prefix_ctx.push('\n');
+                    }
+                    let mut col_b = pt.column.min(line_txt.len());
+                    while col_b > 0 && !line_txt.is_char_boundary(col_b) {
+                        col_b -= 1;
+                    }
+                    prefix_ctx.push_str(&line_txt[..col_b]);
+                    let mut suffix_ctx = line_txt[col_b..].to_string();
+                    for r in (pt.row + 1)..end_r {
+                        suffix_ctx.push('\n');
+                        suffix_ctx.push_str(&ed.buffer.line_text(r));
+                    }
+                    let api_key = self
+                        .secret_box
+                        .get(&conn.id)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let Some(mdl) = self.raw_model_id_for_active_thread().or_else(|| conn.fetched_models.first().cloned()) else {
+                        self.settings_status_toast = "Choose a BYOK model for inline completion".into();
+                        return;
+                    };
+                    let fname = tab_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let gen = self.ai_ghost_gen;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.ai_ghost_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let base = conn.base_url.trim().trim_end_matches('/');
+                        if base.is_empty() {
+                            return;
+                        }
+                        let prompt = format!(
+                            "You are an inline code autocomplete engine (Fill-in-the-Middle) for `{fname}` (.{ext}).\n\
+                             Return ONLY the raw code continuation to insert at <CURSOR> (max 3 short lines, no markdown fences, no commentary, do not repeat text before <CURSOR>).\n\n\
+                             <PREFIX>\n{prefix_ctx}<CURSOR>{suffix_ctx}\n</SUFFIX>"
+                        );
+                        let fmt_low = conn.api_format.to_ascii_lowercase();
+                        let (url, body_json, mode) = if fmt_low.contains("anthropic") {
+                            let ep = if base.ends_with("/messages") { base.to_string() } else { format!("{base}/messages") };
+                            let body = serde_json::json!({
+                                "model": mdl,
+                                "max_tokens": 96,
+                                "temperature": 0.1,
+                                "messages": [{"role": "user", "content": prompt}]
+                            });
+                            (ep, body.to_string(), "anthropic")
+                        } else if fmt_low.contains("gemini") {
+                            let ep = format!("{base}/models/{mdl}:generateContent");
+                            let body = serde_json::json!({
+                                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                                "generationConfig": {"maxOutputTokens": 96, "temperature": 0.1}
+                            });
+                            (ep, body.to_string(), "gemini")
+                        } else {
+                            let ep = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+                            let body = serde_json::json!({
+                                "model": mdl,
+                                "max_tokens": 96,
+                                "temperature": 0.1,
+                                "messages": [{"role": "user", "content": prompt}]
+                            });
+                            (ep, body.to_string(), "openai")
+                        };
+                        #[cfg(windows)]
+                        let mut c = hidden_command("curl.exe");
+                        #[cfg(not(windows))]
+                        let mut c = hidden_command("curl");
+                        c.args(["-sS", "--max-time", "7", "-X", "POST", &url, "-H", "Content-Type: application/json"]);
+                        let headers = match mode {
+                            "anthropic" => vec![format!("x-api-key: {api_key}"), "anthropic-version: 2023-06-01".into()],
+                            "gemini" => vec![format!("x-goog-api-key: {api_key}")],
+                            _ if !api_key.is_empty() => vec![format!("Authorization: Bearer {api_key}")],
+                            _ => Vec::new(),
+                        };
+                        let Ok(config) = persistent_agent::TempCurlHeaderFile::create(&headers) else { return; };
+                        c.arg("-K").arg(config.path()).args(["--data-binary", "@-"])
+                            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+                        let Ok(mut child) = c.spawn() else { return; };
+                        if let Some(mut input) = child.stdin.take() {
+                            use std::io::Write;
+                            let _ = input.write_all(body_json.as_bytes());
+                        }
+                        if let Ok(out) = child.wait_with_output() {
+                            let raw = String::from_utf8_lossy(&out.stdout);
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+                                let txt = match mode {
+                                    "anthropic" => val.pointer("/content/0/text").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "gemini" => val.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()).unwrap_or(""),
+                                    _ => val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
+                                };
+                                let cleaned = txt
+                                    .trim_matches('\r')
+                                    .trim_start_matches("```")
+                                    .lines()
+                                    .filter(|l| !l.trim_start().starts_with("```"))
+                                    .take(3)
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if !cleaned.trim().is_empty() && cleaned.len() <= 240 {
+                                    let _ = tx.send((gen, tab_path, pt, cleaned));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn active_editor_word_prefix(&self) -> Option<(PathBuf, String, String, editor_core::Point)> {
         let idx = self.active_tab_idx?;
         let tab = self.open_tabs.get(idx)?;
         let OpenDocumentKind::Code(ed) = &tab.kind else { return None; };
@@ -12634,12 +13280,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let full_text = ed.buffer.slice_bytes(0..ed.buffer.len_bytes());
-        Some((tab.path.clone(), ext, prefix, pt, full_text))
+        Some((tab.path.clone(), ext, prefix, pt))
+    }
+
+    fn active_editor_text(&self) -> String {
+        match self.active_tab_idx.and_then(|i| self.open_tabs.get(i)).map(|tab| &tab.kind) {
+            Some(OpenDocumentKind::Code(ed)) => ed.buffer.rope.to_string(),
+            _ => String::new(),
+        }
     }
 
     pub fn recompute_editor_ghost_text(&mut self) {
-        let Some((_, _, prefix, _, _)) = self.active_editor_word_prefix() else {
+        let Some((_, _, prefix, _)) = self.active_editor_word_prefix() else {
             self.editor_ghost_text = None;
             return;
         };
@@ -12724,7 +13376,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn refresh_editor_completions_and_ghost(&mut self, typed_char: Option<&str>) {
-        let Some((tab_path, ext, prefix, pt, full_text)) = self.active_editor_word_prefix() else {
+        let Some((tab_path, ext, prefix, pt)) = self.active_editor_word_prefix() else {
             self.clear_editor_completions();
             return;
         };
@@ -12738,36 +13390,31 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return;
         }
 
-        // Ensure Node Extension Host is alive if user has installed JS extensions (e.g., Janne252.fontawesome-autocomplete)
-        if self.node_ext_host.is_none() && !self.vsix_runtime.js_extensions().is_empty() {
-            self.ensure_lazy_node_ext_host();
-        }
+        self.ensure_document_host(&tab_path);
 
-        // 1. Async query to VS Code Node Extension Host (Font Awesome, JS language providers, inline providers)
+        let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) else { return };
+        let head = ed.selections.first().map_or(0, |s| s.head);
+        let (_, character) = ed.buffer.byte_to_utf16_col(head);
+        let version = ed.buffer.version;
         if let Some(host) = &self.node_ext_host {
             let lang_id = self
                 .vsix_runtime
                 .language_for_ext(&ext)
                 .unwrap_or(ext.as_str());
             self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
-            let req_id = format!("cmp-{}", self.ext_completion_req_seq);
-            host.request_completions(
-                &req_id,
-                &tab_path,
-                lang_id,
-                &full_text,
-                pt.row,
-                pt.column,
-                if is_trigger { typed_char } else { None },
-            );
-            let inline_id = format!("inl-{}", self.ext_completion_req_seq);
-            host.request_inline_completions(&inline_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
+            self.completion_request = Some((self.ext_completion_req_seq, version));
+            if explicit_invoke {
+                let snapshot = ed.buffer.rope.clone();
+                host.queue_document_change(&tab_path, lang_id, move || snapshot.to_string());
+            }
+            host.suggest_for_open_document(self.ext_completion_req_seq, &tab_path, lang_id, pt.row, character,
+                if is_trigger { typed_char } else { None }, &prefix);
         }
 
         // 2. Async query to native LSP server if running
         if let Some(lsp) = &mut self.lsp_client {
             let uri = format!("file:///{}", tab_path.to_string_lossy().replace('\\', "/"));
-            let _ = lsp.request_completion(&uri, pt.row as u32, pt.column as u32);
+            let _ = lsp.request_completion(&uri, pt.row as u32, character as u32);
         }
 
         // 3. Instant 0ms local completions: VSIX snippets + built-in language keywords/tags + buffer identifiers
@@ -12796,7 +13443,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 if seen.insert(snip.prefix.to_ascii_lowercase()) {
                     items.push(EditorCompletionItem {
                         label: snip.prefix.clone(),
-                        insert_text: snip.body.clone(),
+                        insert_text: vsix_ext::snippet::for_file(&snip.body, &tab_path.to_string_lossy()).text,
                         detail: if snip.description.is_empty() {
                             "VSIX Snippet".to_string()
                         } else {
@@ -12849,7 +13496,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         // 3c. Buffer identifier completions
         if !prefix.is_empty() || explicit_invoke {
             let mut local_ids = std::collections::BTreeSet::new();
-            for tok in full_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) else { return };
+            let head = ed.buffer.point_to_byte(pt);
+            let local = ed.buffer.slice_bytes(head.saturating_sub(32768)..head.saturating_add(32768));
+            for tok in local.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
                 if tok.len() >= 2
                     && tok != prefix
                     && (p_low.is_empty() || tok.to_ascii_lowercase().starts_with(&p_low))
@@ -12889,7 +13539,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let Some(idx) = self.active_tab_idx else { return };
         let Some(OpenTab {
             kind: OpenDocumentKind::Code(ed),
-            is_dirty,
+            is_dirty, path,
             ..
         }) = self.open_tabs.get_mut(idx)
         else {
@@ -12911,49 +13561,23 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let prev_sel = ed.selections.clone();
 
         if !item.additional_edits.is_empty() {
-            // Apply VS Code extension additionalTextEdits (e.g. Font Awesome trigger-word auto-clear) + insertion
-            let mut edits = Vec::new();
-            let mut insert_at = head;
+            let mut edits = Vec::with_capacity(item.additional_edits.len() + 1);
+            let mut inserted = false;
             for ae in &item.additional_edits {
-                let s_b = ed.buffer.point_to_byte(editor_core::Point {
-                    row: ae.start_line.min(ed.buffer.len_lines().saturating_sub(1)),
-                    column: ae.start_char,
-                });
-                let e_b = ed.buffer.point_to_byte(editor_core::Point {
-                    row: ae.end_line.min(ed.buffer.len_lines().saturating_sub(1)),
-                    column: ae.end_char,
-                });
-                let r = s_b.min(e_b)..s_b.max(e_b);
-                if r.end <= head {
-                    insert_at = insert_at.saturating_sub(r.end - r.start) + ae.new_text.len();
-                }
-                if r.start <= head && head <= r.end && ae.new_text.is_empty() {
-                    // Replace the cleared trigger range directly with insert_text in a single clean edit
-                    edits.push(TextEdit {
-                        range: r.clone(),
-                        new_text: insert_text.to_string(),
-                    });
-                    let after = vec![Selection::caret(r.start + insert_text.len())];
-                    if ed.buffer.apply_edits(edits, prev_sel, after.clone(), false) {
-                        ed.selections = after;
-                        *is_dirty = true;
-                    }
-                    self.clear_editor_completions();
-                    return;
-                }
-                edits.push(TextEdit {
-                    range: r,
-                    new_text: ae.new_text.clone(),
-                });
+                let Some(start) = extension_byte(&ed.buffer, ae.start_line, ae.start_char) else { return };
+                let Some(end) = extension_byte(&ed.buffer, ae.end_line, ae.end_char) else { return };
+                let new_text = if !inserted && start <= head && head <= end && ae.new_text.is_empty() {
+                    inserted = true;
+                    insert_text.to_string()
+                } else { ae.new_text.clone() };
+                edits.push(TextEdit { range: start..end, new_text });
             }
-            edits.push(TextEdit {
-                range: head..head,
-                new_text: insert_text.to_string(),
-            });
-            let after = vec![Selection::caret(insert_at + insert_text.len())];
+            if !inserted { edits.push(TextEdit { range: head..head, new_text: insert_text.to_string() }); }
+            let Some((edits, after)) = extension_transaction(&ed.buffer, &[Selection::caret(head)], edits) else { return };
             if ed.buffer.apply_edits(edits, prev_sel, after.clone(), false) {
                 ed.selections = after;
                 *is_dirty = true;
+                ed.schedule_save();
             }
             self.clear_editor_completions();
             return;
@@ -12966,11 +13590,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             .map(|c| c.len_utf8())
             .sum::<usize>();
         let start_b = head.saturating_sub(prefix_len);
-        let after = vec![Selection::caret(start_b + insert_text.len())];
+        let template = if item.source == "vsix" {
+            self.vsix_runtime.snippet_template(path.extension().and_then(|s|s.to_str()).unwrap_or_default(), &item.label)
+        } else { None };
+        let (insert_text,selection)=if let Some(template)=template {
+            expand_editor_snippet(template,path,start_b,before,self.settings.tab_size,self.settings.insert_spaces)
+        } else { (insert_text.to_owned(),Selection::caret(start_b + insert_text.len())) };
+        let after = vec![selection];
         if ed.buffer.apply_edits(
             vec![TextEdit {
                 range: start_b..head,
-                new_text: insert_text.to_string(),
+                new_text: insert_text,
             }],
             prev_sel,
             after.clone(),
@@ -12978,41 +13608,22 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         ) {
             ed.selections = after;
             *is_dirty = true;
+            ed.schedule_save();
         }
         self.clear_editor_completions();
     }
 
     pub fn trigger_lsp_goto_definition(&mut self) {
-        if let Some((tab_path, ext, _, pt, full_text)) = self.active_editor_word_prefix() {
-            if let Some(host) = &self.node_ext_host {
-                let lang_id = self
-                    .vsix_runtime
-                    .language_for_ext(&ext)
-                    .unwrap_or(ext.as_str());
-                self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
-                let req_id = format!("def-{}", self.ext_completion_req_seq);
-                host.request_definition(&req_id, &tab_path, lang_id, &full_text, pt.row, pt.column);
-            }
-        }
-        let Some(idx) = self.active_tab_idx else { return };
-        let Some(tab) = self.open_tabs.get(idx) else { return };
+        let Some((row, column)) = self.request_editor_provider("def", None) else { return };
+        let Some(tab) = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)) else { return };
         let OpenDocumentKind::Code(ed) = &tab.kind else { return };
         let pt = ed.active_point();
         let line = ed.buffer.line_text(pt.row);
-        let col = pt.column.min(line.len());
-        let start = line[..col]
-            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let end = line[col..]
-            .find(|c: char| !c.is_alphanumeric() && c != '_')
-            .map(|i| col + i)
-            .unwrap_or(line.len());
-        let sym = line[start..end].to_string();
+        let sym = symbol_at_byte(&line, pt.column);
         if let Some(lsp) = &mut self.lsp_client {
-            let uri = format!("file:///{}", tab.path.to_string_lossy().replace('\\', "/"));
-            let _ = lsp.request_definition(&uri, pt.row as u32, pt.column as u32);
-            let _ = lsp.request_hover(&uri, pt.row as u32, pt.column as u32);
+            let uri = ide_runtime::path_to_file_uri(&tab.path);
+            let _ = lsp.request_definition(&uri, row as u32, column as u32);
+            let _ = lsp.request_hover(&uri, row as u32, column as u32);
         }
         if sym.len() >= 2 {
             let total = ed.buffer.len_lines();
@@ -13264,28 +13875,24 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn scroll_editor_horizontal(&mut self, tab_idx: usize, delta: f32, viewport_width: f32) {
-        let char_width = (self.settings.editor_font_size * 0.60).max(5.5);
+        let char_width = self.editor_cell_width();
         if let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.open_tabs.get_mut(tab_idx) {
-            let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
-                ed.longest_line_columns(), char_width, viewport_width,
-            );
-            ed.viewport.scroll_offset_x = (ed.viewport.scroll_offset_x + delta).clamp(0.0, max_x);
+            let max = editor_view::ViewportMetrics::max_horizontal_scroll(
+                ed.longest_with_tabs(self.settings.tab_size.clamp(1,8)), char_width, viewport_width);
+            ed.viewport.scroll_offset_x = if self.settings.word_wrap { 0.0 } else { (ed.viewport.scroll_offset_x + delta).clamp(0.0,max) };
         }
     }
 
     pub fn scroll_editor_to_row(&mut self, row: usize) {
-        let visible_rows = self.editor_visible_rows();
-        let Some(idx) = self.active_tab_idx else {
-            return;
-        };
-        let Some(tab) = self.open_tabs.get_mut(idx) else {
-            return;
-        };
-        if let OpenDocumentKind::Code(ev) = &mut tab.kind {
-            let max_row = ev.buffer.len_lines().saturating_sub(visible_rows);
-            let clamped = row.min(max_row);
-            ev.viewport.scroll_offset_y = clamped as f32 * ev.viewport.line_height_px;
-        }
+        let Some(idx) = self.active_tab_idx else { return };
+        let Some(OpenTab {kind:OpenDocumentKind::Code(ed),..}) = self.open_tabs.get(idx) else { return };
+        let right = self.split_focused_right && self.split_tab_idx.is_some();
+        let (layout,_) = self.editor_layout(ed,right);
+        let top = layout.top(row.min(ed.buffer.len_lines().saturating_sub(1)));
+        let max = editor_view::ViewportMetrics::last_top_row(layout.total,self.pane_rows(right),self.settings.scroll_beyond_last_line);
+        let offset = top.min(max) as f32 * self.editor_line_height_px();
+        if right && self.primary_tab_idx == self.split_tab_idx { self.split_viewport.scroll_offset_y = offset; }
+        else if let OpenDocumentKind::Code(editor) = &mut self.open_tabs[idx].kind { editor.viewport.scroll_offset_y = offset; }
     }
 
     fn build_global_search_query(&self) -> GlobalSearchQuery {
@@ -13365,66 +13972,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn run_terminal_command(&mut self, cmd: String) {
-        let trimmed = cmd.trim();
-        if trimmed.is_empty() {
+        if self.terminal_cmd_running {
+            self.settings_status_toast = "A terminal command is still running.".into();
             return;
         }
-        self.docks.bottom_visible = true;
-        self.docks.active_bottom_tab = BottomPanelTab::Terminal;
-        self.terminal_lines
-            .push(format!("PS {}> {trimmed}", self.project_path));
-
-        let output = hidden_shell_command(trimmed)
-            .current_dir(&self.project_path)
-            .output();
-
-        match output {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let combined = format!("{stdout}\n{stderr}");
-                for line in stdout.lines().take(80) {
-                    self.terminal_lines.push(line.to_string());
-                }
-                for line in stderr.lines().take(80) {
-                    self.terminal_lines.push(line.to_string());
-                }
-                let matched = run_rustc_problem_matcher(&combined);
-                if !matched.is_empty() {
-                    self.problems = matched;
-                    self.status.error_count = self
-                        .problems
-                        .iter()
-                        .filter(|p| p.severity == "error")
-                        .count();
-                    self.status.warning_count = self
-                        .problems
-                        .iter()
-                        .filter(|p| p.severity != "error")
-                        .count();
-                    if self.status.error_count > 0 {
-                        self.mascot_animator.set_state(AgentActivityState::ErrorWarning);
-                        self.play_mascot_chime(ChimeEvent::ErrorAlert);
-                    }
-                }
-                self.output_channels.push(
-                    "Nakroth",
-                    format!("Ran `{trimmed}` (exit={})", out.status.code().unwrap_or(-1)),
-                );
-            }
-            Err(e) => {
-                self.terminal_lines
-                    .push(format!("error: failed to spawn shell: {e}"));
-            }
-        }
-
-        if self.terminal_lines.len() > 400 {
-            let drop_n = self.terminal_lines.len() - 400;
-            self.terminal_lines.drain(0..drop_n);
-        }
-        if trimmed.starts_with("git ") {
-            self.refresh_git_state();
-        }
+        self.run_terminal_command_background(cmd, false);
     }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -13474,11 +14026,10 @@ fn encode_base64(bytes: &[u8]) -> String {
             cx.notify();
             return;
         }
-        // Prompt Queue: if an AI turn is currently running and this isn't an instant slash command,
-        // queue the prompt cleanly so it auto-runs next (or user can click "Run Now" to steer).
-        if self.mascot_agent_running && (!text.is_empty() || !attached_now.is_empty()) && !text.starts_with('/') {
+        if self.mascot_agent_running && !text.starts_with('/') {
             self.prompt_queue.push(QueuedPrompt {
                 text,
+                automatic: false,
                 attachments: attached_now,
                 in_chat,
                 thread_id: self.current_thread().id.clone(),
@@ -13489,7 +14040,7 @@ fn encode_base64(bytes: &[u8]) -> String {
             self.v114.composer_cursor = 0;
             self.v114.touch_caret();
             self.settings_status_toast = format!(
-                "Prompt queued (#{} — runs when its original thread is open)",
+                "Prompt queued (#{} — select Run Now to send)",
                 self.prompt_queue.len()
             );
             return;
@@ -13516,7 +14067,6 @@ fn encode_base64(bytes: &[u8]) -> String {
         if !self.project_path.trim().is_empty() {
             self.create_ai_turn_checkpoint(&display_text, cx);
         }
-        self.current_thread_mut().mark_working();
         self.transcript_auto_follow = true;
         self.transcript_scroll_handle.scroll_to_bottom();
         self.sync_current_thread_to_pool();
@@ -13525,24 +14075,40 @@ fn encode_base64(bytes: &[u8]) -> String {
         self.mascot_typing_until = None;
 
         if let Some(shell_cmd) = text.strip_prefix('!') {
-            let root_pb = PathBuf::from(&self.project_path);
-            let (ok, md_out) = v113_features::run_composer_bang_shell(&root_pb, shell_cmd);
-            let msg_id = format!("bang-{}", self.current_thread().blocks.len());
-            let ev = AcpStreamEvent::MessageDelta {
-                message_id: msg_id,
-                text_delta: md_out,
-            };
-            if in_chat {
-                self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
-                self.active_chat_thread.mark_read();
-            } else {
-                self.active_thread.apply_event(ev, &mut self.mascot_animator);
-                self.active_thread.mark_read();
-            }
+            let root = self.project_path.clone();
+            let cwd = PathBuf::from(&root);
+            let command = shell_cmd.to_owned();
+            let tid = self.current_thread().id.clone();
+            let row = self.current_thread().blocks.len();
+            let message_id = format!("bang-{}-{row}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            self.current_thread_mut().blocks.push(TranscriptBlock::AssistantMarkdown {
+                message_id: message_id.clone(), text: "Running command…".into(),
+            });
             self.sync_current_thread_to_pool();
-            if ok {
-                self.start_mascot_celebrate();
-            }
+            cx.spawn(async move |this, cx| {
+                let (ok, output) = cx.background_executor().spawn(async move {
+                    v113_features::run_composer_bang_shell(&cwd, &command)
+                }).await;
+                let _ = this.update(cx, |ws, cx| {
+                    let active = if in_chat { ws.active_chat_thread.id == tid }
+                        else { ws.project_path == root && ws.active_thread.id == tid };
+                    let target = if in_chat && active { Some(&mut ws.active_chat_thread) }
+                        else if in_chat { ws.chat_threads.iter_mut().find(|t| t.id == tid) }
+                        else if active { Some(&mut ws.active_thread) }
+                        else if ws.project_path == root { ws.ai_threads.iter_mut().find(|t| t.id == tid) }
+                        else { ws.project_threads.get_mut(&root).and_then(|p| p.threads.iter_mut().find(|t| t.id == tid)) };
+                    let Some(thread) = target else { return };
+                    if !finish_shell_block(&mut thread.blocks, &message_id, output) { return; }
+                    if active {
+                        ws.sync_target_thread_to_pool(in_chat, &tid);
+                        if ok && !ws.mascot_agent_running && ws.is_chat_pool_active() == in_chat {
+                            ws.start_mascot_celebrate();
+                        }
+                    } else { thread.mark_unread(); }
+                    cx.notify();
+                });
+            }).detach();
             return;
         }
 
@@ -14264,11 +14830,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     })
                 };
 
+                self.current_thread_mut().mark_working();
                 self.mascot_agent_running = true;
                 self.ai_turn_started_at = Some(std::time::Instant::now());
                 self.ai_active_tool_hint.clear();
-                self.ai_cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
-                self.ai_cancel_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                self.ai_cancel_flag = Default::default();
+                self.ai_cancel_pid = Default::default();
                 self.mascot_animator.set_state(AgentActivityState::Thinking);
                 self.sync_current_thread_to_pool();
 
@@ -14304,6 +14871,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         if let Some(worker) = &mut self.persistent_claude_worker {
                             self.persistent_claude_in_chat = in_chat;
                             self.persistent_claude_target_thread = cur_thread_id.clone();
+                        self.persistent_claude_root.clone_from(&self.project_path);
                             self.active_worker_slot = 1;
                             self.ai_cancel_pid
                                 .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
@@ -14319,6 +14887,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         self.persistent_claude_meta = None;
                         self.persistent_claude_in_chat = in_chat;
                         self.persistent_claude_target_thread = cur_thread_id.clone();
+                        self.persistent_claude_root.clone_from(&self.project_path);
                         self.active_worker_slot = 1;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
@@ -14330,10 +14899,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let conn_bg = active_conn_env.clone();
                         let prompt_bg = prompt_text.clone();
                         let tid_bg = cur_thread_id.clone();
+                        let worker_origin = self.project_path.clone();
                         let disabled_mcp_bg = self.settings.disabled_mcp_servers.clone();
+                        let turn = self.ai_cancel_flag.clone();
                         cx.spawn(async move |this, cx| {
+                            let cancelled = turn.clone();
                             let spawn_res = bg
                                 .spawn(async move {
+                                    anyhow::ensure!(!cancelled.load(std::sync::atomic::Ordering::SeqCst), "Turn cancelled");
                                     let conn_ref = conn_bg
                                         .as_ref()
                                         .map(|(u, k)| (u.as_str(), k.as_str()));
@@ -14348,12 +14921,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         disable_claudeai_connectors,
                                         &disabled_mcp_bg,
                                     )?;
+                                    anyhow::ensure!(!cancelled.load(std::sync::atomic::Ordering::SeqCst), "Turn cancelled");
                                     worker.send_user_message(&prompt_bg)?;
                                     Ok::<_, anyhow::Error>(worker)
                                 })
                                 .await;
                             let _ = this.update(cx, |ws, cx| {
-                                if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                if turn.load(std::sync::atomic::Ordering::SeqCst) || !std::sync::Arc::ptr_eq(&turn, &ws.ai_cancel_flag) {
                                     if let Ok(mut w) = spawn_res {
                                         w.kill();
                                     }
@@ -14377,7 +14951,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         ws.active_worker_slot = 0;
                                         ws.ai_turn_started_at = None;
                                         ws.ai_active_tool_hint.clear();
-                                        ws.apply_event_to_target(
+                                        ws.route_stream_event(&worker_origin,
                                             in_chat,
                                             &tid_bg,
                                             AcpStreamEvent::Error {
@@ -14445,6 +15019,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         if let Some(worker) = &mut self.persistent_agy_worker {
                             self.persistent_agy_in_chat = in_chat;
                             self.persistent_agy_target_thread = cur_thread_id.clone();
+                        self.persistent_agy_root.clone_from(&self.project_path);
                             self.active_worker_slot = 2;
                             self.ai_cancel_pid
                                 .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
@@ -14460,6 +15035,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         self.persistent_agy_meta = None;
                         self.persistent_agy_in_chat = in_chat;
                         self.persistent_agy_target_thread = cur_thread_id.clone();
+                        self.persistent_agy_root.clone_from(&self.project_path);
                         self.active_worker_slot = 2;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
@@ -14470,9 +15046,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let eff_bg = effort_now.clone();
                         let prompt_bg = prompt_text.clone();
                         let tid_bg = cur_thread_id.clone();
+                        let worker_origin = self.project_path.clone();
+                        let turn = self.ai_cancel_flag.clone();
                         cx.spawn(async move |this, cx| {
+                            let cancelled = turn.clone();
                             let spawn_res = bg
                                 .spawn(async move {
+                                    anyhow::ensure!(!cancelled.load(std::sync::atomic::Ordering::SeqCst), "Turn cancelled");
                                     let mut worker = persistent_agent::PersistentAgyWorker::spawn(
                                         &bin_bg,
                                         &cwd_bg,
@@ -14481,12 +15061,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         resume_bg.as_deref(),
                                         &eff_bg,
                                     )?;
+                                    anyhow::ensure!(!cancelled.load(std::sync::atomic::Ordering::SeqCst), "Turn cancelled");
                                     worker.send_user_message(&prompt_bg)?;
                                     Ok::<_, anyhow::Error>(worker)
                                 })
                                 .await;
                             let _ = this.update(cx, |ws, cx| {
-                                if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                if turn.load(std::sync::atomic::Ordering::SeqCst) || !std::sync::Arc::ptr_eq(&turn, &ws.ai_cancel_flag) {
                                     if let Ok(mut w) = spawn_res {
                                         w.kill();
                                     }
@@ -14510,7 +15091,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         ws.active_worker_slot = 0;
                                         ws.ai_turn_started_at = None;
                                         ws.ai_active_tool_hint.clear();
-                                        ws.apply_event_to_target(
+                                        ws.route_stream_event(&worker_origin,
                                             in_chat,
                                             &tid_bg,
                                             AcpStreamEvent::Error {
@@ -14588,6 +15169,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         self.persistent_protocol_meta = None;
                         self.persistent_protocol_in_chat = in_chat;
                         self.persistent_protocol_target_thread = cur_thread_id.clone();
+                        self.persistent_protocol_root.clone_from(&self.project_path);
                         self.active_worker_slot = 3;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
@@ -14599,22 +15181,27 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let conn_bg = active_conn_env.clone();
                         let prompt_bg = prompt_text.clone();
                         let tid_bg = cur_thread_id.clone();
+                        let worker_origin = self.project_path.clone();
                         let disabled_mcp_bg = self.settings.disabled_mcp_servers.clone();
+                        let turn = self.ai_cancel_flag.clone();
                         cx.spawn(async move |this, cx| {
+                            let cancelled = turn.clone();
                             let spawn_res = bg
                                 .spawn(async move {
+                                    anyhow::ensure!(!cancelled.load(std::sync::atomic::Ordering::SeqCst), "Turn cancelled");
                                     let mut worker = persistent_agent::PersistentProtocolWorker::new(
                                         protocol, bin_bg, cwd_bg, model_bg, resume_bg,
                                     )
                                     .with_options(Some(eff_bg), autopilot)
                                     .with_disabled_mcp_servers(disabled_mcp_bg)
                                     .with_connection_env(conn_bg);
+                                    anyhow::ensure!(!cancelled.load(std::sync::atomic::Ordering::SeqCst), "Turn cancelled");
                                     worker.send_turn(&prompt_bg)?;
                                     Ok::<_, anyhow::Error>(worker)
                                 })
                                 .await;
                             let _ = this.update(cx, |ws, cx| {
-                                if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                if turn.load(std::sync::atomic::Ordering::SeqCst) || !std::sync::Arc::ptr_eq(&turn, &ws.ai_cancel_flag) {
                                     return;
                                 }
                                 match spawn_res {
@@ -14636,7 +15223,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         ws.active_worker_slot = 0;
                                         ws.ai_turn_started_at = None;
                                         ws.ai_active_tool_hint.clear();
-                                        ws.apply_event_to_target(
+                                        ws.route_stream_event(&worker_origin,
                                             in_chat,
                                             &tid_bg,
                                             AcpStreamEvent::Error {
@@ -14664,6 +15251,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         }
                         self.persistent_protocol_in_chat = in_chat;
                         self.persistent_protocol_target_thread = cur_thread_id.clone();
+                        self.persistent_protocol_root.clone_from(&self.project_path);
                         self.active_worker_slot = 3;
                         if worker.send_turn(&prompt_text).is_ok() {
                             self.ai_cancel_pid
@@ -14677,8 +15265,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                 let cancel_pid_ref = self.ai_cancel_pid.clone();
                 let cancel_flag_ref = self.ai_cancel_flag.clone();
+                let turn_cancelled = cancel_flag_ref.clone();
                 let disabled_mcp_fallback = self.settings.disabled_mcp_servers.clone();
-                let (tx, rx) = std::sync::mpsc::channel::<Result<AcpStreamEvent, String>>();
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<AcpStreamEvent, String>>(1024);
                 let bg_prompt = prompt_text.clone();
                 let bg_bin = bin_name.clone();
                 std::thread::spawn(move || {
@@ -15059,6 +15648,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                 let todo_origin_root = self.project_path.clone();
                 let todo_source = format!("{}:{}", bin_name, cur_thread_id);
+                let provider_label = format!("{:?}", self.current_thread().provider);
+                let model_label = self.current_thread().model_id.clone();
+                let title = self.current_thread().title.clone();
+                let mut saw_error = false;
                 cx.spawn(async move |this, cx| {
                     let started = std::time::Instant::now();
                     let mut finished = false;
@@ -15066,27 +15659,18 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(45))
                             .await;
-                        let mut batch = Vec::new();
-                        loop {
-                            match rx.try_recv() {
-                                Ok(item) => batch.push(item),
-                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                    finished = true;
-                                    break;
-                                }
-                            }
-                        }
+                        let (batch, disconnected) = stream_batch(&rx);
+                        finished = disconnected;
+                        if turn_cancelled.load(std::sync::atomic::Ordering::SeqCst) { break; }
                         if batch.is_empty() && !finished {
                             continue;
                         }
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         let alive = this.update(cx, |ws, cx| {
-                            if ws.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            if turn_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                                 finished = true;
                                 return;
                             }
-                            let mut saw_error = false;
                             for item in batch {
                                 match item {
                                     Ok(ev) => {
@@ -15105,26 +15689,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             ..
                                         } = ev
                                         {
-                                            let sid = ws.current_thread().id.clone();
-                                            let prov = format!("{:?}", ws.current_thread().provider);
-                                            let mdl = ws.current_thread().model_id.clone();
                                             ws.record_usage_tokens(
-                                                &sid,
-                                                &prov,
-                                                &mdl,
+                                                &cur_thread_id,
+                                                &provider_label,
+                                                &model_label,
                                                 false,
                                                 input_tokens,
                                                 cache_read_tokens,
                                                 output_tokens,
                                             );
                                         }
-                                        if in_chat {
-                                            ws.active_chat_thread
-                                                .apply_event(ev, &mut ws.mascot_animator);
-                                        } else {
-                                            ws.active_thread
-                                                .apply_event(ev, &mut ws.mascot_animator);
-                                        }
+                                        ws.route_stream_event(&todo_origin_root, in_chat, &cur_thread_id, ev);
                                         if is_done {
                                             finished = true;
                                         }
@@ -15135,80 +15710,41 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             message_id: "cli-err".into(),
                                             text_delta: err_msg,
                                         };
-                                        if in_chat {
-                                            ws.active_chat_thread
-                                                .apply_event(ev, &mut ws.mascot_animator);
-                                        } else {
-                                            ws.active_thread
-                                                .apply_event(ev, &mut ws.mascot_animator);
-                                        }
+                                        ws.route_stream_event(&todo_origin_root, in_chat, &cur_thread_id, ev);
                                     }
                                 }
                             }
-                            if ws.transcript_auto_follow {
-                                ws.transcript_scroll_handle.scroll_to_bottom();
-                            }
+                            let visible = ws.is_chat_pool_active() == in_chat && ws.current_thread().id == cur_thread_id
+                                && (in_chat || ws.project_path == todo_origin_root);
+                            let owns_turn = std::sync::Arc::ptr_eq(&turn_cancelled, &ws.ai_cancel_flag);
+                            if visible && ws.transcript_auto_follow { ws.transcript_scroll_handle.scroll_to_bottom(); }
                             if finished {
-                                // Stamp duration on any thinking block that didn't receive explicit duration_ms
-                                let target_blocks = if in_chat {
-                                    &mut ws.active_chat_thread.blocks
-                                } else {
-                                    &mut ws.active_thread.blocks
-                                };
-                                for b in target_blocks.iter_mut() {
-                                    if let TranscriptBlock::Thinking {
-                                        is_complete,
-                                        duration_ms,
-                                        ..
-                                    } = b
-                                    {
-                                        *is_complete = true;
-                                        if duration_ms.is_none() {
-                                            *duration_ms = Some(elapsed_ms);
+                                if owns_turn {
+                                    ws.mascot_agent_running = false;
+                                    ws.ai_turn_started_at = None;
+                                    ws.ai_active_tool_hint.clear();
+                                }
+                                let mut snippet = "Response completed".to_string();
+                                if visible {
+                                    let blocks = &mut ws.current_thread_mut().blocks;
+                                    for block in blocks.iter_mut().rev() {
+                                        match block {
+                                            TranscriptBlock::UserBubble { .. } => break,
+                                            TranscriptBlock::Thinking { is_complete, duration_ms, .. } => {
+                                                *is_complete = true;
+                                                duration_ms.get_or_insert(elapsed_ms);
+                                            }
+                                            TranscriptBlock::AssistantMarkdown { text, .. } if snippet == "Response completed" => {
+                                                snippet = text.trim().chars().take(90).collect();
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
-                                if in_chat {
-                                    if let Some(slot) =
-                                        ws.chat_threads.get_mut(ws.active_chat_thread_idx)
-                                    {
-                                        *slot = ws.active_chat_thread.clone();
-                                    }
-                                } else {
-                                    ws.sync_active_thread_to_pool();
+                                if in_chat || ws.project_path == todo_origin_root {
+                                    ws.sync_target_thread_to_pool(in_chat, &cur_thread_id);
                                 }
-                                ws.mascot_agent_running = false;
-                                ws.ai_turn_started_at = None;
-                                ws.ai_active_tool_hint.clear();
-                                let thread_title = if in_chat {
-                                    ws.active_chat_thread.title.clone()
-                                } else {
-                                    ws.active_thread.title.clone()
-                                };
-                                let _ = elapsed_ms;
-                                let last_snippet = (if in_chat {
-                                    &ws.active_chat_thread.blocks
-                                } else {
-                                    &ws.active_thread.blocks
-                                })
-                                .iter()
-                                .rev()
-                                .find_map(|b| match b {
-                                    TranscriptBlock::AssistantMarkdown { text, .. } => {
-                                        Some(text.trim().chars().take(90).collect::<String>())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or_else(|| "Response completed".to_string());
-                                ws.notify_ai_turn_result(saw_error, &thread_title, &last_snippet);
-                            } else if in_chat {
-                                if let Some(slot) =
-                                    ws.chat_threads.get_mut(ws.active_chat_thread_idx)
-                                {
-                                    *slot = ws.active_chat_thread.clone();
-                                }
-                            } else {
-                                ws.sync_active_thread_to_pool();
+                                ws.notify_stream_result(visible && owns_turn, &todo_origin_root, saw_error, &title, &snippet);
                             }
                             cx.notify();
                         });
@@ -15233,16 +15769,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(&self.project_path));
                 let bg_disabled_mcp = self.settings.disabled_mcp_servers.clone();
+                self.ai_cancel_flag = Default::default();
+                self.ai_cancel_pid = Default::default();
                 let cancel_pid_ref = self.ai_cancel_pid.clone();
                 let cancel_flag_ref = self.ai_cancel_flag.clone();
-                cancel_flag_ref.store(false, std::sync::atomic::Ordering::SeqCst);
+                let turn_cancelled = cancel_flag_ref.clone();
+
                 self.active_worker_slot = 0;
+                self.current_thread_mut().mark_working();
                 self.mascot_agent_running = true;
                 self.ai_turn_started_at = Some(std::time::Instant::now());
                 self.mascot_animator.set_state(AgentActivityState::Thinking);
                 self.sync_current_thread_to_pool();
 
-                let (tx, rx) = std::sync::mpsc::channel::<Result<AcpStreamEvent, String>>();
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<AcpStreamEvent, String>>(1024);
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader, Read, Write};
                     use std::process::Stdio;
@@ -15331,6 +15871,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 });
 
                 let target_tid = self.current_thread().id.clone();
+                let origin_root = self.project_path.clone();
                 cx.spawn(async move |this, cx| {
                     let mut finished = false;
                     let mut had_error = false;
@@ -15338,17 +15879,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(45))
                             .await;
-                        let mut batch = Vec::new();
-                        loop {
-                            match rx.try_recv() {
-                                Ok(item) => batch.push(item),
-                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                    finished = true;
-                                    break;
-                                }
-                            }
-                        }
+                        let (batch, disconnected) = stream_batch(&rx);
+                        finished = disconnected;
+                        if turn_cancelled.load(std::sync::atomic::Ordering::SeqCst) { break; }
                         if batch.is_empty() && !finished {
                             continue;
                         }
@@ -15366,13 +15899,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             }
                                             finished = true;
                                         }
-                                        ws.apply_event_to_target(in_chat, &target_tid, ev);
+                                        ws.route_stream_event(&origin_root, in_chat, &target_tid, ev);
                                     }
                                     Err(err_msg) => {
                                         had_error = true;
                                         ws.settings_status_toast = format!("Agent error: {err_msg}");
-                                        ws.apply_event_to_target(
-                                            in_chat,
+                                        ws.route_stream_event(
+                                            &origin_root, in_chat,
                                             &target_tid,
                                             AcpStreamEvent::Error {
                                                 code: "custom-acp".into(),
@@ -15382,14 +15915,21 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     }
                                 }
                             }
-                            if ws.transcript_auto_follow {
+                            let visible = ws.is_chat_pool_active() == in_chat && ws.current_thread().id == target_tid
+                                && (in_chat || ws.project_path == origin_root);
+                            let owns_turn = std::sync::Arc::ptr_eq(&turn_cancelled, &ws.ai_cancel_flag);
+                            if visible && ws.transcript_auto_follow {
                                 ws.transcript_scroll_handle.scroll_to_bottom();
                             }
                             if finished {
-                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
-                                ws.mascot_agent_running = false;
-                                ws.ai_turn_started_at = None;
-                                ws.notify_ai_turn_result(
+                                if in_chat || ws.project_path == origin_root {
+                                    ws.sync_target_thread_to_pool(in_chat, &target_tid);
+                                }
+                                if owns_turn {
+                                    ws.mascot_agent_running = false;
+                                    ws.ai_turn_started_at = None;
+                                }
+                                ws.notify_stream_result(visible && owns_turn, &origin_root,
                                     had_error,
                                     &target_tid,
                                     if had_error {
@@ -15398,8 +15938,6 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         "Response completed"
                                     },
                                 );
-                            } else {
-                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
                             cx.notify();
                         });
@@ -15581,12 +16119,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         Some((mime.to_string(), Self::encode_base64(&bytes)))
                     })
                     .collect();
+                self.current_thread_mut().mark_working();
                 self.mascot_agent_running = true;
                 self.ai_turn_started_at = Some(std::time::Instant::now());
                 self.mascot_animator.set_state(AgentActivityState::Thinking);
                 self.sync_current_thread_to_pool();
 
-                let (tx, rx) = std::sync::mpsc::channel::<Result<AcpStreamEvent, String>>();
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<AcpStreamEvent, String>>(1024);
                 let bg_prompt = prompt_text.clone();
                 let bg_model = raw_model.clone();
                 let bg_conn = conn.clone();
@@ -15684,9 +16223,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     kept_rev
                 };
                 let bg_effort = self.effort_level.trim().to_ascii_lowercase();
+                self.ai_cancel_flag = Default::default();
+                self.ai_cancel_pid = Default::default();
                 let byok_cancel_pid = self.ai_cancel_pid.clone();
                 let byok_cancel_flag = self.ai_cancel_flag.clone();
-                byok_cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                let turn_cancelled = byok_cancel_flag.clone();
 
                 std::thread::spawn(move || {
                     let base = bg_conn.base_url.trim().trim_end_matches('/');
@@ -15793,7 +16334,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
                     // Helper: execute a local coding OR Computer Use tool safely inside `bg_cwd`
                     // Enforces AgentPermissionPolicy + path containment + Chat Mode isolation!
-                    let run_local_tool = |name: &str, args: &serde_json::Value| -> (String, String, Option<PathBuf>, bool, Option<PathBuf>) {
+                    let mut guard = ToolGuard::default();
+                    let run_local_tool = |guard: &mut ToolGuard, name: &str, args: &serde_json::Value| -> (String, String, Option<PathBuf>, bool, Option<PathBuf>) {
                         // Accept opencode/Claude-style aliases so models that advertise `read`,
                         // `edit`, `grep`, `shell`, `execute` don't fail with "Unknown tool".
                         let name = match name {
@@ -15805,6 +16347,15 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             "shell" | "bash" | "execute" | "run" | "terminal" | "run_cmd" => "run_command",
                             other => other,
                         };
+                        if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            return ("Cancelled".into(), "error: turn cancelled".into(), None, true, None);
+                        }
+                        if !args.is_object() || name.trim().is_empty() {
+                            return ("Invalid tool call".into(), "Expected a named tool and JSON object arguments".into(), None, true, None);
+                        }
+                        if !guard.accept(name, args) {
+                            return (format!("Skipped duplicate {name}"), format!("error: duplicate {name} call. Use its previous result."), None, true, None);
+                        }
                         if matches!(name, "todo_write" | "todo_add" | "update_steps" | "update_plan" | "todowrite") {
                             let root = bg_todo_root.clone();
                             let mut pairs: Vec<(String, String)> = Vec::new();
@@ -16350,11 +16901,15 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         messages.push(serde_json::json!({ "role": "user", "content": user_msg_content }));
                         let mut use_tools = true;
                         let mut retried_without_tools = false;
+                        let mut retried_empty_response = false;
                         let mut openai_had_error = false;
                         let mut openai_hit_max_steps = false;
-                        let mut repeat_call_counts: std::collections::HashMap<(String, String), usize> =
-                            std::collections::HashMap::new();
                         for step in 0..12usize {
+                            if guard.consecutive_duplicates >= 2 {
+                                openai_had_error = true;
+                                let _ = tx.send(Err("Stopped after repeated duplicate tool calls.".into()));
+                                break;
+                            }
                             if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
                                 break;
                             }
@@ -16465,6 +17020,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             let mut streamed_thinking = String::new();
                             let mut think_parser = persistent_agent::ThinkTagStreamParser::new();
                             let mut sse_error: Option<String> = None;
+                            let mut finished_calls = false;
+                            let mut corrupt_chunk = false;
                             // Accumulate streamed tool_calls indexed by delta index
                             let mut acc_tools: std::collections::BTreeMap<usize, (String, String, String)> =
                                 std::collections::BTreeMap::new();
@@ -16495,8 +17052,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             continue;
                                         }
                                         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+                                            corrupt_chunk = true;
                                             continue;
                                         };
+                                        finished_calls |= matches!(chunk.pointer("/choices/0/finish_reason").and_then(|s| s.as_str()), Some("tool_calls" | "stop"));
                                         if let Some(err) = chunk.get("error") {
                                             let em = err
                                                 .get("message")
@@ -16594,6 +17153,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                             }
                                                         }
                                                     }
+                                                    if idx >= 128 { corrupt_chunk = true; continue; }
                                                     let entry = acc_tools.entry(idx).or_insert_with(|| {
                                                         (String::new(), String::new(), String::new())
                                                     });
@@ -16612,7 +17172,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                     if let Some(args_val) = tc.pointer("/function/arguments") {
                                                         if let Some(args) = args_val.as_str() {
                                                             entry.2.push_str(args);
-                                                        } else if args_val.is_object() || args_val.is_array() {
+                                                        } else {
                                                             entry.2 = args_val.to_string();
                                                         }
                                                     }
@@ -16646,11 +17206,6 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 let raw = raw_non_sse.trim();
                                 let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
                                     let msg = if !stderr.is_empty() { stderr } else { raw.to_string() };
-                                    if use_tools && !retried_without_tools && step == 0 {
-                                        use_tools = false;
-                                        retried_without_tools = true;
-                                        continue;
-                                    }
                                     openai_had_error = true;
                                     let _ = tx.send(Err(format!("BYOK `{}` failed: {msg}", bg_conn.name)));
                                     break;
@@ -16711,15 +17266,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 duration_ms: None,
                                             }));
                                         }
-                                        streamed_text = vis_all.clone();
-                                        let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
-                                            message_id: format!("byok-reply-{step}"),
-                                            text_delta: if vis_all.trim().is_empty() {
-                                                format!("({} returned empty text)", bg_conn.name)
-                                            } else {
-                                                vis_all
-                                            },
-                                        }));
+                                        if !vis_all.trim().is_empty() {
+                                            streamed_text = vis_all.clone();
+                                            let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                                message_id: format!("byok-reply-{step}"), text_delta: vis_all,
+                                            }));
+                                        }
                                     }
                                 }
                             } else {
@@ -16757,41 +17309,36 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         text_delta: vis_tail,
                                     }));
                                 }
+                                if !acc_tools.is_empty() && (!exit_ok || corrupt_chunk || !(stop_parsing || finished_calls)) {
+                                    openai_had_error = true;
+                                    let _ = tx.send(Err("Incomplete tool stream. No calls from this response were run.".into()));
+                                    break;
+                                }
                                 for (idx, (id, name, args_str)) in &acc_tools {
-                                    if !name.is_empty() {
-                                        let cid = if id.is_empty() { format!("tc-{step}-{idx}") } else { id.clone() };
-                                        tool_calls.push(serde_json::json!({
-                                            "id": cid,
-                                            "type": "function",
-                                            "function": { "name": name, "arguments": args_str }
-                                        }));
-                                    }
+                                    let cid = if id.is_empty() { format!("tc-{step}-{idx}") } else { id.clone() };
+                                    tool_calls.push(serde_json::json!({
+                                        "id": cid, "type": "function",
+                                        "function": { "name": name, "arguments": args_str }
+                                    }));
                                 }
                             }
 
                             if !tool_calls.is_empty() {
+                                if !exit_ok {
+                                    openai_had_error = true;
+                                    let _ = tx.send(Err("Tool response was interrupted before dispatch.".into()));
+                                    break;
+                                }
+                                let inputs = normalize_tool_calls(&mut tool_calls, step);
                                 messages.push(serde_json::json!({
                                     "role": "assistant",
                                     "content": if streamed_text.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(streamed_text.clone()) },
                                     "tool_calls": tool_calls
                                 }));
                                 let mut screenshots = Vec::new();
-                                let mut seen_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-                                for (ti, tc) in tool_calls.iter().enumerate() {
-                                    let raw_call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("tc").to_string();
-                                    let call_id = if seen_call_ids.insert(raw_call_id.clone()) {
-                                        raw_call_id
-                                    } else {
-                                        format!("{raw_call_id}-{ti}")
-                                    };
+                                for (ti, (tc, parsed_args)) in tool_calls.iter().zip(inputs).enumerate() {
+                                    let call_id = tc["id"].as_str().unwrap_or_default().to_owned();
                                     let fn_name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
-                                    let fn_args_raw = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                                    let parsed_args: Result<serde_json::Value, String> = if fn_args_raw.trim().is_empty() {
-                                        Ok(serde_json::json!({}))
-                                    } else {
-                                        serde_json::from_str::<serde_json::Value>(fn_args_raw)
-                                            .map_err(|e| format!("Invalid JSON arguments for `{fn_name}`: {e}"))
-                                    };
                                     let cid = format!("{call_id}-{step}-{ti}");
                                     let (summary, full_out, is_err_tool, vision_png) = match parsed_args {
                                         Err(parse_err) => {
@@ -16800,7 +17347,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 tool_name: fn_name.clone(),
                                                 title: fn_name.clone(),
                                                 target_path: None,
-                                                raw_input: serde_json::json!({ "raw_arguments": fn_args_raw }),
+                                                raw_input: serde_json::json!({}),
                                             }));
                                             (format!("{fn_name}: invalid arguments"), parse_err, true, None)
                                         }
@@ -16818,20 +17365,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 target_path: fn_args.get("path").and_then(|v| v.as_str()).map(|p| bg_cwd.join(p)),
                                                 raw_input: fn_args.clone(),
                                             }));
-                                            let loop_key = (fn_name.clone(), fn_args.to_string());
-                                            let count = repeat_call_counts.entry(loop_key).or_insert(0);
-                                            *count += 1;
-                                            if *count >= 3 {
-                                                (
-                                                    format!("Loop guard: skipped repeated `{fn_name}`"),
-                                                    format!("Blocked repeated identical tool call `{fn_name}` ({count}x). Change parameters or summarize the result for the user."),
-                                                    true,
-                                                    None,
-                                                )
-                                            } else {
-                                                let (s, o, _tp, err, png) = run_local_tool(&fn_name, &fn_args);
-                                                (s, o, err, png)
-                                            }
+                                            let (s, o, _, err, png) = run_local_tool(&mut guard, &fn_name, &fn_args);
+                                            (s, o, err, png)
                                         }
                                     };
                                     let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {
@@ -16884,16 +17419,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 continue;
                             }
 
-                            if saw_sse && streamed_text.trim().is_empty() && streamed_thinking.trim().is_empty() {
-                                if !exit_ok && !stderr.is_empty() {
-                                    openai_had_error = true;
-                                    let _ = tx.send(Err(format!("BYOK `{}` failed: {stderr}", bg_conn.name)));
-                                } else {
-                                    let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
-                                        message_id: format!("byok-reply-{step}"),
-                                        text_delta: format!("({} returned empty text)", bg_conn.name),
-                                    }));
+                            if streamed_text.trim().is_empty() {
+                                if exit_ok && !retried_empty_response && step < 11 {
+                                    retried_empty_response = true;
+                                    continue;
                                 }
+                                openai_had_error = true;
+                                let _ = tx.send(Err(format!("{} returned no text or tool calls.", bg_conn.name)));
                             }
                             break;
                         }
@@ -17051,6 +17583,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     let mut cache_read_tok = 0u64;
                                     let mut anth_blocks: Vec<serde_json::Value> = Vec::new();
                                     let mut anth_json_deltas: Vec<String> = Vec::new();
+                                    let mut unfinished = std::collections::HashSet::new();
+                                    let mut corrupt_input = false;
                                     let mut stop_parsing = false;
                                     if !stdin_failed {
                                         if let Some(stdout) = child.stdout.take() {
@@ -17076,6 +17610,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                         continue;
                                                     }
                                             let Ok(ev) = serde_json::from_str::<serde_json::Value>(data) else {
+                                                corrupt_input = true;
                                                 continue;
                                             };
                                             match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
@@ -17094,14 +17629,24 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                             anth_blocks.push(serde_json::Value::Null);
                                                             anth_json_deltas.push(String::new());
                                                         }
-                                                        anth_blocks[index] = ev.get("content_block").cloned().unwrap_or_default();
+                                                        let block = ev.get("content_block").cloned().unwrap_or_default();
+                                                        if !block.is_object() { continue; }
+                                                        if block["type"] == "tool_use" { unfinished.insert(index); }
+                                                        anth_json_deltas[index].clear();
+                                                        anth_blocks[index] = block;
                                                     }
                                                 }
                                                 "content_block_stop" => {
                                                     if let Some(index) = ev.get("index").and_then(|v| v.as_u64()).map(|n| n as usize) {
+                                                        unfinished.remove(&index);
                                                         if let (Some(block),Some(raw_input)) = (anth_blocks.get_mut(index),anth_json_deltas.get(index)) {
                                                             if !raw_input.is_empty() {
-                                                                block["input"] = serde_json::from_str(raw_input).unwrap_or_else(|_| serde_json::json!({}));
+                                                                match serde_json::from_str::<serde_json::Value>(raw_input) {
+                                                                    Ok(input) if input.is_object() => block["input"] = input,
+                                                                    Ok(_) | Err(_) => {
+                                                                        block["input"] = serde_json::Value::Null;
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -17253,10 +17798,24 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     anth_had_error = true;
                                     let _ = tx.send(Err(format!("BYOK `{}` failed: {}", bg_conn.name, stderr_str.trim())));
                                 }
+                                if saw_sse && (!exit_ok || corrupt_input) && !anth_had_error && !byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                    anth_had_error = true;
+                                    let _ = tx.send(Err("Incomplete Anthropic stream. No tools were run.".into()));
+                                }
+                                for index in unfinished {
+                                    if let Some(block) = anth_blocks.get_mut(index) { block["input"] = serde_json::Value::Null; }
+                                }
+                                anth_blocks.retain(|b| b.is_object());
                                 // Preserve the assistant's exact blocks (including thinking
                                 // signatures) when returning native tool results to Anthropic.
                                 for step in 0..11usize {
+                                        if guard.consecutive_duplicates >= 2 {
+                                            anth_had_error = true;
+                                            let _ = tx.send(Err("Stopped after repeated duplicate tool calls.".into()));
+                                            break;
+                                        }
                                     if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) || anth_had_error { break; }
+                                    let valid_inputs = prepare_anthropic_tools(&mut anth_blocks, step);
                                     let calls: Vec<serde_json::Value> = anth_blocks.iter().filter(|b|
                                         b.get("type").and_then(|v| v.as_str()) == Some("tool_use")).cloned().collect();
                                     if calls.is_empty() { break; }
@@ -17272,7 +17831,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let _ = tx.send(Ok(AcpStreamEvent::ToolCallStarted {call_id:card_id.clone(),
                                             tool_name:name.to_string(),title:path.as_ref().map(|p| p.display().to_string())
                                                 .unwrap_or_else(|| name.to_string()),raw_input:args.clone(),target_path:path}));
-                                        let (summary,output,_,is_error,vision_png) = run_local_tool(name,&args);
+                                        let (summary,output,_,is_error,vision_png) = if valid_inputs[i] {
+                                            run_local_tool(&mut guard, name, &args)
+                                        } else {
+                                            ("Invalid tool call".into(), "Resend the tool with a unique ID, name and complete JSON object.".into(), None, true, None)
+                                        };
                                         let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {call_id:card_id,is_error,summary,
                                             diff_hunks:acp_client::tool_diff_from_output(&output),full_output:output.clone()}));
                                         let mut content = serde_json::json!(output.chars().take(4_000).collect::<String>());
@@ -17400,9 +17963,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         }
                         let mut native_had_error = false;
                         let mut native_hit_max_steps = false;
-                        let mut native_repeat_counts: std::collections::HashMap<(String, String), usize> =
-                            std::collections::HashMap::new();
                         for step in 0..12usize {
+                            if guard.consecutive_duplicates >= 2 {
+                                native_had_error = true;
+                                let _ = tx.send(Err("Stopped after repeated duplicate tool calls.".into()));
+                                break;
+                            }
                             if byok_cancel_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
                             let mut payload = if mode == "gemini" {
                                 serde_json::json!({"system_instruction":{"parts":[{"text":sys_prompt_shared}]},
@@ -17457,7 +18023,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 calls.push((
                                                     format!("gemini-{step}-{i}"),
                                                     name.to_string(),
-                                                    Ok(call.get("args").cloned().unwrap_or_else(|| serde_json::json!({}))),
+                                                    tool_arguments(call.get("args")),
                                                 ));
                                             }
                                         }
@@ -17470,14 +18036,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                         let id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
                                         if !name.is_empty() && !id.is_empty() {
-                                            let parsed_args = match item.get("arguments") {
-                                                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
-                                                    serde_json::from_str::<serde_json::Value>(s)
-                                                        .map_err(|e| format!("Invalid JSON arguments for `{name}`: {e}"))
-                                                }
-                                                Some(v) if v.is_object() => Ok(v.clone()),
-                                                _ => Ok(serde_json::json!({})),
-                                            };
+                                            let parsed_args = tool_arguments(item.get("arguments"));
                                             calls.push((id.to_string(), name.to_string(), parsed_args));
                                         }
                                     }
@@ -17554,20 +18113,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             raw_input: args.clone(),
                                             target_path: path,
                                         }));
-                                        let loop_key = (name.clone(), args.to_string());
-                                        let count = native_repeat_counts.entry(loop_key).or_insert(0);
-                                        *count += 1;
-                                        if *count >= 3 {
-                                            (
-                                                format!("Loop guard: skipped repeated `{name}`"),
-                                                format!("Blocked repeated identical tool call `{name}` ({count}x). Change parameters or summarize the result for the user."),
-                                                true,
-                                                None,
-                                            )
-                                        } else {
-                                            let (s, o, _, err, png) = run_local_tool(&name, &args);
-                                            (s, o, err, png)
-                                        }
+                                        let (s, o, _, err, png) = run_local_tool(&mut guard, &name, &args);
+                                        (s, o, err, png)
                                     }
                                 };
                                 let _ = tx.send(Ok(AcpStreamEvent::ToolCallCompleted {call_id:card_id,is_error,summary,
@@ -17611,6 +18158,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 });
 
                 let target_tid = self.current_thread().id.clone();
+                let origin_root = self.project_path.clone();
                 cx.spawn(async move |this, cx| {
                     let mut finished = false;
                     let mut had_error = false;
@@ -17618,17 +18166,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(45))
                             .await;
-                        let mut batch = Vec::new();
-                        loop {
-                            match rx.try_recv() {
-                                Ok(item) => batch.push(item),
-                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                    finished = true;
-                                    break;
-                                }
-                            }
-                        }
+                        let (batch, disconnected) = stream_batch(&rx);
+                        finished = disconnected;
+                        if turn_cancelled.load(std::sync::atomic::Ordering::SeqCst) { break; }
                         if batch.is_empty() && !finished {
                             continue;
                         }
@@ -17669,7 +18209,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                                 output_tokens,
                                             );
                                         }
-                                        ws.apply_event_to_target(in_chat, &target_tid, ev);
+                                        ws.route_stream_event(&origin_root, in_chat, &target_tid, ev);
                                         if is_done {
                                             finished = true;
                                         }
@@ -17677,27 +18217,32 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     Err(err_msg) => {
                                         had_error = true;
                                         ws.settings_status_toast = format!("BYOK error: {err_msg}");
-                                        ws.apply_event_to_target(in_chat, &target_tid, AcpStreamEvent::Error {
+                                        ws.route_stream_event(&origin_root, in_chat, &target_tid, AcpStreamEvent::Error {
                                             code: "byok-stream".into(),
                                             message: err_msg,
                                         });
                                     }
                                 }
                             }
-                            if ws.transcript_auto_follow {
+                            let visible = ws.is_chat_pool_active() == in_chat && ws.current_thread().id == target_tid
+                                && (in_chat || ws.project_path == origin_root);
+                            let owns_turn = std::sync::Arc::ptr_eq(&turn_cancelled, &ws.ai_cancel_flag);
+                            if visible && ws.transcript_auto_follow {
                                 ws.transcript_scroll_handle.scroll_to_bottom();
                             }
                             if finished {
-                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
-                                ws.mascot_agent_running = false;
-                                ws.ai_turn_started_at = None;
-                                ws.notify_ai_turn_result(
+                                if in_chat || ws.project_path == origin_root {
+                                    ws.sync_target_thread_to_pool(in_chat, &target_tid);
+                                }
+                                if owns_turn {
+                                    ws.mascot_agent_running = false;
+                                    ws.ai_turn_started_at = None;
+                                }
+                                ws.notify_stream_result(visible && owns_turn, &origin_root,
                                     had_error,
                                     &target_tid,
                                     if had_error { "BYOK request failed" } else { "Response completed" },
                                 );
-                            } else {
-                                ws.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
                             cx.notify();
                         });
@@ -17868,6 +18413,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             if !self.prompt_queue.iter().any(|p| p.text == "/compact" && p.in_chat == self.is_chat_pool_active() && p.thread_id == self.current_thread().id && p.project_path == self.project_path) {
                 self.prompt_queue.push(QueuedPrompt {
                     text: "/compact".into(),
+                    automatic: true,
                     attachments: Vec::new(),
                     in_chat: self.is_chat_pool_active(),
                     thread_id: self.current_thread().id.clone(),
@@ -18373,12 +18919,35 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         }
     }
 
+    fn restore_dock_focus(&mut self) {
+        if self.mode != WorkspaceMode::Editor || self.settings_open || self.standalone_page != StandalonePage::None { return; }
+        if !hidden_input(self.input_target, &self.docks, self.ai_panel_fullscreen) { return; }
+        self.input_target = if self.active_tab_idx.is_some() && !self.ai_panel_fullscreen {
+            InputTarget::Editor
+        } else { InputTarget::None };
+        self.input_all_selected = false;
+        self.composer_popup = None;
+        self.clear_terminal_overlays();
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _win: &mut Window, cx: &mut Context<Self>) {
+        self.restore_dock_focus();
         let ks = &ev.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
         let key = ks.key.as_str();
+
+        if !self.pending_tab_close.is_empty() {
+            match key {
+                "escape" => self.pending_tab_close.clear(),
+                "enter" if !ev.is_held => self.finish_tab_close(true),
+                _ => {}
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         if self.review_note_target.is_some() {
             match key {
@@ -18451,10 +19020,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     .and_then(|i| self.open_tabs.get(i))
                     .and_then(|tab| match &tab.kind {
                         OpenDocumentKind::Code(ed) => {
-                            let syms = v113_features::extract_file_symbols(
-                                &tab.path.to_string_lossy(),
-                                &ed.buffer.rope.to_string(),
-                            );
+                            let syms = v113_features::symbols_for_picker(self, tab, ed);
                             let q = self.symbol_jump_query.trim().to_ascii_lowercase();
                             syms.into_iter()
                                 .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.kind.contains(&q))
@@ -18521,6 +19087,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 .as_ref()
                 .is_some_and(|tid| self.fleet_task_ptys.contains_key(tid));
         if self.input_target == InputTarget::TerminalInput
+            && self.standalone_page == StandalonePage::None && !self.settings_open
             && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some() || fleet_pty_active)
         {
             if ctrl && !shift && key == "`" {
@@ -18528,63 +19095,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
                 return;
             }
-            if ctrl && !shift && key == "f" {
-                self.terminal_search_open = !self.terminal_search_open;
-                if !self.terminal_search_open {
-                    self.terminal_search_query.clear();
-                }
+            if !fleet_pty_active && self.terminal_overlay_key(ev, cx) {
+                cx.stop_propagation();
                 cx.notify();
                 return;
-            }
-            if self.terminal_search_open {
-                if key == "escape" {
-                    self.terminal_search_open = false;
-                    self.terminal_search_query.clear();
-                    self.terminal_search_match_idx = 0;
-                    cx.notify();
-                    return;
-                }
-                if key == "enter" {
-                    let active_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
-                        self.split_interactive_pty.as_ref()
-                    } else {
-                        self.interactive_pty.as_ref()
-                    };
-                    if let Some(pty) = active_pty {
-                        let hits = crate::v113_features::search_terminal_rows(
-                            &pty.plain_rows(),
-                            &self.terminal_search_query,
-                        );
-                        if !hits.is_empty() {
-                            if shift {
-                                self.terminal_search_match_idx = if self.terminal_search_match_idx == 0 {
-                                    hits.len() - 1
-                                } else {
-                                    self.terminal_search_match_idx - 1
-                                };
-                            } else {
-                                self.terminal_search_match_idx =
-                                    (self.terminal_search_match_idx + 1) % hits.len();
-                            }
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                if key == "backspace" {
-                    self.terminal_search_query.pop();
-                    self.terminal_search_match_idx = 0;
-                    cx.notify();
-                    return;
-                }
-                if let Some(kc) = ev.keystroke.key_char.as_deref() {
-                    if !ctrl && !alt && !kc.is_empty() {
-                        self.terminal_search_query.push_str(kc);
-                        self.terminal_search_match_idx = 0;
-                        cx.notify();
-                        return;
-                    }
-                }
             }
             if ctrl && !shift && key == "c" {
                 if let (Some(a), Some(b)) = (self.terminal_sel_anchor, self.terminal_sel_end) {
@@ -18633,7 +19147,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     if fleet_pty_active {
                         if let Some(pty) = self.fleet_active_terminal_task_id.as_ref()
                             .and_then(|tid| self.fleet_task_ptys.get_mut(tid)) {
-                            let _ = pty.write_paste(&text);
+                            if let Err(error) = pty.write_paste(&text) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                         }
                     } else {
                         let target_pty = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
@@ -18642,7 +19156,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             &mut self.interactive_pty
                         };
                         if let Some(pty) = target_pty {
-                            let _ = pty.write_paste(&text);
+                            if let Err(error) = pty.write_paste(&text) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                         }
                     }
                     cx.notify();
@@ -18660,7 +19174,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         // Full-screen TUIs own their own scrollback: forward the key instead
                         // of swallowing it (set_scrollback is a no-op in alt-screen).
                         let seq = if key == "pageup" { "\x1b[5~" } else { "\x1b[6~" };
-                        let _ = pty.write_input(seq);
+                        if let Err(error) = pty.write_input(seq) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                     } else {
                         let cur = pty.scrollback();
                         if key == "pageup" {
@@ -18713,7 +19227,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 if fleet_pty_active {
                     if let Some(tid) = self.fleet_active_terminal_task_id.clone() {
                         if let Some(pty) = self.fleet_task_ptys.get_mut(&tid) {
-                            let _ = pty.write_input(&seq);
+                            if let Err(error) = pty.write_input(&seq) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                         }
                     }
                 } else {
@@ -18723,7 +19237,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         &mut self.interactive_pty
                     };
                     if let Some(pty) = target_pty {
-                        let _ = pty.write_input(&seq);
+                        if let Err(error) = pty.write_input(&seq) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                     }
                 }
                 cx.notify();
@@ -18744,7 +19258,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             return;
         }
         if key == "f5" && !ctrl && !alt && self.input_target != InputTarget::TerminalInput {
-            self.start_real_debug_session(cx);
+            if shift { self.stop_real_debug_session(); } else { self.start_real_debug_session(cx); }
             cx.notify();
             return;
         }
@@ -18841,6 +19355,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             match key {
                 "o" if shift => {
                     self.symbol_jump_open = !self.symbol_jump_open;
+                    self.editor_ext_symbols.clear();
+                    if self.symbol_jump_open { self.request_editor_provider("sym", None); }
                     self.symbol_jump_query.clear();
                     self.symbol_jump_selected = 0;
                     self.project_dashboard_open = false;
@@ -19100,7 +19616,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
                 "space" => {
                     if self.input_target == InputTarget::Editor {
-                        self.trigger_lsp_completions();
+                        if shift {
+                            self.trigger_editor_signature_help();
+                        } else {
+                            self.trigger_lsp_completions();
+                        }
                         cx.notify();
                     }
                     return;
@@ -19264,6 +19784,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(0));
                                         let range = sel.range();
                                         let before = ev_state.selections.clone();
+                                        let txt = txt.replace("\r\n", "\n");
                                         let after = vec![Selection::caret(range.start + txt.len())];
                                         if ev_state.buffer.apply_edits(
                                             vec![TextEdit {
@@ -19276,7 +19797,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         ) {
                                             ev_state.selections = after;
                                             *is_dirty = true;
-                                            ev_state.recompute_basic_folds();
+                                            ev_state.pending_change_since = Some(std::time::Instant::now());
                                         }
                                     }
                                 }
@@ -20140,6 +20661,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
             }
             InputTarget::AiComposer => {
+                if key == "enter" && ev.is_held && !shift { return; }
                 let draft_now = self.current_thread().draft_input.clone();
                 let slash_q = if draft_now.starts_with('/') && !draft_now.contains(' ') {
                     Some(draft_now[1..].to_ascii_lowercase())
@@ -20452,11 +20974,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     if let Some(tid) = self.fleet_active_terminal_task_id.clone() {
                         if let Some(pty) = self.fleet_task_ptys.get_mut(&tid) {
                             if let Some(ch) = typed_str {
-                                let _ = pty.write_input(ch);
+                                if let Err(error) = pty.write_input(ch) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                             } else if key == "enter" {
-                                let _ = pty.write_input("\r");
+                                if let Err(error) = pty.write_input("\r") { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                             } else if key == "backspace" {
-                                let _ = pty.write_input("\x7f");
+                                if let Err(error) = pty.write_input("\x7f") { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                             }
                             cx.notify();
                             return;
@@ -20469,7 +20991,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
                 if let Some(pty) = &mut self.interactive_pty {
                     if let Some(ch) = typed_str {
-                        let _ = pty.write_input(ch);
+                        if let Err(error) = pty.write_input(ch) { self.settings_status_toast = format!("Terminal input failed: {error}"); }
                     }
                 } else if key == "backspace" {
                     self.terminal_input.pop();
@@ -20484,7 +21006,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
             }
             InputTarget::GitCommitMsg => {
-                if key == "backspace" {
+                if matches!(key, "up" | "down") {
+                    let input = self.git_inputs.entry(self.project_path.clone()).or_default();
+                    self.git_commit_draft = input.0.navigate(&self.git_commit_draft, key == "up");
+                } else if key == "backspace" {
                     self.git_commit_draft.pop();
                     self.notify_mascot_typing();
                 } else if key == "enter" {
@@ -20836,6 +21361,29 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         }
                     }
                 }
+                let page = self.editor_visible_rows().saturating_sub(1).max(1);
+                if matches!(key, "up" | "down" | "pageup" | "pagedown") {
+                    if let Some(idx) = self.active_tab_idx {
+                        if let Some(OpenTab {kind:OpenDocumentKind::Code(ed),..}) = self.open_tabs.get(idx) {
+                            let (layout,_) = self.editor_layout(ed,self.split_focused_right);
+                            let (row,col) = layout.position(&ed.buffer,ed.active_point());
+                            let sel = ed.selections.first().copied().unwrap_or(Selection::caret(0));
+                            let goal = sel.goal_column.unwrap_or(col as u32);
+                            let distance = if key.starts_with("page") {page} else {1};
+                            let target = if key.ends_with("up") {row.saturating_sub(distance)}
+                                else {(row + distance).min(layout.total.saturating_sub(1))};
+                            let head = ed.buffer.point_to_byte(layout.hit(&ed.buffer,target,goal as usize));
+                            if let OpenDocumentKind::Code(editor) = &mut self.open_tabs[idx].kind {
+                                editor.selections = vec![Selection {anchor:if shift {sel.anchor} else {head},head,goal_column:Some(goal)}];
+                            }
+                            self.clear_editor_completions();
+                            self.ensure_editor_cursor_visible();
+                            self.sync_status_from_active_tab();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
                 let mut edited = false;
                 if let Some(idx) = self.active_tab_idx {
                     if let Some(OpenTab {
@@ -20847,43 +21395,29 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     {
                         let head = ev_state.selections.first().map(|s| s.head).unwrap_or(0);
                         let before = ev_state.selections.clone();
+                        let select_to = |next| {
+                            let anchor = if shift { before.first().map_or(head, |s| s.anchor) } else { next };
+                            vec![Selection { anchor, head: next, goal_column: None }]
+                        };
                         match key {
-                            "up" => {
-                                let pt = ev_state.buffer.byte_to_point(head);
-                                let next_row = pt.row.saturating_sub(1);
-                                let b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: next_row,
-                                    column: pt.column,
-                                });
-                                ev_state.selections = vec![Selection::caret(b)];
+                            "left" | "right" => {
+                                let right = key == "right";
+                                let selection = before.first().copied().unwrap_or(Selection::caret(head));
+                                let next = if ctrl { ev_state.word_boundary(head, right) }
+                                    else if !shift && !selection.is_empty() {
+                                        if right { selection.range().end } else { selection.range().start }
+                                    } else if right { ev_state.buffer.next_char_boundary(head) }
+                                    else { ev_state.buffer.clamp_char_boundary(head.saturating_sub(1)) };
+                                ev_state.selections = select_to(next);
                             }
-                            "down" => {
-                                let pt = ev_state.buffer.byte_to_point(head);
-                                let max_r = ev_state.buffer.len_lines().saturating_sub(1);
-                                let next_row = (pt.row + 1).min(max_r);
-                                let b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: next_row,
-                                    column: pt.column,
-                                });
-                                ev_state.selections = vec![Selection::caret(b)];
-                            }
-                            "left" => {
-                                let next = ev_state
-                                    .buffer
-                                    .clamp_char_boundary(head.saturating_sub(1));
-                                ev_state.selections = vec![Selection::caret(next)];
-                            }
-                            "right" => {
-                                let next = ev_state.buffer.next_char_boundary(head);
-                                ev_state.selections = vec![Selection::caret(next)];
-                            }
+                            "home" if ctrl => ev_state.selections = select_to(0),
+                            "end" if ctrl => ev_state.selections = select_to(ev_state.buffer.len_bytes()),
                             "home" => {
                                 let pt = ev_state.buffer.byte_to_point(head);
-                                let b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: pt.row,
-                                    column: 0,
-                                });
-                                ev_state.selections = vec![Selection::caret(b)];
+                                let line = ev_state.buffer.line_text(pt.row);
+                                let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+                                let column = if pt.column == indent { 0 } else { indent };
+                                ev_state.selections = select_to(ev_state.buffer.point_to_byte(editor_core::Point { row: pt.row, column }));
                             }
                             "end" => {
                                 let pt = ev_state.buffer.byte_to_point(head);
@@ -20892,26 +21426,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     row: pt.row,
                                     column: len,
                                 });
-                                ev_state.selections = vec![Selection::caret(b)];
-                            }
-                            "pageup" => {
-                                let pt = ev_state.buffer.byte_to_point(head);
-                                let next_row = pt.row.saturating_sub(20);
-                                let b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: next_row,
-                                    column: pt.column,
-                                });
-                                ev_state.selections = vec![Selection::caret(b)];
-                            }
-                            "pagedown" => {
-                                let pt = ev_state.buffer.byte_to_point(head);
-                                let max_r = ev_state.buffer.len_lines().saturating_sub(1);
-                                let next_row = (pt.row + 20).min(max_r);
-                                let b = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: next_row,
-                                    column: pt.column,
-                                });
-                                ev_state.selections = vec![Selection::caret(b)];
+                                ev_state.selections = select_to(b);
                             }
                             "delete" => {
                                 let mut sorted: Vec<Selection> = if ev_state.selections.is_empty() {
@@ -20927,7 +21442,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     let range = if !sel.is_empty() {
                                         sel.range()
                                     } else {
-                                        let end = ev_state.buffer.next_char_boundary(sel.head);
+                                        let end = if ctrl { ev_state.word_boundary(sel.head, true) } else { ev_state.buffer.next_char_boundary(sel.head) };
                                         sel.head..end
                                     };
                                     if range.start < range.end {
@@ -20959,10 +21474,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     let range = if !sel.is_empty() {
                                         sel.range()
                                     } else if sel.head > 0 {
-                                        let start = ev_state
-                                            .buffer
-                                            .clamp_char_boundary(sel.head.saturating_sub(1));
-                                        start..sel.head
+                                        let start = if ctrl { ev_state.word_boundary(sel.head, false) } else {
+                                            ev_state.buffer.clamp_char_boundary(sel.head.saturating_sub(1))
+                                        };
+                                        let pair = !ctrl && self.settings.auto_close_brackets && before.len() == 1
+                                            && matches!(ev_state.buffer.slice_bytes(start..sel.head + 1).as_str(), "()" | "[]" | "{}" | "\"\"" | "''");
+                                        start..sel.head + usize::from(pair)
                                     } else {
                                         0..0
                                     };
@@ -20996,9 +21513,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 let mut delta: isize = 0;
                                 for sel in sorted {
                                     let range = sel.range();
-                                    let new_pos = (range.start as isize + delta + 1).max(0) as usize;
-                                    delta += 1 - (range.end - range.start) as isize;
-                                    edits.push(TextEdit { range, new_text: "\n".to_string() });
+                                    let unit = if self.settings.insert_spaces { " ".repeat(self.settings.tab_size.clamp(1, 8)) } else { "\t".into() };
+                                    let (new_text, caret) = ev_state.newline_at(range.start, &unit);
+                                    let new_pos = (caret as isize + delta).max(0) as usize;
+                                    delta += new_text.len() as isize - range.len() as isize;
+                                    edits.push(TextEdit { range, new_text });
                                     after.push(Selection::caret(new_pos));
                                 }
                                 if ev_state.buffer.apply_edits(edits, before, after.clone(), false) {
@@ -21006,6 +21525,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     *is_dirty = true;
                                     edited = true;
                                 }
+                            }
+                            "tab" if shift || before.iter().any(|s| !s.is_empty()) => {
+                                ev_state.tab_size = self.settings.tab_size.clamp(1, 8);
+                                let unit = if self.settings.insert_spaces { " ".repeat(ev_state.tab_size) } else { "\t".into() };
+                                edited = ev_state.indent_selection(&unit, shift);
+                                *is_dirty |= edited;
                             }
                             "tab" => {
                                 let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(head));
@@ -21016,7 +21541,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     .and_then(|e| e.to_str())
                                     .unwrap_or("")
                                     .to_string();
-                                let mut expanded_snippet: Option<(std::ops::Range<usize>, String)> = None;
+                                let mut expanded_snippet: Option<(std::ops::Range<usize>, String, Selection)> = None;
                                 if sel.is_empty() {
                                     let pt = ev_state.buffer.byte_to_point(head);
                                     let line_txt = ev_state.buffer.line_text(pt.row);
@@ -21034,23 +21559,25 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         .rev()
                                         .collect();
                                     if !word.is_empty() {
-                                        if let Some(body) = self.vsix_runtime.expand_snippet(&tab_ext, &word) {
+                                        if let Some(template) = self.vsix_runtime.snippet_template(&tab_ext, &word) {
                                             let w_start = head.saturating_sub(word.len());
-                                            expanded_snippet = Some((w_start..head, body));
+                                            let (body,selection)=expand_editor_snippet(template,tab_path,w_start,before_caret,self.settings.tab_size,self.settings.insert_spaces);
+                                            expanded_snippet = Some((w_start..head, body,selection));
                                         }
                                     }
                                 }
-                                let (edit_range, insert_txt) = if let Some((r, body)) = expanded_snippet {
-                                    (r, body)
+                                let (edit_range, insert_txt, selection) = if let Some(expansion) = expanded_snippet {
+                                    expansion
                                 } else {
                                     let indent = if self.settings.insert_spaces {
                                         " ".repeat(self.settings.tab_size.clamp(1, 8))
                                     } else {
                                         "\t".to_string()
                                     };
-                                    (range, indent)
+                                    let selection=Selection::caret(range.start+indent.len());
+                                    (range, indent, selection)
                                 };
-                                let after = vec![Selection::caret(edit_range.start + insert_txt.len())];
+                                let after = vec![selection];
                                 if ev_state.buffer.apply_edits(
                                     vec![TextEdit {
                                         range: edit_range,
@@ -21067,7 +21594,18 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             _ => {
                                 if let Some(ch) = typed_str {
-                                    let closing = if self.settings.auto_close_brackets && ev_state.selections.len() <= 1 {
+                                    if self.settings.auto_close_brackets && ev_state.selections.len() == 1
+                                        && ev_state.selections[0].is_empty() && matches!(ch, ")" | "]" | "}" | "\"" | "'")
+                                        && ev_state.buffer.slice_bytes(head..head + 1) == ch
+                                    {
+                                        ev_state.selections = vec![Selection::caret(head + 1)];
+                                        self.ensure_editor_cursor_visible();
+                                        self.sync_status_from_active_tab();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let closing = if self.settings.auto_close_brackets && ev_state.selections.len() <= 1
+                                        && ev_state.should_auto_close(head, ch) {
                                         match ch {
                                             "(" => Some(")"),
                                             "[" => Some("]"),
@@ -21080,7 +21618,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         None
                                     };
                                     let inserted = if let Some(cl) = closing {
-                                        format!("{ch}{cl}")
+                                        let selected = before.first().map(|s| ev_state.buffer.slice_bytes(s.range())).unwrap_or_default();
+                                        format!("{ch}{selected}{cl}")
                                     } else {
                                         ch.to_string()
                                     };
@@ -21112,8 +21651,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                         }
                         if edited {
-                            ev_state.recompute_basic_folds();
-                            self.last_editor_edit_at = Some(std::time::Instant::now());
+                            ev_state.schedule_save();
                         }
                     }
                 }
@@ -21167,18 +21705,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     .vsix_runtime
                                     .language_for_ext(&ext)
                                     .unwrap_or(ext.as_str());
-                                let text = ed.buffer.slice_bytes(0..ed.buffer.len_bytes());
-                                host.notify_change_document(&tab.path, lang_id, &text);
+                                let snapshot = ed.buffer.rope.clone();
+                                host.queue_document_change(&tab.path, lang_id, move || snapshot.to_string());
                             }
                         }
                     }
-                    // VS Code-style live IntelliSense + inline Ghost Text (Tab) + AI FIM debounce + Signature Help
+                    // VS Code-style live IntelliSense + inline Ghost Text (Tab) + Signature Help
                     self.ai_ghost_gen = self.ai_ghost_gen.wrapping_add(1);
-                    self.ai_ghost_last_edit = Some(std::time::Instant::now());
                     if key == "backspace" {
                         let keep = self
                             .active_editor_word_prefix()
-                            .is_some_and(|(_, _, p, _, _)| p.len() >= 2 || p.contains('-'));
+                            .is_some_and(|(_, _, p, _)| p.len() >= 2 || p.contains('-'));
                         if keep {
                             self.refresh_editor_completions_and_ghost(None);
                         } else {
@@ -21187,9 +21724,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     } else if matches!(key, "enter" | "delete" | "tab") {
                         self.clear_editor_completions();
                     } else if let Some(ch) = typed_str {
-                        if matches!(ch, "(" | ",") {
-                            self.trigger_editor_signature_help();
-                        } else if ch == ")" {
+                        if ch == ")" {
                             self.editor_signature_help = None;
                         }
                         if matches!(ch, " " | ";" | ")" | "]" | "}" | "," | "\t") {
@@ -21197,6 +21732,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         } else {
                             self.refresh_editor_completions_and_ghost(Some(ch));
                         }
+                        if matches!(ch, "(" | ",") { self.trigger_editor_signature_help(); }
                     }
                 } else if matches!(
                     key,
@@ -21410,7 +21946,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     .overflow_hidden()
                     .child(
                         v_flex()
-                            .w(px(320.0))
+                            .w(px(self.docks.extensions_width_for(self.last_viewport_w)))
                             .h_full()
                             .min_h_0()
                             .flex_shrink_0()
@@ -21419,6 +21955,32 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             .border_color(t.border_hairline)
                             .overflow_hidden()
                             .child(sidebar_views::render_extensions_body(self, cx)),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .cursor_col_resize()
+                            .hover(|s| s.bg(palette.primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                                    if ev.click_count == 2 {
+                                        this.active_resize = None;
+                                        this.docks.extensions_width = DockLayoutState::default().extensions_width;
+                                        this.persist_docks();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let x: f32 = ev.position.x.into();
+                                    this.active_resize = Some((
+                                        ResizeDragTarget::StandaloneExtensionsSidebar,
+                                        x,
+                                        this.docks.extensions_width_for(this.last_viewport_w),
+                                    ));
+                                }),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -21451,7 +22013,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     ));
                     return row;
                 }
-                if self.docks.left_visible {
+                if self.left_slide.progress > 0.0 {
                     let sidebar = sidebar_views::render_left_sidebar(self, cx);
                     row = row
                         .child(apply_liquid_glass(
@@ -21464,13 +22026,20 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         .child(
                             // Real mouse-draggable vertical divider for Left Sidebar
                             div()
-                                .w(px(4.0))
+                                .w(px(6.0 * self.left_slide.progress)).flex_shrink_0()
                                 .h_full()
                                 .cursor_col_resize()
                                 .hover(|s| s.bg(palette.primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, ev: &MouseDownEvent, _win, _cx| {
+                                    cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                                        if ev.click_count == 2 {
+                                            this.active_resize = None;
+                                            this.docks.left_width = DockLayoutState::default().left_width;
+                                            this.persist_docks();
+                                            cx.notify();
+                                            return;
+                                        }
                                         let x: f32 = ev.position.x.into();
                                         this.active_resize = Some((
                                             ResizeDragTarget::LeftSidebar,
@@ -21488,18 +22057,25 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     center = center.child(center_views::render_bottom_panel(self, cx));
                 } else {
                     center = center.child(center_views::render_editor_center(self, cx));
-                    if self.docks.bottom_visible {
+                    if self.bottom_slide.progress > 0.0 {
                         center = center
                             .child(
                                 // Real mouse-draggable horizontal divider for Bottom Panel
                                 div()
-                                    .h(px(4.0))
+                                    .h(px(4.0 * self.bottom_slide.progress)).flex_shrink_0()
                                     .w_full()
                                     .cursor_row_resize()
                                     .hover(|s| s.bg(palette.primary))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, ev: &MouseDownEvent, _win, _cx| {
+                                        cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                                        if ev.click_count == 2 {
+                                            this.active_resize = None;
+                                            this.docks.bottom_height = DockLayoutState::default().bottom_height;
+                                            this.persist_docks();
+                                            cx.notify();
+                                            return;
+                                        }
                                             let y: f32 = ev.position.y.into();
                                             this.active_resize = Some((
                                                 ResizeDragTarget::BottomPanel,
@@ -21514,19 +22090,26 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
                 row = row.child(center);
 
-                if self.docks.right_visible {
+                if self.right_slide.progress > 0.0 {
                     let ai = modes_views::render_right_ai_panel_interactive(self, cx);
                     row = row
                         .child(
                             // Real mouse-draggable vertical divider for Right AI Panel
                             div()
-                                .w(px(4.0))
+                                .w(px(4.0 * self.right_slide.progress)).flex_shrink_0()
                                 .h_full()
                                 .cursor_col_resize()
                                 .hover(|s| s.bg(palette.primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, ev: &MouseDownEvent, _win, _cx| {
+                                    cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                                        if ev.click_count == 2 {
+                                            this.active_resize = None;
+                                            this.docks.right_width = DockLayoutState::default().right_width;
+                                            this.persist_docks();
+                                            cx.notify();
+                                            return;
+                                        }
                                         let x: f32 = ev.position.x.into();
                                         this.active_resize = Some((
                                             ResizeDragTarget::RightAiPanel,
@@ -21555,17 +22138,40 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
 impl Render for NakrothRootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.standalone_page != StandalonePage::Extensions && self.standalone_ext_detail.is_some() {
+            self.release_extension_media();
+        }
+        for image in self.retired_previews.drain(..) { cx.drop_image(image, Some(window)); }
+        #[cfg(windows)]
+        if !self.embedded_panels.is_empty() {
+            let active = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx));
+            let hidden = self.embedded_panel_obscured();
+            for (id, panel) in &self.embedded_panels {
+                if hidden || !matches!(active.map(|t| &t.kind), Some(OpenDocumentKind::ExtensionWebview { panel_id, .. }) if panel_id == id) {
+                    panel.hide();
+                }
+            }
+        }
         if let Some(osc_clip) = self.pending_osc52_clipboard.take() {
             cx.write_to_clipboard(ClipboardItem::new_string(osc_clip));
         }
+        let now = std::time::Instant::now();
+        self.restore_dock_focus();
+        let animate = self.mode == WorkspaceMode::Editor && window.is_window_active()
+            && self.active_resize.is_none() && !self.settings_open && !self.ai_panel_fullscreen;
+        let left_moving = self.left_slide.advance(self.docks.left_visible, now, animate);
+        let right_moving = self.right_slide.advance(self.docks.right_visible, now, animate);
+        let bottom_moving = self.bottom_slide.advance(self.docks.bottom_visible, now, animate && !self.terminal_maximized);
+        if left_moving || right_moving || bottom_moving { window.request_animation_frame(); }
         let vp = window.viewport_size();
         let vw: f32 = vp.width.into();
         let vh: f32 = vp.height.into();
         if vw > 200.0 { self.last_viewport_w = vw; }
         if vh > 200.0 { self.last_viewport_h = vh; }
         if vw > 200.0 {
-            let max_left = ((vw - 380.0) * 0.42).clamp(180.0, 520.0);
             let max_right = ((vw - 380.0) * 0.52).clamp(260.0, 680.0);
+            let right = if self.docks.right_visible { self.docks.right_width.min(max_right) + 4.0 } else { 0.0 };
+            let max_left = (vw - 276.0 - right).clamp(170.0, 720.0);
             if self.docks.left_width > max_left {
                 self.docks.left_width = max_left;
             }
@@ -21579,7 +22185,21 @@ impl Render for NakrothRootWindow {
                 self.docks.bottom_height = max_bottom;
             }
         }
+        self.follow_editor_changes(window);
         self.window_is_focused = window.is_window_active();
+        if !self.window_is_focused {
+            self.title_bar_press.set(None);
+            self.editor_mouse_selecting = false;
+            self.terminal_sel_dragging = false;
+            self.drag_tab_idx = None;
+            self.drag_explorer_path = None;
+            self.drag_lane_idx = None;
+            self.drag_layer_idx = None;
+            self.v114.thread_history_drag = None;
+            self.v114.update_modal_drag = None;
+            self.terminal_drag = None;
+            if self.active_resize.take().is_some() { self.persist_docks(); }
+        }
         self.backdrop.window_focused = self.window_is_focused;
         let opaque_backdrop_active = !self.custom_bg_frames.is_empty()
             || self.backdrop.effective_kind() != AnimatedSceneKind::StaticNone;
@@ -21624,7 +22244,9 @@ impl Render for NakrothRootWindow {
         };
         let dt_ms = self.last_render_instant.elapsed().as_secs_f32() * 1000.0;
         self.last_render_instant = std::time::Instant::now();
-        if dt_ms > 0.2 && dt_ms < 250.0 {
+        if dt_ms >= 250.0 {
+            self.status.fps_label = "Idle".into();
+        } else if dt_ms > 0.2 {
             self.frame_hud.push_frame_ms(dt_ms);
             let live_fps = self.frame_hud.avg_fps().round() as u32;
             if live_fps > 0 {
@@ -21651,6 +22273,14 @@ impl Render for NakrothRootWindow {
                 let cur_x: f32 = ev.position.x.into();
                 let cur_y: f32 = ev.position.y.into();
                 let left_held = ev.pressed_button == Some(MouseButton::Left);
+                if let Some((split, grab)) = this.terminal_drag {
+                    if left_held {
+                        this.drag_terminal_scrollbar(split, cur_y, grab);
+                        cx.notify();
+                        return;
+                    }
+                    this.terminal_drag = None;
+                }
                 let mut changed = false;
                 // Safety guard: never allow ANY drag/resize/selection state to stay sticky after mouse release!
                 if !left_held {
@@ -21675,6 +22305,7 @@ impl Render for NakrothRootWindow {
                     {
                         changed = true;
                     }
+                    this.terminal_drag = None;
                     if this.active_resize.take().is_some() {
                         this.persist_docks();
                         changed = true;
@@ -21713,7 +22344,12 @@ impl Render for NakrothRootWindow {
                 match target {
                     ResizeDragTarget::LeftSidebar => {
                         let cur_x: f32 = ev.position.x.into();
-                        this.docks.left_width = (start_size + (cur_x - start_coord)).clamp(180.0, 520.0);
+                        this.docks.left_width = (start_size + (cur_x - start_coord)).clamp(170.0, 720.0);
+                    }
+                    ResizeDragTarget::StandaloneExtensionsSidebar => {
+                        let cur_x: f32 = ev.position.x.into();
+                        this.docks.extensions_width = (start_size + cur_x - start_coord).clamp(240.0, 760.0);
+                        this.docks.extensions_width = this.docks.extensions_width_for(this.last_viewport_w).max(240.0);
                     }
                     ResizeDragTarget::RightAiPanel => {
                         let cur_x: f32 = ev.position.x.into();
@@ -21759,6 +22395,7 @@ impl Render for NakrothRootWindow {
                     {
                         changed = true;
                     }
+                    this.terminal_drag = None;
                     if this.active_resize.take().is_some() {
                         this.persist_docks();
                         changed = true;
@@ -21810,6 +22447,8 @@ impl Render for NakrothRootWindow {
                         self.render_standalone_usage_page(cx)
                     } else if self.standalone_page == StandalonePage::Extensions {
                         self.render_standalone_extensions_page(cx)
+                    } else if self.standalone_page == StandalonePage::Ram {
+                        self.render_performance(cx)
                     } else {
                         self.render_mode_body(cx)
                     }),
@@ -21973,7 +22612,7 @@ impl Render for NakrothRootWindow {
         if let Some(conflict) = self.disk_conflict_prompt.clone() {
             root = root.child(v113_features::render_disk_conflict_modal(self, &conflict, cx));
         }
-        if self.confirm_close_modal_open {
+        if self.confirm_close_modal_open || !self.pending_tab_close.is_empty() {
             root = root.child(v113_features::render_confirm_close_modal(self, cx));
         }
         if self.notification_popover_open {
@@ -22466,6 +23105,8 @@ impl Render for NakrothRootWindow {
 mod tests {
     use super::chat_mode_view::*;
     use super::crash::*;
+    use editor_view::EditorViewState;
+    use editor_core::Selection;
     use super::editor_area::*;
     use super::panels::*;
     use super::ports::*;
@@ -22477,14 +23118,260 @@ mod tests {
     use theme_core::{ProjectColorPalette, ProjectIdentityColor};
 
     #[test]
+    fn wrapped_caret_visibility_and_horizontal_scroll_follow_caret() {
+        for ext in ["css","js","rs","py","html","json","go","sql","cs","md","txt"] {
+            let long = format!("\t{ext} {}", "value\u{754c} ".repeat(120));
+            let mut ed = EditorViewState::from_text(1, &format!("header\n\n{long}\n"));
+            ed.selections = vec![Selection::caret(ed.buffer.point_to_byte(editor_core::Point{row:2,column:long.len()}))];
+            ed.viewport.line_height_px = 20.;
+            for cols in [0, 34, 10, 0] {
+                let layout = ed.layout_for(cols, 4);
+                let at = layout.position(&ed.buffer, ed.active_point());
+                let width = if cols==0 { 240. } else { cols as f32*8. };
+                layout.reveal(&mut ed.viewport, at, 7, width, 8., true);
+                let top = (ed.viewport.scroll_offset_y/20.) as usize;
+                assert!((top..top+7).contains(&at.0), "{ext}");
+                assert_eq!(layout.hit(&ed.buffer,at.0,at.1), ed.active_point());
+                if cols == 0 {
+                    assert!(ed.viewport.scroll_offset_x > 0.0 && at.1 as f32*8.0-ed.viewport.scroll_offset_x < width);
+                } else {
+                    assert_eq!(ed.viewport.scroll_offset_x,0.0);
+                    assert!(top > 2 && layout.source_row(top)==2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_thread_ids_resolve_only_within_the_origin_project() {
+        let mut projects = std::collections::HashMap::new();
+        for root in ["one", "two"] {
+            projects.insert(root.to_string(), super::session_ipc::SavedProjectThreads {
+                active_idx: 0, threads: vec![super::AgentThread::new("thread-1", root, root)],
+            });
+        }
+        assert_eq!(super::project_thread(&projects, "two", "thread-1").unwrap().title, "two");
+        assert!(super::project_thread(&projects, "closed", "thread-1").is_none());
+        assert!(super::project_thread(&projects, "one", "deleted").is_none());
+    }
+
+    #[test]
+    fn git_action_queue_only_accepts_index_operations_and_relative_paths() {
+        use super::{GitChange, valid_git_target};
+        for action in [GitChange::Stage, GitChange::Unstage, GitChange::UnstageAll] { assert!(action.index_only()); }
+        for action in [GitChange::Restore, GitChange::RemoveUntracked, GitChange::Checkout, GitChange::Stash, GitChange::Pop] { assert!(!action.index_only()); }
+        assert!(valid_git_target("src/a [1].rs"));
+        for bad in [".", "../test", "src/../../test", "", "/other"] { assert!(!valid_git_target(bad)); }
+    }
+
+    #[test]
+    fn debug_task_resumes_only_after_success_in_its_workspace() {
+        let pending = super::ide_runtime::PendingDebug { root: "original".into(), bin: "fixture".into(), args: vec![], launch: serde_json::Value::Null };
+        assert!(pending.can_start(std::path::Path::new("original"), 0));
+        assert!(!pending.can_start(std::path::Path::new("other"), 0));
+        assert!(!pending.can_start(std::path::Path::new("original"), 1));
+        assert!(!pending.can_start(std::path::Path::new("original"), -1));
+    }
+
+    #[test]
+    fn close_targets_refuse_reordered_or_missing_tabs() {
+        use super::{OpenTab, OpenDocumentKind, close_targets_match};
+        let mut tabs: Vec<_> = ["a", "b"].into_iter().map(|name| OpenTab {
+            path: name.into(), title: name.into(), kind: OpenDocumentKind::Analytics, is_dirty: true,
+        }).collect();
+        let targets = [(1, PathBuf::from("b")), (0, PathBuf::from("a"))];
+        assert!(close_targets_match(&tabs, &targets));
+        tabs.swap(0, 1);
+        assert!(!close_targets_match(&tabs, &targets));
+        assert!(!close_targets_match(&[], &targets));
+    }
+
+    #[test]
+    fn trim_preserves_blank_lines_and_final_newline_choice() {
+        use super::{BufferId, TextBuffer, Selection, trim_line_ends};
+        for (input, output) in [("a \t\n\n", "a\n\n"), ("a   ", "a"), ("\n\n", "\n\n"), ("", "")] {
+            let mut buf = TextBuffer::from_str(BufferId(1), input);
+            let mut cursors = vec![Selection::caret(input.len())];
+            assert_eq!(trim_line_ends(&mut buf, &mut cursors), input != output);
+            assert_eq!(buf.rope.to_string(), output);
+            assert_eq!(cursors[0].head, output.len());
+            assert!(!trim_line_ends(&mut buf, &mut cursors));
+            if input != output { buf.undo(); assert_eq!(buf.rope.to_string(), input); }
+        }
+    }
+
+    #[test]
+    fn snippets_select_utf8_placeholder_and_indent_following_lines() {
+        let (text,selection)=super::expand_editor_snippet("🚀${1:élément}\n\t$TM_FILENAME_BASE$0",std::path::Path::new("demo.rs"),4,"    prefix",2,true);
+        assert_eq!(text,"🚀élément\n      demo");
+        assert_eq!(&text[selection.anchor-4..selection.head-4],"élément");
+    }
+
+    #[test]
+    fn provider_replies_require_matching_document_cursor_version_and_request() {
+        use super::*;
+        let mut ed = EditorViewState::new(TextBuffer::from_str(BufferId(1), "🚀élément"));
+        ed.selections = vec![Selection::caret(4)];
+        assert_eq!(symbol_at_byte("🚀élément", 4), "élément");
+        assert_eq!(ed.buffer.byte_to_utf16_col(4), (0, 2));
+        let mut tab = OpenTab { title: "demo".into(), path: "demo.rs".into(), kind: OpenDocumentKind::Code(ed), is_dirty: false };
+        let req = ProviderRequest { id: "def-1".into(), path: tab.path.clone(), version: 0, caret: Some(4) };
+        assert!(req.matches("def-1", &tab));
+        assert!(!req.matches("def-2", &tab));
+        tab.path = "other.rs".into();
+        assert!(!req.matches("def-1", &tab));
+        tab.path = req.path.clone();
+        if let OpenDocumentKind::Code(ed) = &mut tab.kind { ed.selections[0] = Selection::caret(0); }
+        assert!(!req.matches("def-1", &tab));
+        if let OpenDocumentKind::Code(ed) = &mut tab.kind { ed.selections[0] = Selection::caret(4); ed.buffer.version += 1; }
+        assert!(!req.matches("def-1", &tab));
+    }
+
+    #[test]
+    fn extension_unicode_edits_preserve_original_offsets_and_undo() {
+        use super::{extension_byte, extension_transaction, TextBuffer, BufferId, Selection, TextEdit};
+        let mut buf = TextBuffer::from_str(BufferId(1), "a🚀bcé\nend");
+        assert_eq!(extension_byte(&buf, 0, 2), None);
+        assert_eq!(extension_byte(&buf, 0, 3), Some(5));
+        assert_eq!(extension_byte(&buf, 0, 7), None);
+        let before = vec![Selection::caret(9)];
+        let changes = vec![TextEdit { range: 0..1, new_text: "long".into() }, TextEdit { range: 5..7, new_text: "x".into() }];
+        assert!(extension_transaction(&buf, &before, vec![changes[0].clone(), changes[0].clone()]).is_none());
+        let (changes, after) = extension_transaction(&buf, &before, changes).unwrap();
+        assert_eq!(after, [Selection::caret(11)]);
+        assert!(buf.apply_edits(changes, before.clone(), after, false));
+        assert_eq!(buf.line_text(0), "long🚀xé");
+        assert_eq!(buf.undo(), Some(before));
+        assert_eq!(buf.line_text(0), "a🚀bcé");
+    }
+
+    #[test]
+    fn hidden_docks_release_keyboard_without_stealing_modal_focus() {
+        use super::{hidden_input, InputTarget::*};
+        let docks = DockLayoutState { left_visible:false, right_visible:false, bottom_visible:false, ..Default::default() };
+        assert!(hidden_input(AiComposer, &docks, false));
+        assert!(hidden_input(TerminalInput, &docks, false));
+        assert!(hidden_input(GitCommitMsg, &docks, false));
+        assert!(!hidden_input(AiComposer, &docks, true));
+        assert!(!hidden_input(CommandPalette, &docks, false));
+        assert!(!hidden_input(Editor, &docks, false));
+    }
+
+    #[test]
+    fn dock_slide_reverses_without_jumping() {
+        let now = std::time::Instant::now();
+        let mut slide = super::DockSlide::new(false);
+        assert!(slide.advance(true, now, true));
+        let half = now + std::time::Duration::from_millis(75);
+        assert!(slide.advance(true, half, true));
+        let width = slide.progress;
+        assert!(width > 0.0 && width < 1.0);
+        assert!(slide.advance(false, half, true));
+        assert!((slide.progress - width).abs() < 1e-5);
+        assert!(!slide.advance(false, half, false));
+        assert_eq!(slide.progress, 0.0);
+    }
+
+    #[test]
+    fn stream_batches_are_bounded_ordered_and_drain_before_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(super::stream_batch(&rx), (Vec::new(), false));
+        for index in 0..300 { tx.send(index).unwrap(); }
+        drop(tx);
+        for start in [0, 128] {
+            let (items, end) = super::stream_batch(&rx);
+            assert!(!end);
+            assert_eq!(items, (start..start+128).collect::<Vec<_>>());
+        }
+        assert_eq!(super::stream_batch(&rx), ((256..300).collect(), true));
+    }
+
+    #[test]
+    fn shell_result_only_updates_the_original_message() {
+        use super::TranscriptBlock::AssistantMarkdown;
+        let mut messages = vec![
+            AssistantMarkdown { message_id: "a".into(), text: "running".into() },
+            AssistantMarkdown { message_id: "b".into(), text: "next".into() },
+        ];
+        assert!(super::finish_shell_block(&mut messages, "a", "output".into()));
+        assert!(matches!(&messages[0], AssistantMarkdown {text, ..} if text == "output"));
+        assert!(matches!(&messages[1], AssistantMarkdown {text, ..} if text == "next"));
+        messages.clear();
+        assert!(!super::finish_shell_block(&mut messages, "a", "stale".into()));
+    }
+
+    #[test]
+    fn malformed_tool_arguments_are_rejected_before_dispatch() {
+        use serde_json::json;
+        for value in [json!("{"), json!("[1]"), json!("true"), json!(42), json!([]), json!(null)] {
+            let mut calls = [json!({"function":{"name":"write_file","arguments":value}})];
+            assert!(super::normalize_tool_calls(&mut calls, 1)[0].is_err(), "accepted {value}");
+        }
+        for mut bad in [json!(42), json!({"function":false}), json!({})] {
+            assert!(super::normalize_tool_calls(std::slice::from_mut(&mut bad), 1)[0].is_err());
+        }
+    }
+
+    #[test]
+    fn tool_call_ids_are_stable_and_object_arguments_survive() {
+        use serde_json::json;
+        let mut calls = vec![
+            json!({"id":"tc-0-1", "function":{"name":"read_file", "arguments":{"path":"src/test.rs"}}}),
+            json!({"function":{"name":"list_dir"}}),
+            json!({"id":"tc-0-1", "function":{"name":"run_command", "arguments":"{}"}}),
+        ];
+        assert!(super::normalize_tool_calls(&mut calls, 0).iter().all(Result::is_ok));
+        let ids: std::collections::HashSet<_> = calls.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"path":"src/test.rs"}"#);
+        let normalized = calls.clone();
+        assert!(super::normalize_tool_calls(&mut calls, 0).iter().all(Result::is_ok));
+        assert_eq!(calls, normalized);
+        assert!(super::normalize_tool_calls(&mut [json!({})], 1)[0].is_err());
+    }
+
+    #[test]
+    fn invalid_calls_never_dispatch_or_cancel_valid_siblings() {
+        use serde_json::json;
+        let mut calls = [json!({"function":{"name":"write_file","arguments":"{"}}),
+            json!({"function":{"name":"read_file","arguments":{"path":"ok"}}})];
+        let inputs = super::normalize_tool_calls(&mut calls, 0);
+        assert!(inputs[0].is_err());
+        assert_eq!(inputs[1].as_ref().unwrap()["path"], "ok");
+        let mut blocks = [json!({"type":"thinking","signature":"test"}),
+            json!({"type":"tool_use","name":"write_file","id":"a","input":null}),
+            json!({"type":"tool_use","name":"read_file","id":"b","input":{"path":"ok"}}),
+            json!({"type":"tool_use","name":"read_file","id":"b","input":{}})];
+        assert_eq!(super::prepare_anthropic_tools(&mut blocks, 0), [false,true,false]);
+        assert_eq!(blocks[0]["signature"], "test");
+        assert_ne!(blocks[2]["id"], blocks[3]["id"]);
+    }
+
+    #[test]
+    fn byok_guard_blocks_replay_but_allows_verification() {
+        let mut guard = super::ToolGuard::default();
+        let args = serde_json::json!({"path":"main.rs"});
+        assert!(guard.accept("read_file", &args));
+        assert!(!guard.accept("read_file", &args));
+        assert!(guard.accept("write_file", &args));
+        assert!(guard.accept("read_file", &args));
+        assert!(!guard.accept("write_file", &args));
+        assert!(guard.accept("run_command", &args));
+        assert!(!guard.accept("run_command", &args));
+        assert!(!guard.accept("run_command", &args));
+        assert_eq!(guard.consecutive_duplicates, 2);
+    }
+
+    #[test]
     fn dock_layout_persists_to_sqlite_and_reloads() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let db_path = std::env::temp_dir().join(format!("nakroth-dock-{nanos}.sqlite"));
         let db = StateDb::open(&db_path).unwrap();
 
-        let state = DockLayoutState {
+        let mut state = DockLayoutState {
             left_visible: false,
             left_width: 310.0,
+            extensions_width: 360.0,
             right_visible: true,
             right_width: 440.0,
             bottom_visible: true,
@@ -22492,10 +23379,18 @@ mod tests {
             active_activity: LeftRailActivity::SourceControl,
             active_bottom_tab: BottomPanelTab::Problems,
         };
+        let mut stored = serde_json::to_value(&state).unwrap();
+        stored["extensions_width"] = serde_json::json!(517.0);
+        state = serde_json::from_value(stored.clone()).unwrap();
         state.save(&db, r"D:\Nakroth\App").unwrap();
         let loaded = DockLayoutState::load(&db, r"D:\Nakroth\App");
         assert!(!loaded.left_visible);
         assert_eq!(loaded.left_width, 310.0);
+        assert_eq!(serde_json::to_value(&loaded).unwrap()["extensions_width"], 517.0);
+        assert_eq!(loaded.extensions_width_for(600.0), 322.0);
+        assert_eq!(loaded.extensions_width_for(1280.0), 517.0);
+        stored.as_object_mut().unwrap().remove("extensions_width");
+        assert_eq!(serde_json::from_value::<DockLayoutState>(stored).unwrap().extensions_width, 360.0);
         assert_eq!(loaded.active_activity, LeftRailActivity::SourceControl);
         assert_eq!(loaded.active_bottom_tab, BottomPanelTab::Problems);
         let _ = std::fs::remove_file(&db_path);

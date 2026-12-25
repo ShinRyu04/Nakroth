@@ -29,7 +29,7 @@ impl Default for StatusBarSnapshot {
             warning_count: 0,
             crashed_last_time: false,
             ram_label: "RAM: -- MB".to_string(),
-            fps_label: "120 FPS".to_string(),
+            fps_label: "-- FPS".to_string(),
             cursor_line: 1,
             cursor_col: 1,
             encoding: "UTF-8".to_string(),
@@ -369,8 +369,8 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
                         this.settings_open = false;
-                        this.standalone_page = crate::StandalonePage::Usage;
-                        this.reload_usage_events();
+                        this.standalone_page = crate::StandalonePage::Ram;
+                        this.performance.request();
                         cx.notify();
                     }),
                 )
@@ -444,6 +444,18 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                             "UTF-8 with BOM" => "ASCII",
                             _ => "UTF-8",
                         };
+                        if let Some(tab) = this.active_tab_idx.and_then(|i| this.open_tabs.get_mut(i)) {
+                            if let crate::OpenDocumentKind::Code(ed) = &mut tab.kind {
+                                if next == "ASCII" && ed.buffer.rope.chars().any(|ch| !ch.is_ascii()) {
+                                    this.settings_status_toast = "ASCII cannot represent this file. Encoding unchanged.".into();
+                                    cx.notify();
+                                    return;
+                                }
+                                ed.buffer.encoding = editor_core::encoding::FileEncoding::Utf8;
+                                ed.buffer.has_bom = next == "UTF-8 with BOM";
+                                tab.is_dirty = true;
+                            }
+                        }
                         this.status.encoding = next.to_string();
                         this.settings_status_toast = format!("File encoding set to {next}");
                         cx.notify();

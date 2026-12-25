@@ -5,77 +5,111 @@ use gpui::{div, prelude::*, px, svg, Context, Div, MouseButton, Rgba, WindowCont
 use theme_core::WorkspaceMode;
 use ui::h_flex;
 
+// Adapted for Nakroth from rokartur/rscode ca46d3a, native/crates/app/src/workbench/title_bar_style.rs.
+// Apache-2.0. See third-party/rscode for copyright and license notices.
+use gpui::{AnyWindowHandle, DispatchPhase, MouseMoveEvent, MouseUpEvent, Pixels, Point};
+use std::cell::Cell;
+use std::rc::Rc;
+
+pub(super) type TitleBarPress = Rc<Cell<Option<(AnyWindowHandle, Point<Pixels>)>>>;
+
+fn exceeds_threshold(dx: Pixels, dy: Pixels) -> bool {
+    dx.abs() > px(8.) || dy.abs() > px(8.)
+}
+
+fn drag_region(bar: Div, press: &TitleBarPress) -> Div {
+    let tracked = press.clone();
+    let tracker = gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+        let released = tracked.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            let Some((pressed_in, origin)) = tracked.get().filter(|_| phase == DispatchPhase::Capture) else { return };
+            if pressed_in != window.window_handle() {
+                return;
+            }
+            if event.pressed_button != Some(MouseButton::Left) {
+                return tracked.set(None);
+            }
+            let delta = event.position - origin;
+            if exceeds_threshold(delta.x, delta.y) {
+                tracked.set(None);
+                #[cfg(windows)]
+                if begin_caption_drag(window) { return; }
+                window.start_window_move();
+            }
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                released.set(None);
+            }
+        });
+    });
+    let press = press.clone();
+    bar.child(tracker.absolute().size_0()).on_mouse_down(MouseButton::Left, move |event, window, _| match event.click_count {
+        2 => {
+            press.set(None);
+            toggle_zoom(window);
+        }
+        _ => press.set(Some((window.window_handle(), event.position))),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn small_movements_preserve_double_click_before_drag() {
+    assert!(!exceeds_threshold(px(0.), px(0.)));
+    assert!(!exceeds_threshold(px(-8.), px(7.)));
+    assert!(exceeds_threshold(px(-9.), px(0.)));
+    assert!(exceeds_threshold(px(0.), px(9.)));
+}
+
 #[cfg(windows)]
-fn restore_maximized_window() {
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-    #[repr(C)]
-    struct WindowPlacement {
-        length: u32,
-        flags: u32,
-        show_cmd: u32,
-        pt_min_position: Point,
-        pt_max_position: Point,
-        rc_normal_position: Rect,
-    }
+fn caption_hwnd(window: &gpui::Window) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
+    Some(handle.hwnd.get() as *mut std::ffi::c_void)
+}
+
+#[cfg(windows)]
+fn begin_caption_drag(window: &gpui::Window) -> bool {
+    use std::ffi::c_void;
     #[link(name = "user32")]
     extern "system" {
-        fn GetForegroundWindow() -> *mut core::ffi::c_void;
-        fn GetWindowPlacement(hwnd: *mut core::ffi::c_void, lpwndpl: *mut WindowPlacement) -> i32;
-        fn SetWindowPlacement(hwnd: *mut core::ffi::c_void, lpwndpl: *const WindowPlacement) -> i32;
-        fn ShowWindowAsync(hwnd: *mut core::ffi::c_void, cmd_show: i32) -> i32;
+        fn ReleaseCapture() -> i32;
+        fn GetMessagePos() -> u32;
+        fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
     }
-    const SW_RESTORE: i32 = 9;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_MOVE_CAPTION: usize = 0xf010 | 2;
+    // SAFETY: this HWND belongs to the pressed window. Posting avoids
+    // re-entering GPUI's window state while its mouse callback is still borrowed.
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if !hwnd.is_null() {
-            let mut wp = WindowPlacement {
-                length: std::mem::size_of::<WindowPlacement>() as u32,
-                flags: 0,
-                show_cmd: 0,
-                pt_min_position: Point { x: 0, y: 0 },
-                pt_max_position: Point { x: 0, y: 0 },
-                rc_normal_position: Rect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-            };
-            if GetWindowPlacement(hwnd, &mut wp) != 0 {
-                let w = wp.rc_normal_position.right - wp.rc_normal_position.left;
-                let h = wp.rc_normal_position.bottom - wp.rc_normal_position.top;
-                if w < 960 || h < 600 {
-                    wp.rc_normal_position = Rect {
-                        left: 80,
-                        top: 60,
-                        right: 1360,
-                        bottom: 860,
-                    };
-                    wp.show_cmd = SW_RESTORE as u32;
-                    SetWindowPlacement(hwnd, &wp);
-                    return;
-                }
-            }
-            // Must use ShowWindowAsync (same as GPUI's own zoom/minimize) to avoid
-            // re-entrant WM_SIZE / WM_PAINT while GPUI is inside mouse-down dispatch.
-            ShowWindowAsync(hwnd, SW_RESTORE);
-        }
+        let Some(hwnd) = caption_hwnd(window) else { return false };
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE_CAPTION, GetMessagePos() as isize) != 0
     }
 }
 
-#[cfg(not(windows))]
-fn restore_maximized_window() {}
+#[cfg(windows)]
+fn restore_maximized_window(window: &gpui::Window) {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindowAsync(hwnd: *mut c_void, cmd_show: i32) -> i32;
+    }
+    // SAFETY: restore only this UI thread's active HWND, outside the GPUI event callback.
+    unsafe {
+        if let Some(hwnd) = caption_hwnd(window) { ShowWindowAsync(hwnd, 9); }
+    }
+}
+
+fn toggle_zoom(window: &mut gpui::Window) {
+    #[cfg(windows)]
+    if window.is_maximized() {
+        restore_maximized_window(window);
+        return;
+    }
+    window.zoom_window();
+}
 
 /// Nakroth-inspired 38px Project-Color Tinted Frameless Topbar with crisp vector SVG icons,
 /// clean segmented mode pill, middle drag spacer, and native Windows 11 caption controls.
@@ -138,7 +172,7 @@ pub fn render_topbar(
             .bg(bg)
             .text_size(px(12.5))
             .text_color(text_col)
-            .cursor_pointer()
+            .occlude().cursor_pointer()
             .hover(|s| s.bg(hover_bg).text_color(t.text_primary))
             .on_mouse_down(
                 MouseButton::Left,
@@ -170,7 +204,7 @@ pub fn render_topbar(
                 } else {
                     Rgba { a: 0.0, ..bar_bg }
                 })
-                .cursor_pointer()
+                .occlude().cursor_pointer()
                 .hover(|s| s.bg(hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -201,7 +235,7 @@ pub fn render_topbar(
         } else {
             Rgba { a: 0.0, ..bar_bg }
         })
-        .cursor_pointer()
+        .occlude().cursor_pointer()
         .hover(|s| s.bg(hover_bg))
         .on_mouse_down(
             MouseButton::Left,
@@ -266,7 +300,7 @@ pub fn render_topbar(
                         .bg(pill_bg)
                         .border_1()
                         .border_color(border_tinted)
-                        .cursor_pointer()
+                        .occlude().cursor_pointer()
                         .hover(|s| s.bg(hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -328,7 +362,7 @@ pub fn render_topbar(
                         .min_w_0()
                         .overflow_hidden()
                         .rounded(px(5.0))
-                        .cursor_pointer()
+                        .occlude().cursor_pointer()
                         .hover(|s| s.bg(hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -362,14 +396,8 @@ pub fn render_topbar(
                 ),
         )
         .child(
-            // Flexible empty center — pure native OS HTCAPTION drag & double-click maximize/restore.
-            // Do NOT attach `on_mouse_down` here so GPUI lets WM_NCLBUTTONDOWN / WM_NCLBUTTONDBLCLK
-            // fall through to Windows DefWindowProcW (native multi-monitor drag, Aero Snap & unmaximize!).
-            div()
-                .flex_1()
-                .min_w(px(24.0))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
+            drag_region(div().flex_1().min_w(px(88.0)).h_full()
+                .window_control_area(WindowControlArea::Drag), &ws.title_bar_press),
         )
         .child(
             // Right cluster: Optional Update Pill, Notification Bell, 3 Dock Toggles, Search, Windows 11 Controls
@@ -394,7 +422,7 @@ pub fn render_topbar(
                                 ..t.accent_primary
                             })
                             .hover(|s| s.bg(t.bg_popover))
-                            .cursor_pointer()
+                            .occlude().cursor_pointer()
                             .items_center()
                             .on_hover(cx.listener(|this, hovered: &bool, _win, cx| {
                                 if this.update_pill_hovered != *hovered {
@@ -463,7 +491,7 @@ pub fn render_topbar(
                                 border_tinted
                             })
                             .items_center()
-                            .cursor_pointer()
+                            .occlude().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -503,7 +531,7 @@ pub fn render_topbar(
                         .justify_center()
                         .items_center()
                         .rounded(px(5.0))
-                        .cursor_pointer()
+                        .occlude().cursor_pointer()
                         .hover(|s| s.bg(hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -533,7 +561,7 @@ pub fn render_topbar(
                                 .flex_shrink_0()
                                 .justify_center()
                                 .items_center()
-                                .cursor_pointer()
+                                .occlude().cursor_pointer()
                                 .hover(|s| s.bg(hover_bg))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -556,17 +584,13 @@ pub fn render_topbar(
                                 .flex_shrink_0()
                                 .justify_center()
                                 .items_center()
-                                .cursor_pointer()
+                                .occlude().cursor_pointer()
                                 .hover(|s| s.bg(hover_bg))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|_this, _ev, window, cx| {
                                         cx.stop_propagation();
-                                        if window.is_maximized() {
-                                            restore_maximized_window();
-                                        } else {
-                                            window.zoom_window();
-                                        }
+                                        toggle_zoom(window);
                                         window.refresh();
                                         cx.notify();
                                     }),
@@ -589,7 +613,7 @@ pub fn render_topbar(
                                 .flex_shrink_0()
                                 .justify_center()
                                 .items_center()
-                                .cursor_pointer()
+                                .occlude().cursor_pointer()
                                 .hover(|s| s.bg(t.accent_button))
                                 .on_mouse_down(
                                     MouseButton::Left,

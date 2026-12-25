@@ -227,7 +227,7 @@ pub fn start_ipc_server() -> Option<(mpsc::Receiver<IpcCommand>, IpcServerGuard)
 
 pub struct WorkspaceFileWatcher {
     _watcher: RecommendedWatcher,
-    rx: mpsc::Receiver<Vec<PathBuf>>,
+    rx: mpsc::Receiver<Vec<(PathBuf, &'static str)>>,
     last_emit: Instant,
 }
 
@@ -236,15 +236,16 @@ impl WorkspaceFileWatcher {
         if !root.is_dir() {
             return None;
         }
-        let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+        let (tx, rx) = mpsc::channel::<Vec<(PathBuf, &'static str)>>();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 match ev.kind {
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
-                        let filtered: Vec<PathBuf> = ev
+                        let filtered: Vec<_> = ev
                             .paths
                             .into_iter()
-                            .filter(|p| {
+                            .enumerate()
+                            .filter(|(_, p)| {
                                 let s = p.to_string_lossy();
                                 !s.contains("\\.git\\")
                                     && !s.contains("/.git/")
@@ -252,6 +253,16 @@ impl WorkspaceFileWatcher {
                                     && !s.contains("/target/")
                                     && !s.contains("\\node_modules\\")
                                     && !s.contains("/node_modules/")
+                            })
+                            .map(|(index, path)| {
+                                use notify::event::{ModifyKind, RenameMode};
+                                let kind = match ev.kind {
+                                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => "create",
+                                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => "delete",
+                                    EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => if index == 0 { "delete" } else { "create" },
+                                    _ => "change",
+                                };
+                                (path, kind)
                             })
                             .collect();
                         if !filtered.is_empty() {
@@ -272,22 +283,15 @@ impl WorkspaceFileWatcher {
     }
 
     /// Drains debounced filesystem change paths (returns empty if throttled or no events).
-    pub fn poll_changes(&mut self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        while let Ok(batch) = self.rx.try_recv() {
-            for p in batch {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
-        if out.is_empty() {
-            return out;
-        }
+    pub fn poll_changes(&mut self) -> Vec<(PathBuf, &'static str)> {
         if self.last_emit.elapsed() < Duration::from_millis(650) {
             return Vec::new();
         }
-        self.last_emit = Instant::now();
+        let mut out: Vec<_> = self.rx.try_iter().take(1024).flatten().collect();
+        out.dedup();
+        if !out.is_empty() {
+            self.last_emit = Instant::now();
+        }
         out
     }
 }

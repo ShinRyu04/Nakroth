@@ -1,3 +1,6 @@
+mod shell_integration;
+mod session;
+use session::{OutputFlow, ShellState};
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
@@ -516,21 +519,58 @@ fn sgr_wheel_sequence(screen: &vt100::Screen, up: bool, col: usize, row: usize) 
     None
 }
 
+// Adapted for Nakroth from rokartur/rscode ca46d3a, native/crates/app/src/terminal/flow_control.rs.
+// Apache-2.0. See third-party/rscode for copyright and license notices.
+struct PtyWriter {
+    queue: mpsc::SyncSender<(Vec<u8>, bool)>,
+    pending_replies: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PtyWriter {
+    fn start(mut output: impl Write + Send + 'static) -> std::io::Result<Self> {
+        let (queue, rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(1024);
+        let pending_replies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pending = pending_replies.clone();
+        thread::Builder::new().name("pty-write".into()).spawn(move || {
+            for (bytes, reply) in rx {
+                if output.write_all(&bytes).and_then(|_| output.flush()).is_err() { break; }
+                if reply { pending.fetch_sub(1, Ordering::Relaxed); }
+            }
+        })?;
+        Ok(Self { queue, pending_replies })
+    }
+
+    fn send(&self, bytes: &[u8], reply: bool) -> Result<()> {
+        // Keep most slots available for typing even when an application floods terminal queries.
+        if reply && self.pending_replies.load(Ordering::Relaxed) >= 128 { return Ok(()); }
+        if reply { self.pending_replies.fetch_add(1, Ordering::Relaxed); }
+        if let Err(error) = self.queue.try_send((bytes.to_vec(), reply)) {
+            if reply { self.pending_replies.fetch_sub(1, Ordering::Relaxed); }
+            return Err(anyhow!("PTY input unavailable: {error}"));
+        }
+        Ok(())
+    }
+}
+
 /// Interactive ConPTY (Windows) / PTY (Unix) terminal session backed by `portable-pty`
 /// and a real `vt100` ANSI 256/TrueColor screen grid emulator (supports TUI apps like
 /// `claude`, `omp`, `opencode`, `vim`, `lazygit`, `htop`).
 pub struct InteractivePtySession {
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Option<PtyWriter>,
     child: Box<dyn Child + Send + Sync>,
     rx_raw: mpsc::Receiver<Vec<u8>>,
     parser: vt100::Parser,
+    flow: Arc<OutputFlow>,
+    shell: ShellState,
+    history_len: usize,
     keyboard: KittyKeyboardState,
     cols: u16,
     rows: u16,
     scrollback_limit: usize,
     scrollback_offset: usize,
     running: Arc<AtomicBool>,
+    draining_output: bool,
     pub osc_title: Option<String>,
     pub osc_cwd: Option<String>,
     /// Latest OSC 52 clipboard payload emitted by TUI apps (neovim, tmux, opencode, etc.).
@@ -577,6 +617,14 @@ impl InteractivePtySession {
         scrollback_len: usize,
         todo_root: &str,
     ) -> Result<Self> {
+        Self::spawn_configured(&Default::default(), todo_root, shell_profile, cwd, cols, rows, initial_cmd, scrollback_len)
+    }
+
+    pub(super) fn spawn_configured(
+        env: &vsix_ext::environment_collection::EnvironmentCollections, todo_root: &str,
+        shell_profile: &str, cwd: &str, cols: u16, rows: u16,
+        initial_cmd: Option<&str>, scrollback_len: usize,
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let rows = rows.max(6);
         let cols = cols.max(40);
@@ -591,6 +639,7 @@ impl InteractivePtySession {
             .context("failed to allocate native PTY pair")?;
 
         let (mut cmd, is_ssh) = build_shell_command(shell_profile);
+        let shell = ShellState::configure(&mut cmd, shell_profile);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Nakroth");
@@ -616,6 +665,13 @@ impl InteractivePtySession {
             cmd.cwd(cur);
         }
 
+        if !is_ssh && !env.is_empty() && !matches!(shell_profile, "wsl" | "wsl.exe") {
+            let mut vars = cmd.iter_full_env_as_str().map(|(k,v)| (k.to_owned(), v.to_owned())).collect();
+            env.apply(&mut vars, Some(0));
+            for (key, value) in vars {
+                if cmd.get_env(&key) != Some(std::ffi::OsStr::new(&value)) { cmd.env(key, value); }
+            }
+        }
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -628,14 +684,16 @@ impl InteractivePtySession {
             .master
             .try_clone_reader()
             .context("failed to clone PTY master reader")?;
-        let mut writer = pair
+        let writer = pair
             .master
             .take_writer()
             .context("failed to take PTY master writer")?;
 
-        let (tx_raw, rx_raw) = mpsc::channel::<Vec<u8>>();
+        let (tx_raw, rx_raw) = mpsc::sync_channel::<Vec<u8>>(128);
         let running = Arc::new(AtomicBool::new(true));
         let running_reader = Arc::clone(&running);
+        let flow = Arc::new(OutputFlow::default());
+        let reader_flow = flow.clone();
 
         thread::spawn(move || {
             let mut read_buf = [0u8; 8192];
@@ -643,6 +701,7 @@ impl InteractivePtySession {
                 match reader.read(&mut read_buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if !reader_flow.reserve(n) { break; }
                         if tx_raw.send(read_buf[..n].to_vec()).is_err() {
                             running_reader.store(false, Ordering::SeqCst);
                             return;
@@ -654,11 +713,9 @@ impl InteractivePtySession {
             running_reader.store(false, Ordering::SeqCst);
         });
 
+        let writer = PtyWriter::start(writer).context("failed to start PTY writer")?;
         if let Some(init) = initial_cmd.map(str::trim).filter(|s| !s.is_empty()) {
-            let line = format!("{init}\r");
-            let _ = writer
-                .write_all(line.as_bytes())
-                .and_then(|_| writer.flush());
+            writer.send(format!("{init}\r").as_bytes(), false)?;
         }
 
         let clamped_sb = scrollback_len.clamp(200, 15_000);
@@ -668,12 +725,14 @@ impl InteractivePtySession {
             child,
             rx_raw,
             parser: vt100::Parser::new(rows, cols, clamped_sb),
+            flow, shell, history_len: 0,
             keyboard: KittyKeyboardState::default(),
             cols,
             rows,
             scrollback_limit: clamped_sb,
             scrollback_offset: 0,
             running,
+            draining_output: false,
             osc_title: None,
             osc_cwd: None,
             pending_osc52_clipboard: None,
@@ -691,10 +750,7 @@ impl InteractivePtySession {
             .writer
             .as_mut()
             .ok_or_else(|| anyhow!("PTY session writer is closed"))?;
-        writer
-            .write_all(data.as_bytes())
-            .and_then(|_| writer.flush())
-            .context("failed to write input to PTY")?;
+        writer.send(data.as_bytes(), false)?;
         if self.scrollback_offset > 0 {
             self.set_scrollback(0);
         }
@@ -749,6 +805,7 @@ impl InteractivePtySession {
         self.parser.screen_mut().set_scrollback(0);
         self.scrollback_offset = 0;
         self.parser.screen_mut().set_size(rows, cols);
+        self.refresh_history();
         if let Some(master) = self.master.as_ref() {
             let _ = master.resize(PtySize {
                 rows,
@@ -828,7 +885,7 @@ impl InteractivePtySession {
         }
         if !reply.is_empty() {
             if let Some(writer) = self.writer.as_mut() {
-                let _ = writer.write_all(&reply).and_then(|_| writer.flush());
+                let _ = writer.send(&reply, true);
             }
         }
     }
@@ -885,16 +942,16 @@ impl InteractivePtySession {
                 fresh.process(b"\x1b[?1049h");
             }
             let after = &ready[pos_3j + 4..];
-            if !after.is_empty() {
-                fresh.process(after);
-            }
             self.parser = fresh;
+            self.shell = ShellState::reset(&self.shell);
+            self.history_len = 0;
+            if !after.is_empty() { self.feed_shell_output(after); }
             self.scrollback_offset = 0;
         } else {
             // Plain `CSI 2 J` (clear visible screen) must NOT reset the user's scrollback
             // position: streaming agent TUIs redraw constantly, and snapping to the bottom
             // on every redraw makes scroll-up impossible while an agent is running.
-            self.parser.process(ready);
+            self.feed_shell_output(ready);
         }
         self.respond_to_terminal_queries(ready);
     }
@@ -908,16 +965,19 @@ impl InteractivePtySession {
         if !self.pending_utf8.is_empty() {
             coalesced.append(&mut self.pending_utf8);
         }
+        let mut consumed = 0;
         // Drain up to 64KB per tick so rapid TUI redraws coalesce into one atomic frame
         while coalesced.len() < 65_536 {
             match self.rx_raw.try_recv() {
                 Ok(chunk) => {
+                    consumed += chunk.len();
                     coalesced.extend_from_slice(&chunk);
                     any = true;
                 }
                 Err(_) => break,
             }
         }
+        self.draining_output = coalesced.len() >= 65_536;
         if !any {
             if !coalesced.is_empty() {
                 self.pending_utf8 = coalesced;
@@ -955,15 +1015,8 @@ impl InteractivePtySession {
                 }
             }
 
-            // Re-clamp vt100 scrollback after every output chunk (e.g. ESC[3J clear or alt-screen switch)
-            // to prevent vt100 0.15.2 Grid::visible_rows subtraction overflow panics.
-            let target = if self.parser.screen().alternate_screen() {
-                0
-            } else {
-                self.scrollback_offset
-            };
-            self.parser.screen_mut().set_scrollback(target);
-            self.scrollback_offset = self.parser.screen().scrollback();
+            self.refresh_history();
+            self.flow.acknowledge(consumed);
         }
         // Failsafe timeout (55ms) so an app that emits ?2026h without ?2026l never stalls paint
         if self.sync_update_active {
@@ -976,11 +1029,6 @@ impl InteractivePtySession {
                 self.sync_started_at = None;
                 self.stable_frame_cache.clear();
                 any = true;
-            }
-        }
-        if self.running.load(Ordering::SeqCst) {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.running.store(false, Ordering::SeqCst);
             }
         }
         completed_frame || (any && !self.sync_update_active)
@@ -1016,7 +1064,8 @@ impl InteractivePtySession {
     pub fn poll_lines(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(chunk) = self.rx_raw.try_recv() {
-            self.parser.process(&chunk);
+            self.process_frame_bytes(&chunk);
+            self.flow.acknowledge(chunk.len());
             let cleaned = strip_ansi_codes(&String::from_utf8_lossy(&chunk));
             for seg in cleaned.split('\n') {
                 let s = seg.trim_end_matches('\r');
@@ -1025,18 +1074,7 @@ impl InteractivePtySession {
                 }
             }
         }
-        let target = if self.parser.screen().alternate_screen() {
-            0
-        } else {
-            self.scrollback_offset
-        };
-        self.parser.screen_mut().set_scrollback(target);
-        self.scrollback_offset = self.parser.screen().scrollback();
-        if self.running.load(Ordering::SeqCst) {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.running.store(false, Ordering::SeqCst);
-            }
-        }
+        self.refresh_history();
         out
     }
 
@@ -1148,7 +1186,7 @@ impl InteractivePtySession {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.draining_output || self.running.load(Ordering::SeqCst)
     }
 
     /// Drains any pending OSC 52 clipboard text emitted by a TUI app inside this PTY.
@@ -1156,11 +1194,22 @@ impl InteractivePtySession {
         self.pending_osc52_clipboard.take()
     }
 
+    pub fn link_at(&self, row: usize, col: usize, line: &str) -> Option<crate::v113_features::TerminalLinkTarget> {
+        let screen = self.parser.screen();
+        let mut byte = 0;
+        for i in 0..col.min(self.cols as usize) {
+            let cell = screen.cell(row as u16, i as u16)?;
+            if !cell.is_wide_continuation() { byte += cell.contents().len().max(1); }
+        }
+        crate::v113_features::terminal_link_at(line, byte)
+    }
+
     pub fn grid_cols(&self) -> usize {
         self.cols as usize
     }
 
     pub fn close(&mut self) {
+        self.flow.close();
         self.running.store(false, Ordering::SeqCst);
         self.writer.take();
         let _ = self.child.kill();
@@ -1402,13 +1451,105 @@ mod tests {
         let (tx, rx_raw) = mpsc::channel();
         (InteractivePtySession {
             master: None, writer: None, child: Box::new(FinishedChild), rx_raw,
+            flow: Default::default(), shell: Default::default(), history_len: 0,
             parser: vt100::Parser::new(6, 40, 200), keyboard: KittyKeyboardState::default(),
             cols: 40, rows: 6, scrollback_limit: 200, scrollback_offset: 0,
-            running: Arc::new(AtomicBool::new(false)), osc_title: None, osc_cwd: None,
+            draining_output: false, running: Arc::new(AtomicBool::new(false)), osc_title: None, osc_cwd: None,
             pending_osc52_clipboard: None, pending_utf8: Vec::new(),
             sync_update_active: false, sync_started_at: None, stable_frame_cache: Vec::new(),
             launch_command: String::new(),
         }, tx)
+    }
+
+    #[test]
+    fn terminal_find_reaches_history_without_moving_the_screen() {
+        let (mut pty, tx) = frame_session();
+        tx.send(b"needle\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13\r\nneedle".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert_eq!(pty.history_len(), 9);
+        assert_eq!(pty.find_rows("NEEDLE"), [0, 14]);
+        assert_eq!(pty.scrollback(), 0);
+        pty.reveal_row(0);
+        assert_eq!(pty.plain_rows()[0], "needle");
+        pty.reveal_row(14);
+        assert_eq!(pty.scrollback(), 0);
+        tx.send(b"\x1b[3J".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert!(pty.find_rows("needle").is_empty());
+    }
+
+    #[test]
+    fn terminal_sticky_header_tracks_the_command_above_the_view() {
+        let (mut pty, tx) = frame_session();
+        pty.shell.integration.nonce = "nonce".into();
+        for command in ["first", "second"] {
+            tx.send(format!("\x1b]633;A\x07> \x1b]633;B\x07\x1b]633;E;{command};nonce\x07\x1b]633;C\x07\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n\x1b]633;D;0\x07").into_bytes()).unwrap();
+            pty.poll_bytes();
+        }
+        assert_eq!(pty.command_status(), Some(("second", Some(0))));
+        pty.set_scrollback(pty.history_len() - 2);
+        assert_eq!(pty.command_status(), Some(("first", Some(0))));
+    }
+
+    #[test]
+    fn terminal_suggestions_filter_the_live_prompt_and_skip_fullscreen_programs() {
+        let (mut pty, tx) = frame_session();
+        tx.send(b"\x1b]633;A\x07PS> \x1b]633;B\x07git st".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert_eq!(pty.suggestions(), ["git status"]);
+        tx.send(b"\x1b[?1049h".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert!(pty.suggestions().is_empty());
+    }
+
+    #[test]
+    fn shell_commands_survive_fragmented_osc_and_preserve_exit_status() {
+        let (mut pty, tx) = frame_session();
+        pty.shell.integration.nonce = "nonce".into();
+        for part in ["\x1b]633;A\x07> \x1b]633;B\x07\x1b]633;E;git status;no", "nce\x07\x1b]633;C\x07", "\x1b]633;D;2\x07\x1b]633;A\x07> \x1b]633;B\x07"] {
+            tx.send(part.as_bytes().to_vec()).unwrap();
+            pty.poll_bytes();
+        }
+        assert_eq!(pty.command_status(), Some(("git status", Some(2))));
+        assert_eq!(pty.suggestions()[0], "git status");
+    }
+
+    #[test]
+    fn terminal_drains_final_output_before_reporting_exit() {
+        let (mut session, tx) = frame_session();
+        tx.send(vec![b'x'; 65536]).unwrap();
+        tx.send(b"\r\nFINAL".to_vec()).unwrap();
+        drop(tx);
+        session.poll_bytes();
+        assert!(session.is_running(), "exit signalled with unread terminal output");
+        session.poll_bytes();
+        assert!(session.plain_rows().iter().any(|line| line.contains("FINAL")));
+        assert!(!session.is_running());
+    }
+
+    #[test]
+    fn blocked_pty_output_does_not_block_input_or_reorder_keys() {
+        struct Sink(mpsc::Sender<Vec<u8>>, mpsc::Receiver<()>);
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let (record, reads) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let writer = PtyWriter::start(Sink(record, wait)).unwrap();
+        writer.send(b"first", false).unwrap();
+        assert_eq!(reads.recv_timeout(Duration::from_secs(2)).unwrap(), b"first");
+        writer.send(b"reply", true).unwrap();
+        writer.send(b"last", false).unwrap();
+        for expected in [b"reply".as_slice(), b"last"] {
+            release.send(()).unwrap();
+            assert_eq!(reads.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+        }
+        release.send(()).unwrap();
     }
 
     #[test]

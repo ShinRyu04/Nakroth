@@ -15,34 +15,26 @@ pub fn compute_enclosing_scopes(buf: &TextBuffer, active_row: usize) -> Vec<Scop
     let limit = active_row.min(buf.len_lines().saturating_sub(1));
     let mut stack: Vec<ScopeSymbol> = Vec::new();
 
-    for row in 0..=limit {
+    // Closer scopes at the same indentation shadow earlier declarations.
+    let mut outer_indent = usize::MAX;
+    for row in (0..=limit).rev() {
         let line = buf.line_text(row);
-        let trimmed = line.trim();
         let indent = line.len() - line.trim_start().len();
-
-        // Pop scopes closed at lower or equal indentation
-        if trimmed == "}" || trimmed.starts_with("},") || trimmed.starts_with("};") {
-            while let Some(top) = stack.last() {
-                if top.indent >= indent {
-                    stack.pop();
-                } else {
-                    break;
-                }
-            }
+        if indent >= outer_indent {
             continue;
         }
-
-        if let Some(label) = extract_scope_label(trimmed) {
-            while let Some(top) = stack.last() {
-                if top.indent >= indent {
-                    stack.pop();
-                } else {
-                    break;
-                }
-            }
+        let trimmed = line.trim();
+        if trimmed == "}" || trimmed.starts_with("},") || trimmed.starts_with("};") {
+            outer_indent = indent;
+        } else if let Some(label) = extract_scope_label(trimmed) {
             stack.push(ScopeSymbol { row, label, indent });
+            outer_indent = indent;
+        }
+        if outer_indent == 0 {
+            break;
         }
     }
+    stack.reverse();
     stack
 }
 

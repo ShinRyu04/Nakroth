@@ -1,6 +1,6 @@
 param(
     [switch]$SkipBuild,
-    [string]$Version = "1.1.14"
+    [string]$Version = "1.1.15"
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +22,9 @@ Copy-Item (Join-Path $Root "target\release\nakroth-cli.exe") $BinDir -Force
 Copy-Item (Join-Path $Root "target\release\nakroth-remote-server.exe") $BinDir -Force
 Copy-Item (Join-Path $Root "scripts\windows\nk.cmd") (Join-Path $BinDir "nk.cmd") -Force
 Copy-Item (Join-Path $Root "scripts\windows\nk.cmd") (Join-Path $BinDir "nakroth.cmd") -Force
+
+Copy-Item (Join-Path $Root 'LICENSE') $Dist -Force
+Copy-Item (Join-Path $Root 'third-party') $Dist -Recurse -Force
 
 # Optional Authenticode Code Signing when NAKROTH_WIN_CERT_PFX is configured
 $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source

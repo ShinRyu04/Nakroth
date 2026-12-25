@@ -13,6 +13,13 @@ pub fn strip_jsonc(input: &str) -> String {
     let mut escaped = false;
 
     while i < len {
+        if !bytes[i].is_ascii() {
+            let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            escaped = false;
+            continue;
+        }
         let ch = bytes[i] as char;
         if in_str {
             out.push(ch);
@@ -227,7 +234,26 @@ pub fn parse_external_theme_jsonc(raw: &str) -> Result<NakrothTheme> {
                 _ => Vec::new(),
             };
             for scope in scopes {
-                if scope.starts_with("keyword") || scope.starts_with("storage") {
+                let Some(scope) = scope.split_whitespace().next_back() else { continue };
+                if scope.starts_with("support.type.property-name")
+                    || scope.starts_with("variable.other.property")
+                    || scope.starts_with("meta.object-literal.key")
+                {
+                    theme.syntax.property = color;
+                } else if scope.starts_with("entity.name.tag")
+                    || scope.starts_with("entity.other.attribute-name.class")
+                    || scope.starts_with("entity.other.attribute-name.id")
+                {
+                    theme.syntax.tag = color;
+                } else if scope.starts_with("entity.other.attribute-name") {
+                    theme.syntax.attribute = color;
+                } else if scope.starts_with("keyword.operator") {
+                    theme.syntax.operator = color;
+                } else if scope.starts_with("punctuation") {
+                    theme.syntax.punctuation = color;
+                } else if scope.starts_with("variable") {
+                    theme.syntax.variable = color;
+                } else if scope.starts_with("keyword") || scope.starts_with("storage") {
                     theme.syntax.keyword = color;
                 } else if scope.starts_with("entity.name.function") || scope.starts_with("support.function") {
                     theme.syntax.function = color;

@@ -39,36 +39,32 @@ pub fn rgba_to_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]))
 }
 
-/// Decodes all frames of an animated `.gif` file into GPU-ready `Vec<Arc<RenderImage>>`
-/// so GPUI plays animated extension demo GIFs/videos smoothly inline (downscaled to max 720px wide).
 pub fn decode_animated_gif_frames(path: &Path, max_frames: usize) -> Vec<Arc<RenderImage>> {
-    use image::codecs::gif::GifDecoder;
-    use image::AnimationDecoder;
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let reader = std::io::BufReader::new(file);
-    let Ok(decoder) = GifDecoder::new(reader) else {
-        return Vec::new();
-    };
-    let Ok(frames) = decoder.into_frames().collect_frames() else {
-        return Vec::new();
-    };
-    if frames.len() <= 1 {
-        return Vec::new();
+    decode_gif_preview(path, max_frames, 12 * 1024 * 1024)
+}
+
+pub fn decode_gif_preview(path: &Path, max_frames: usize, bytes: usize) -> Vec<Arc<RenderImage>> {
+    use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
+    if max_frames == 0 || bytes < 4 { return Vec::new(); }
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(decoder) = GifDecoder::new(std::io::BufReader::new(file)) else { return Vec::new() };
+    let (w,h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_777_216 { return Vec::new(); }
+    let pixels = bytes / 4 / max_frames.min(12);
+    let scale = ((pixels as f64 / (w as f64 * h as f64)).sqrt()).min(720.0 / w as f64).min(1.0);
+    let width = ((w as f64 * scale) as u32).max(1);
+    let height = ((h as f64 * scale) as u32).max(1);
+    let capacity = max_frames.min(bytes / (width as usize * height as usize * 4));
+    let mut result = Vec::with_capacity(capacity.min(60));
+    for frame in decoder.into_frames().take(capacity) {
+        let Ok(frame) = frame else { break };
+        let rgba = frame.into_buffer();
+        let rgba = if rgba.dimensions() == (width, height) { rgba } else {
+            image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Triangle)
+        };
+        result.push(rgba_to_render_image(rgba));
     }
-    let step = (frames.len() / max_frames.max(1)).max(1);
-    let mut out = Vec::new();
-    for frame in frames.into_iter().step_by(step).take(max_frames) {
-        let mut rgba = frame.into_buffer();
-        let (w, h) = rgba.dimensions();
-        if w > 720 && h > 0 {
-            let new_h = ((h as f32) * (720.0 / w as f32)).round().max(1.0) as u32;
-            rgba = image::imageops::resize(&rgba, 720, new_h, image::imageops::FilterType::Triangle);
-        }
-        out.push(rgba_to_render_image(rgba));
-    }
-    out
+    result
 }
 
 /// Pre-slices an in-memory PNG sprite strip into `Vec<Arc<gpui::RenderImage>>` for 0ms GPU frame swap.

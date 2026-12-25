@@ -54,11 +54,15 @@ pub struct DockLayoutState {
     pub bottom_visible: bool,
     pub right_visible: bool,
     pub left_width: f32,
+    #[serde(default = "default_extensions_width")]
+    pub extensions_width: f32,
     pub right_width: f32,
     pub bottom_height: f32,
     pub active_activity: LeftRailActivity,
     pub active_bottom_tab: BottomPanelTab,
 }
+
+fn default_extensions_width() -> f32 { 360.0 }
 
 impl Default for DockLayoutState {
     fn default() -> Self {
@@ -67,6 +71,7 @@ impl Default for DockLayoutState {
             bottom_visible: true,
             right_visible: true,
             left_width: 268.0,
+            extensions_width: default_extensions_width(),
             right_width: 400.0,
             bottom_height: 230.0,
             active_activity: LeftRailActivity::Explorer,
@@ -76,8 +81,14 @@ impl Default for DockLayoutState {
 }
 
 impl DockLayoutState {
+    pub fn extensions_width_for(&self, window_width: f32) -> f32 {
+        let room = (window_width - 58.0).max(0.0);
+        self.extensions_width.clamp(240.0, 760.0).min((room - 220.0).max(room.min(240.0)))
+    }
+
     pub fn clamp_dimensions(&mut self) {
-        self.left_width = self.left_width.clamp(200.0, 520.0);
+        self.extensions_width = self.extensions_width.clamp(240.0, 760.0);
+        self.left_width = self.left_width.clamp(170.0, 720.0);
         self.right_width = self.right_width.clamp(320.0, 680.0);
         self.bottom_height = self.bottom_height.clamp(140.0, 540.0);
     }

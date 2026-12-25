@@ -158,9 +158,13 @@ impl TextBuffer {
 
     pub fn open_file(id: BufferId, path: &Path) -> Result<Self> {
         let bytes = fs::read(path)?;
+        Ok(Self::from_file_bytes(id, path, &bytes))
+    }
+
+    pub fn from_file_bytes(id: BufferId, path: &Path, bytes: &[u8]) -> Self {
         let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        let decoded = decode_bytes(&bytes);
-        Ok(Self {
+        let decoded = decode_bytes(bytes);
+        Self {
             id,
             file_path: Some(path.to_path_buf()),
             rope: Rope::from_str(&decoded.text),
@@ -172,16 +176,25 @@ impl TextBuffer {
             disk_mtime: mtime,
             history: TransactionHistory::default(),
             read_only: false,
-        })
+        }
     }
 
     pub fn save_to_path(&mut self, path: &Path) -> Result<()> {
+        anyhow::ensure!(!self.read_only, "Buffer is read-only");
+        let text = self.rope.to_string();
         let raw = encode_bytes(
-            &self.rope.to_string(),
+            &text,
             self.encoding,
             self.has_bom,
             self.line_ending,
         );
+        if matches!(self.encoding, FileEncoding::ShiftJis | FileEncoding::Windows1252) {
+            let (_, _, lossy) = match self.encoding {
+                FileEncoding::ShiftJis => encoding_rs::SHIFT_JIS.encode(&text),
+                _ => encoding_rs::WINDOWS_1252.encode(&text),
+            };
+            anyhow::ensure!(!lossy, "This file contains characters not supported by {}. Choose UTF-8 before saving.", self.encoding.label());
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -208,8 +221,9 @@ impl TextBuffer {
         if row >= self.rope.len_lines() {
             return String::new();
         }
-        let s = self.rope.line(row).to_string();
-        s.trim_end_matches('\n').to_string()
+        let mut line = self.rope.line(row).to_string();
+        if line.ends_with('\n') { line.pop(); }
+        line
     }
 
     pub fn slice_bytes(&self, range: Range<usize>) -> String {
@@ -225,7 +239,9 @@ impl TextBuffer {
     pub fn point_to_byte(&self, point: Point) -> usize {
         let row = point.row.min(self.rope.len_lines().saturating_sub(1));
         let line_start = self.rope.line_to_byte(row);
-        let line_bytes = self.rope.line(row).len_bytes();
+        let line = self.rope.line(row);
+        let has_lf = line.len_bytes() > 0 && line.byte(line.len_bytes() - 1) == b'\n';
+        let line_bytes = line.len_bytes() - usize::from(has_lf);
         let clamped_col = point.column.min(line_bytes);
         self.clamp_char_boundary(line_start + clamped_col)
     }
@@ -286,7 +302,8 @@ impl TextBuffer {
         let mut inverse_edits = Vec::with_capacity(edits.len());
         let mut normalized_edits = Vec::with_capacity(edits.len());
 
-        for edit in edits {
+        for mut edit in edits {
+            if edit.new_text.contains("\r\n") { edit.new_text = edit.new_text.replace("\r\n", "\n"); }
             let start_b = self.clamp_char_boundary(edit.range.start);
             let end_b = self.clamp_char_boundary(edit.range.end.max(start_b));
             let start_c = self.rope.byte_to_char(start_b);
@@ -378,6 +395,22 @@ impl TextBuffer {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn vertical_movement_stops_before_line_break() {
+        let buf = TextBuffer::from_str(BufferId(1), "long\nx\n\nend");
+        assert_eq!(buf.point_to_byte(Point { row: 1, column: 4 }), 6);
+        assert_eq!(buf.point_to_byte(Point { row: 2, column: 4 }), 7);
+    }
+
+    #[test]
+    fn paste_keeps_internal_line_breaks_normalized() {
+        let mut buf = TextBuffer::from_str(BufferId(11), "");
+        assert!(buf.apply_edits(vec![TextEdit {range:0..0, new_text:"a\r\nb".into()}], vec![Selection::caret(0)], vec![Selection::caret(3)], false));
+        assert_eq!(buf.rope.to_string(), "a\nb");
+        buf.undo();
+        assert_eq!(buf.len_bytes(), 0);
+    }
 
     #[test]
     fn preserves_utf8_bom_and_crlf_on_roundtrip() {

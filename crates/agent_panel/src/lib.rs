@@ -20,6 +20,22 @@ pub use sound::{
 mod tests {
     use super::*;
     use acp_client::AgentActivityState;
+
+    #[test]
+    fn gif_previews_stay_within_a_decoded_memory_budget() {
+        let path = std::env::temp_dir().join(format!("nk-preview-{}.gif", std::process::id()));
+        {
+            let mut gif = image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+            for i in 0..36 {
+                let frame = image::RgbaImage::from_pixel(512, 320, image::Rgba([i, 40, 80, 255]));
+                gif.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        let frames = decode_animated_gif_frames(&path, 60);
+        let _ = std::fs::remove_file(path);
+        let bytes: usize = frames.iter().map(|frame| frame.as_bytes(0).unwrap().len()).sum();
+        assert!(frames.len() > 1 && bytes <= 12 * 1024 * 1024, "{bytes} bytes retained");
+    }
     use std::path::Path;
 
     #[test]
@@ -102,6 +118,18 @@ mod tests {
         assert!(anim.tick_frame());
         assert_eq!(anim.frame_index, 1);
         assert!(sound_asset_for(VoicePack::NakrothExecutioner, ChimeEvent::TurnDone).is_some());
+    }
+
+    #[test]
+    fn completed_turn_clears_working_indicator() {
+        let mut thread = chat::AgentThread::new("one", "Test", "Project");
+        let mut anim = MascotAnimator::default();
+        thread.mark_working();
+        thread.apply_event(acp_client::AcpStreamEvent::TurnCompleted {
+            stop_reason: "end_turn".into(),
+            total_duration_ms: 10,
+        }, &mut anim);
+        assert_eq!(thread.attention, chat::ThreadAttentionState::Read);
     }
 
     #[test]

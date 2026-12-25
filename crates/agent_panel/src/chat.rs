@@ -662,6 +662,9 @@ impl AgentThread {
                 }
             }
             AcpStreamEvent::TurnCompleted { stop_reason, .. } => {
+                if self.attention == ThreadAttentionState::Working {
+                    self.attention = ThreadAttentionState::Read;
+                }
                 let elapsed_think = self
                     .thinking_started_at
                     .take()

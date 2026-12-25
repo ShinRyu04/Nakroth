@@ -73,6 +73,8 @@ pub struct NakrothSettings {
     pub mascot_skin: String,
     pub sound_chimes_enabled: bool,
     pub auto_save_delay_ms: u64,
+    #[serde(default)]
+    pub disabled_js_extensions: Vec<String>,
     pub tab_size: usize,
     pub minimap_enabled: bool,
     pub sticky_scroll_enabled: bool,
@@ -97,6 +99,8 @@ pub struct NakrothSettings {
     pub word_wrap: bool,
     #[serde(default = "default_true")]
     pub line_numbers: bool,
+    #[serde(default = "default_true", rename = "editor.scrollBeyondLastLine", alias = "scroll_beyond_last_line")]
+    pub scroll_beyond_last_line: bool,
     #[serde(default = "default_disabled_agents")]
     pub disabled_agents: Vec<String>,
     #[serde(default = "default_agent_key")]
@@ -514,6 +518,7 @@ impl Default for NakrothSettings {
             icon_pack: default_icon_pack(),
             word_wrap: false,
             line_numbers: true,
+            scroll_beyond_last_line: true,
             disabled_agents: default_disabled_agents(),
             default_agent_key: default_agent_key(),
             default_run_without_asking: true,
@@ -560,6 +565,7 @@ impl Default for NakrothSettings {
             confirm_close_active_agent: true,
             pin_prompt_enabled: true,
             icon_mix_enabled: false,
+            disabled_js_extensions: Vec::new(),
             icon_mix_rules: std::collections::BTreeMap::new(),
             discord_rpc_enabled: true,
             discord_rpc_privacy: false,
@@ -636,10 +642,19 @@ mod tests {
             .as_nanos();
         let file = std::env::temp_dir().join(format!("nakroth-settings-{nanos}.json"));
         let mut s = NakrothSettings::default();
+        let mut legacy = serde_json::to_value(&s).unwrap();
+        legacy.as_object_mut().unwrap().remove("disabled_js_extensions");
+        assert!(serde_json::from_value::<NakrothSettings>(legacy).unwrap().disabled_js_extensions.is_empty());
+        s.disabled_js_extensions.push("test.disabled".into());
         s.editor_font_size = 14.0;
         s.save_to(&file).unwrap();
         let loaded = NakrothSettings::load_from(&file).unwrap();
+        assert_eq!(loaded.disabled_js_extensions, ["test.disabled"]);
         assert_eq!(loaded.editor_font_size, 14.0);
+        let mut saved = serde_json::to_value(&loaded).unwrap();
+        saved.as_object_mut().unwrap().remove("scroll_beyond_last_line");
+        saved["editor.scrollBeyondLastLine"] = serde_json::json!(false);
+        assert!(!serde_json::from_value::<NakrothSettings>(saved).unwrap().scroll_beyond_last_line);
         assert_eq!(loaded.theme, "dark-modern-neutral");
         let _ = fs::remove_file(&file);
     }

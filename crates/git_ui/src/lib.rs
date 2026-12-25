@@ -1,5 +1,6 @@
 pub mod conflicts;
 pub mod graph;
+pub mod history;
 pub mod rebase;
 
 use anyhow::{bail, Result};

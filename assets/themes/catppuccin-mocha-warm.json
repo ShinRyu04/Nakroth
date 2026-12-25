@@ -39,7 +39,7 @@
     "string": "#a6e3a1",
     "number": "#eba0ac",
     "variable": "#f2e9e4",
-    "property": "#f5c2e7",
+    "property": "#eba0ac",
     "operator": "#f38ba8",
     "macro_name": "#cba6f7",
     "comment": "#7b7288",

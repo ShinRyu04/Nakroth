@@ -1,4 +1,9 @@
+mod activation_events;
+mod upstream_host;
+pub mod snippet;
+pub mod environment_collection;
 pub mod debugger;
+pub mod launch;
 pub mod icon_theme;
 pub mod market;
 pub mod node_host;
@@ -133,6 +138,25 @@ pub(crate) fn installed_extension_dirs(root: &Path) -> Vec<PathBuf> {
 /// Extracts a local `.vsix` package (ZIP with `extension/package.json`) into `extensions_root`
 /// and parses `contributes` natively in Rust without Node.js!
 pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<InstalledVsixExtension> {
+    install_checked_vsix(vsix_path, extensions_root, None)
+}
+
+fn resolve_main(dir: &Path, main: &str) -> Option<PathBuf> {
+    let relative = Path::new(main);
+    if !relative.components().all(|c| matches!(c, std::path::Component::CurDir | std::path::Component::Normal(_))) { return None; }
+    let path = dir.join(relative);
+    let mut candidates = vec![path.clone()];
+    if path.extension().is_none() {
+        candidates.push(path.with_extension("js"));
+        candidates.push(path.with_extension("cjs"));
+        candidates.push(path.with_extension("mjs"));
+    }
+    candidates.push(path.join("index.js"));
+    let root = dir.canonicalize().ok()?;
+    candidates.into_iter().find(|p| p.is_file() && p.canonicalize().is_ok_and(|actual| actual.starts_with(&root)))
+}
+
+fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Option<(&str, &str)>) -> Result<InstalledVsixExtension> {
     let f = File::open(vsix_path).with_context(|| format!("failed to open {}", vsix_path.display()))?;
     let mut archive = zip::ZipArchive::new(f)?;
 
@@ -141,6 +165,7 @@ pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<In
         let mut pkg = archive
             .by_name("extension/package.json")
             .context("VSIX missing extension/package.json")?;
+        anyhow::ensure!(pkg.size() <= 16 * 1024 * 1024, "VSIX manifest exceeds 16 MiB");
         let mut s = String::new();
         pkg.read_to_string(&mut s)?;
         s
@@ -153,6 +178,10 @@ pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<In
         anyhow::bail!("VSIX manifest contains an invalid publisher, name, or version");
     }
     let id = format!("{publisher}.{name}");
+    if let Some((expected_id, expected_version)) = expected {
+        anyhow::ensure!(id.eq_ignore_ascii_case(expected_id), "Downloaded extension ID does not match {expected_id}");
+        anyhow::ensure!(expected_version == "latest" || version == expected_version, "Downloaded extension version does not match {expected_version}");
+    }
     let install_dir = extensions_root.join(format!("{id}-{version}"));
     fs::create_dir_all(extensions_root)?;
     let nonce = std::time::SystemTime::now()
@@ -163,8 +192,11 @@ pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<In
     fs::create_dir(&staging_dir)?;
 
     let extraction = (|| -> Result<()> {
+        let mut total = 0u64;
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
+            total = total.saturating_add(file.size());
+            anyhow::ensure!(total <= 2 * 1024 * 1024 * 1024, "VSIX exceeds 2 GiB unpacked");
             let Some(rel) = file.name().strip_prefix("extension/") else {
                 continue;
             };
@@ -180,9 +212,13 @@ pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<In
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let mut out = File::create(&target)?;
+                let mut out = File::create_new(&target)?;
                 std::io::copy(&mut file, &mut out)?;
             }
+        }
+        if let Some(main) = pkg_json.get("main") {
+            let entry = main.as_str().context("Invalid JS entry point")?;
+            anyhow::ensure!(resolve_main(&staging_dir, entry).is_some(), "Missing or invalid JS entry point: {entry}");
         }
         Ok(())
     })();
@@ -251,6 +287,25 @@ pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<In
     })
 }
 
+pub fn remove_installed_versions(root: &Path, id: &str) -> Result<()> {
+    let mut found = false;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy().starts_with(".nakroth-") { continue; }
+        let path = entry.path();
+        let Ok(bytes) = fs::read(path.join("package.json")) else { continue };
+        let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let Some(name) = manifest["name"].as_str() else { continue };
+        let publisher = manifest["publisher"].as_str().unwrap_or("local");
+        if format!("{publisher}.{name}").eq_ignore_ascii_case(id) {
+            fs::remove_dir_all(path)?;
+            found = true;
+        }
+    }
+    anyhow::ensure!(found, "No installed extension matches {id}");
+    Ok(())
+}
+
 pub fn uninstall_extension(ext: &InstalledVsixExtension) -> Result<()> {
     if ext.install_dir.exists() {
         fs::remove_dir_all(&ext.install_dir)?;
@@ -280,6 +335,38 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn broken_js_installation_never_replaces_the_previous_version() {
+        let root = std::env::temp_dir().join(format!("nk-rollback-{}", std::process::id()));
+        let installed = root.join("test.editor-1.0.0");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("main.js"), "existing").unwrap();
+        let path = root.join("incomplete.vsix");
+        let mut archive = zip::ZipWriter::new(File::create(&path).unwrap());
+        archive.start_file("extension/package.json", zip::write::SimpleFileOptions::default()).unwrap();
+        archive.write_all(br#"{"publisher":"test","name":"editor","version":"1.0.0","main":"./missing.js"}"#).unwrap();
+        archive.finish().unwrap();
+        let result = install_local_vsix(&path, &root);
+        let preserved = fs::read_to_string(installed.join("main.js")).ok();
+        let _ = fs::remove_dir_all(root);
+        assert!(result.is_err(), "missing entry point accepted");
+        assert_eq!(preserved.as_deref(), Some("existing"));
+    }
+
+    #[test]
+    fn uninstall_matches_manifest_id_instead_of_folder_prefix() {
+        let root = std::env::temp_dir().join(format!("nk-ext-id-{}", std::process::id()));
+        for name in ["code", "code-tools"] {
+            let dir = root.join(format!("test.{name}-1.0.0"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), json!({"publisher":"test", "name":name}).to_string()).unwrap();
+        }
+        remove_installed_versions(&root, "test.code").unwrap();
+        assert!(!root.join("test.code-1.0.0").exists());
+        assert!(root.join("test.code-tools-1.0.0").exists());
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn rejects_manifest_path_components_before_install() {

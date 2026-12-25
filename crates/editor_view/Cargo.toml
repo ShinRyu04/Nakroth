@@ -10,3 +10,5 @@ regex.workspace = true
 serde.workspace = true
 theme_core.workspace = true
 ui.workspace = true
+unicode-segmentation = "1"
+unicode-width = "0.2"

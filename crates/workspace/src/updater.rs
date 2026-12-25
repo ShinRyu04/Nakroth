@@ -63,6 +63,16 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
         (
+            "v1.1.15",
+            "2026-12-24",
+            "Editor responsiveness, window dragging and explicit inline AI requests.",
+            vec![
+                "Request inline AI completion from the command palette. Typing no longer sends code to the first saved BYOK connection.",
+                "Queued desktop messages wait for Run Now. Duplicate tool calls are checked before execution.",
+                "Improved editor navigation, dock animations, Git refresh and extension activation inside Nakroth.",
+            ],
+        ),
+        (
             "v1.1.14",
             "2026-12-17",
             "BYOK streaming & tool hardening, Codex 6.3-astra tool parity, DPAPI secret storage, and verified release installers.",

@@ -244,7 +244,7 @@ pub fn render_left_sidebar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
     );
 
     let mut panel = v_flex()
-        .w(px(ws.docks.left_width))
+        .w(px(ws.docks.left_width * ws.left_slide.progress)).min_w_0().overflow_hidden()
         .h_full()
         .min_h_0()
         .overflow_hidden()
@@ -1468,7 +1468,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
                                         cx.notify();
                                     }),
                                 )
-                                .child(i18n::tr("✓ Commit")),
+                                .child(i18n::tr(if ws.committing { "Committing…" } else if ws.git_changes.iter().any(|item| item.staged.is_some()) { "✓ Commit" } else { "✓ Commit All" })),
                         ),
             )
             .child(
@@ -2116,13 +2116,7 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
 fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
     let t = &ws.theme;
     let palette = ws.project_palette();
-    let configs = [
-        ("Debug Cargo Workspace", "cargo run"),
-        ("Run All Tests (Cargo)", "cargo test --workspace --lib --bins"),
-        ("Check Workspace Targets", "cargo check --workspace --all-targets"),
-        ("Launch Active File", "cargo run"),
-    ];
-    let active_cfg = configs[ws.debug_config_idx % configs.len()];
+    let active_cfg = ws.debug_config_name().to_string();
 
     let mut col = v_flex()
         .id("debug-sidebar-scroll")
@@ -2174,7 +2168,9 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _win, cx| {
-                            this.debug_config_idx = (this.debug_config_idx + 1) % 4;
+                            if !this.debug_running {
+                                this.debug_config_idx = (this.debug_config_idx + 1) % this.debug_config_count();
+                            }
                             cx.notify();
                         }),
                     )
@@ -2186,7 +2182,7 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                             .whitespace_nowrap()
                             .text_size(px(11.5))
                             .text_color(t.text_primary)
-                            .child(active_cfg.0),
+                            .child(active_cfg.clone()),
                     )
                     .child(
                         svg()
@@ -2213,39 +2209,24 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
                         match action {
-                            0 => {
-                                this.debug_paused = !this.debug_paused;
+                            0..=3 => {
                                 if let Some(dap) = &mut this.dap_client {
-                                    if this.debug_paused {
-                                        let _ = dap.pause();
-                                        let _ = dap.request_stack_trace();
-                                    } else {
-                                        let _ = dap.continue_exec();
+                                    let request = match action {
+                                        0 if this.debug_paused => dap.continue_exec(),
+                                        0 => dap.pause(),
+                                        1 if this.debug_paused => dap.step_over(),
+                                        2 if this.debug_paused => dap.step_into(),
+                                        3 if this.debug_paused => dap.step_out(),
+                                        _ => {
+                                            this.debug_console_lines.push("Pause execution before stepping.".into());
+                                            cx.notify();
+                                            return;
+                                        }
+                                    };
+                                    if let Err(error) = request {
+                                        this.debug_console_lines.push(format!("Debug request failed: {error}"));
                                     }
                                 }
-                                this.debug_console_lines.push(if this.debug_paused {
-                                    "⏸ Paused execution".into()
-                                } else {
-                                    "▶ Continued execution".into()
-                                });
-                            }
-                            1 => {
-                                if let Some(dap) = &mut this.dap_client {
-                                    let _ = dap.step_over();
-                                }
-                                this.debug_console_lines.push("↷ Step Over".into());
-                            }
-                            2 => {
-                                if let Some(dap) = &mut this.dap_client {
-                                    let _ = dap.step_into();
-                                }
-                                this.debug_console_lines.push("↓ Step Into".into());
-                            }
-                            3 => {
-                                if let Some(dap) = &mut this.dap_client {
-                                    let _ = dap.step_out();
-                                }
-                                this.debug_console_lines.push("↑ Step Out".into());
                             }
                             4 => {
                                 this.stop_real_debug_session();
@@ -2353,7 +2334,7 @@ fn render_debug_tests_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
         let mut frames = v_flex().pl(px(12.0)).gap(px(2.0));
         if ws.debug_call_stack.is_empty() {
             frames = frames.child(div().text_size(px(11.0)).text_color(t.text_muted).child(if ws.debug_running {
-                format!("Running — {}", active_cfg.0)
+                format!("Running — {}", active_cfg)
             } else {
                 "No active stack frames".to_string()
             }));
@@ -3650,7 +3631,7 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                     .installed_metas
                     .iter()
                     .find(|m| m.id.eq_ignore_ascii_case(&ext.id))
-                    .is_some_and(|m| !m.webview_views.is_empty());
+                    .is_some_and(|m| !m.js_disabled && !m.webview_views.is_empty());
                 let mut action_btns = v_flex().gap(px(4.0)).items_end().flex_shrink_0();
                 if has_webview_view {
                     let ext_id_v = ext.id.clone();

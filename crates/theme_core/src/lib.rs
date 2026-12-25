@@ -454,6 +454,21 @@ mod tests {
     }
 
     #[test]
+    fn vscode_css_scopes_do_not_override_ordinary_types() {
+        let raw = r##"{"name":"CSS", "colors":{}, "tokenColors":[
+            {"scope":"entity.name.type", "settings":{"foreground":"#d97706"}},
+            {"scope":"support.type.property-name.css", "settings":{"foreground":"#ef699b"}},
+            {"scope":"entity.other.attribute-name.class.css", "settings":{"foreground":"#abc123"}},
+            {"scope":"entity.other.attribute-name.pseudo-class.css", "settings":{"foreground":"#cb88e1"}}
+        ]}"##;
+        let s = parse_external_theme_jsonc(raw).unwrap().syntax;
+        assert_eq!(s.type_name, parse_hex_rgba("#d97706").unwrap());
+        assert_eq!(s.property, parse_hex_rgba("#ef699b").unwrap());
+        assert_eq!(s.tag, parse_hex_rgba("#abc123").unwrap());
+        assert_eq!(s.attribute, parse_hex_rgba("#cb88e1").unwrap());
+    }
+
+    #[test]
     fn imports_vscode_jsonc_theme_with_comments_and_trailing_commas() {
         let jsonc = r##"{
             // VS Code style comment
