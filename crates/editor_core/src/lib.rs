@@ -124,6 +124,11 @@ impl TransactionHistory {
     }
 }
 
+pub fn disk_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 pub struct TextBuffer {
     pub id: BufferId,
     pub file_path: Option<PathBuf>,
@@ -134,6 +139,7 @@ pub struct TextBuffer {
     pub version: u64,
     pub saved_version: u64,
     pub disk_mtime: Option<SystemTime>,
+    pub disk_fingerprint: Option<[u8; 32]>,
     pub history: TransactionHistory,
     pub read_only: bool,
 }
@@ -151,6 +157,7 @@ impl TextBuffer {
             version: 0,
             saved_version: 0,
             disk_mtime: None,
+            disk_fingerprint: None,
             history: TransactionHistory::default(),
             read_only: false,
         }
@@ -174,6 +181,7 @@ impl TextBuffer {
             version: 0,
             saved_version: 0,
             disk_mtime: mtime,
+            disk_fingerprint: Some(disk_fingerprint(bytes)),
             history: TransactionHistory::default(),
             read_only: false,
         }
@@ -198,7 +206,8 @@ impl TextBuffer {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, raw)?;
+        fs::write(path, &raw)?;
+        self.disk_fingerprint = Some(disk_fingerprint(&raw));
         self.file_path = Some(path.to_path_buf());
         self.saved_version = self.version;
         self.disk_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
@@ -410,6 +419,16 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "a\nb");
         buf.undo();
         assert_eq!(buf.len_bytes(), 0);
+    }
+
+    #[test]
+    fn nk06_disk_fingerprint_tracks_raw_bytes_not_edited_text() {
+        let raw = b"\xef\xbb\xbfline\r\n";
+        let mut buf = TextBuffer::from_file_bytes(BufferId(1), Path::new("fixture.txt"), raw);
+        buf.rope.insert(0, "local");
+        assert_eq!(buf.disk_fingerprint, Some(disk_fingerprint(raw)));
+        assert_ne!(buf.disk_fingerprint, Some(disk_fingerprint(b"line\n")));
+        assert_eq!(TextBuffer::from_str(BufferId(2), "new").disk_fingerprint, None);
     }
 
     #[test]

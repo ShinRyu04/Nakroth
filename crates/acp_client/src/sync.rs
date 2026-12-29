@@ -2904,6 +2904,47 @@ fn push_mcp_from_json_map(
     }
 }
 
+fn codex_mcp_config(cwd: &Path) -> Option<String> {
+    let dir = match std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
+        Some(path) => cwd.join(path),
+        None => user_home()?.join(".codex"),
+    };
+    fs::read_to_string(dir.join("config.toml")).ok()
+}
+
+fn codex_mcp_servers(config: &str) -> toml::Table {
+    config.parse::<toml::Table>().ok()
+        .and_then(|mut root| root.remove("mcp_servers"))
+        .and_then(|servers| match servers { toml::Value::Table(table) => Some(table), _ => None })
+        .unwrap_or_default()
+}
+
+// An enabled=false override for a foreign server creates a transport-less Codex entry.
+fn codex_mcp_overrides(config: &str, disabled: &[String]) -> Vec<String> {
+    let servers = codex_mcp_servers(config);
+    let mut args = Vec::new();
+    for (name, server) in servers {
+        if !disabled.contains(&name) || name.is_empty()
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+            continue;
+        }
+        if ["command", "url"].iter().any(|key| {
+            server.get(*key).and_then(toml::Value::as_str).is_some_and(|v| !v.trim().is_empty())
+        }) {
+            args.push("-c".into());
+            args.push(format!("mcp_servers.{name}.enabled=false"));
+        }
+    }
+    args
+}
+
+pub fn codex_disabled_mcp_args(cwd: &Path, disabled: &[String]) -> Vec<String> {
+    if disabled.is_empty() {
+        return Vec::new();
+    }
+    codex_mcp_config(cwd).map(|config| codex_mcp_overrides(&config, disabled)).unwrap_or_default()
+}
+
 /// Scans real MCP servers configured across ALL local AI tools & workspace configs:
 /// 1. Claude Code (`~/.claude.json`, `~/.claude/settings.json`)
 /// 2. Codex CLI (`~/.codex/config.toml`)
@@ -2933,55 +2974,18 @@ pub fn scan_discovered_mcp_servers(project_root: &Path) -> Vec<DiscoveredMcpServ
         }
 
         // 2. Codex CLI (~/.codex/config.toml -> [mcp_servers.<name>])
-        if let Ok(raw) = fs::read_to_string(home.join(".codex").join("config.toml")) {
-            let mut cur_name: Option<String> = None;
-            let mut cur_summary = String::new();
-            let flush = |name_opt: &mut Option<String>,
-                         sum: &mut String,
-                         out: &mut Vec<DiscoveredMcpServer>,
-                         seen: &mut HashSet<String>| {
-                if let Some(name) = name_opt.take() {
-                    let key = format!("Codex CLI:{}", name.to_ascii_lowercase());
-                    if seen.insert(key) {
-                        out.push(DiscoveredMcpServer {
-                            name,
-                            source: "Codex CLI".to_string(),
-                            transport_summary: if sum.is_empty() {
-                                "configured in ~/.codex/config.toml".to_string()
-                            } else {
-                                sum.clone()
-                            },
-                        });
-                    }
-                    sum.clear();
-                }
-            };
-            for line in raw.lines() {
-                let tr = line.trim();
-                if tr.starts_with('[') && tr.ends_with(']') {
-                    let hdr = &tr[1..tr.len() - 1];
-                    if let Some(rest) = hdr.strip_prefix("mcp_servers.") {
-                        if !rest.contains('.') {
-                            flush(&mut cur_name, &mut cur_summary, &mut out, &mut seen);
-                            cur_name = Some(rest.trim_matches('"').to_string());
-                            continue;
-                        }
-                    } else {
-                        flush(&mut cur_name, &mut cur_summary, &mut out, &mut seen);
-                    }
-                } else if cur_name.is_some() {
-                    if let Some((k, v)) = tr.split_once('=') {
-                        let k = k.trim();
-                        let v = v.trim().trim_matches('"').trim_matches('\'');
-                        if k == "url" {
-                            cur_summary = format!("http: {v}");
-                        } else if k == "command" && cur_summary.is_empty() {
-                            cur_summary = format!("stdio: {v}");
-                        }
-                    }
-                }
+        if let Some(raw) = codex_mcp_config(project_root) {
+            for (name, server) in codex_mcp_servers(&raw) {
+                if !seen.insert(format!("Codex CLI:{}", name.to_ascii_lowercase())) { continue; }
+                let transport_summary = if server.get("url").and_then(toml::Value::as_str).is_some() {
+                    "HTTP".to_owned()
+                } else if let Some(cmd) = server.get("command").and_then(toml::Value::as_str) {
+                    format!("stdio: {cmd}")
+                } else {
+                    "Missing command or URL".to_owned()
+                };
+                out.push(DiscoveredMcpServer { name, source: "Codex CLI".into(), transport_summary });
             }
-            flush(&mut cur_name, &mut cur_summary, &mut out, &mut seen);
         }
 
         // 3. Antigravity (`~/.gemini/antigravity/mcp_config.json` & `~/.gemini/settings.json`)
@@ -4079,6 +4083,38 @@ base_url = "https://modelrouter.id/v1"
         assert!(cli_oauth_login_spec(&AgentProviderKind::PiCli).is_none());
         assert!(cli_oauth_login_spec(&AgentProviderKind::HermesCli).is_none());
         assert!(cli_oauth_login_spec(&AgentProviderKind::GeminiCli).is_none());
+    }
+
+    #[test]
+    fn nk04_no_phantom_server() {
+        let disabled = ["zephyr", "dev", "de.v", "empty", "nested", "remote-a", "case"]
+            .map(String::from);
+        let config = r#"
+            [mcp_servers.dev]
+            command = "local"
+            [mcp_servers.empty]
+            url = ""
+            [mcp_servers.nested]
+            [mcp_servers.nested.env]
+            command = "not a transport"
+            [mcp_servers."remote-a"] # HTTP
+            url = 'https://example.test'
+            [mcp_servers.Case]
+            command = "case-sensitive"
+        "#;
+        assert_eq!(codex_mcp_overrides(config, &disabled), [
+            "-c", "mcp_servers.dev.enabled=false", "-c", "mcp_servers.remote-a.enabled=false",
+        ]);
+        assert!(codex_mcp_overrides(config, &["de.v".into()]).is_empty());
+        assert!(codex_mcp_overrides("", &disabled).is_empty());
+        let inline = r#"[mcp_servers]
+            dev = { command = 'local' }
+            [other]
+            description = '''
+            [mcp_servers.zephyr]
+            url = 'https://example.test'
+            '''"#;
+        assert_eq!(codex_mcp_overrides(inline, &disabled), ["-c", "mcp_servers.dev.enabled=false"]);
     }
 
     #[test]

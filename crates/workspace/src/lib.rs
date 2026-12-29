@@ -5,10 +5,13 @@ pub mod chat_mode_view;
 pub mod chrome;
 #[cfg(windows)]
 mod embedded_panel;
+#[cfg(windows)]
+pub use embedded_panel::configure_windowed_webviews;
 pub mod context_menus;
 pub mod crash;
 pub mod dev_mode;
 pub mod editor_area;
+mod editor_decorations;
 pub mod fleet_engine;
 pub mod fleet_views;
 pub mod ide_runtime;
@@ -18,12 +21,15 @@ pub mod native_dialogs;
 pub mod workspace_ui_helpers;
 pub mod panels;
 mod transition;
+mod agent_runtime;
+use agent_runtime::{AgentRuntime, RunKey, new_thread_id};
 pub mod persistent_agent;
 pub mod ports;
 pub mod pty_terminal;
 mod terminal_actions;
 pub mod todo_bridge;
 pub mod rail_view;
+mod extension_ui;
 pub mod session_ipc;
 pub mod settings_agents;
 pub mod settings_and_viewers;
@@ -34,6 +40,8 @@ pub mod creative_ai;
 pub mod creator_labs;
 pub mod discord_rpc;
 pub mod live_server;
+mod external_open;
+mod extension_updates;
 pub mod studios_host;
 pub mod tab_router;
 pub mod update_ui;
@@ -107,7 +115,7 @@ use ui::{
 use voice_and_awake::{InboxAttentionCenter, InboxPriority};
 use vsix_ext::market::{
     download_and_install_marketplace_vsix, ensure_extension_icon_cached,
-    scan_installed_extensions_detailed, InstalledExtensionInfo, MarketplaceExtensionItem,
+    scan_extension_catalog as scan_installed_extensions_detailed, InstalledExtensionInfo, MarketplaceExtensionItem,
 };
 use vsix_ext::tasks_runner::{
     auto_detect_workspace_tasks, run_rustc_problem_matcher, MatchedProblem, WorkspaceTask,
@@ -239,6 +247,7 @@ pub enum InputTarget {
 
 #[derive(Debug, Clone)]
 pub enum TerminalStreamEvent {
+    Started(u32),
     Line(String),
     Finished(i32),
 }
@@ -479,7 +488,7 @@ pub enum OpenDocumentKind {
     },
     Settings(SettingsTab),
     FluxDoc(FluxDocument),
-    Notebook(NotebookDocument),
+    Notebook(NotebookDocument, [u8; 32]),
     DiffReview(FileReviewSession),
     ExtensionDetail {
         item: MarketplaceExtensionItem,
@@ -490,6 +499,7 @@ pub enum OpenDocumentKind {
     },
     ExtensionWebview {
         panel_id: String,
+        view_type: String,
         title: String,
         url: String,
         html_preview: String,
@@ -669,7 +679,8 @@ pub struct NakrothRootWindow {
     pub mascot_typing_until: Option<std::time::Instant>,
     pub mascot_celebrate_until: Option<std::time::Instant>,
     pub mascot_approval_since: Option<std::time::Instant>,
-    pub mascot_agent_running: bool,
+    agent_runs: std::collections::HashMap<RunKey, AgentRuntime>,
+    idle_run: AgentRuntime,
     pub mascot_idle_tick_div: u8,
     pub voice_pack: VoicePack,
     pub inbox: InboxAttentionCenter,
@@ -706,6 +717,8 @@ pub struct NakrothRootWindow {
     pub terminal_lines: Vec<String>,
     pub terminal_input: String,
     pub problems: Vec<MatchedProblem>,
+    node_problem: Option<MatchedProblem>,
+    node_build_output: Option<String>,
     pub output_channels: OutputChannels,
     pub listening_ports: Vec<ListeningPort>,
 
@@ -813,6 +826,7 @@ pub struct NakrothRootWindow {
     pub ai_icon_target_cat: String,
     pub discord_rpc: discord_rpc::DiscordRpcClient,
     pub live_server: Option<live_server::NativeLiveServer>,
+    browser: external_open::Browser,
     pub composer_todos_expanded: bool,
     pub ai_creator_mode: u8,
     pub ai_creator_agent: String,
@@ -820,6 +834,7 @@ pub struct NakrothRootWindow {
     pub ai_creator_history: Vec<creative_ai::AiCreationHistoryItem>,
     pub creator_sub_tab: u8,
     pub creator_generic_prompt: String,
+    creator_prompt_drafts: creator_labs::PromptDrafts,
     pub creator_regex_sample: String,
     pub creator_output_text: String,
     pub creator_output_lab: u8,
@@ -851,6 +866,7 @@ pub struct NakrothRootWindow {
     pub ext_loading: bool,
     pub ext_error: Option<String>,
     pub ext_installing_id: Option<String>,
+    extension_updates: extension_updates::ExtensionUpdates,
     pub marketplace_items: Vec<MarketplaceExtensionItem>,
     pub ext_total_results: u64,
     pub ext_page: u32,
@@ -951,13 +967,13 @@ pub struct NakrothRootWindow {
     pub last_bg_frame_at: std::time::Instant,
     pub last_memtrim_at: std::time::Instant,
     pub window_is_focused: bool,
+    #[cfg(not(windows))]
     title_bar_press: chrome::TitleBarPress,
     pub usage_events: Vec<storage::UsageEventRow>,
     pub analytics_current_session_only: bool,
     pub analytics_range: analytics_views::AnalyticsRange,
     pub analytics_metric: analytics_views::AnalyticsMetric,
     pub ai_thinking_tick: usize,
-    pub ai_turn_started_at: Option<std::time::Instant>,
 
     // 12-Package Upgrades: Theme Gallery, Blur, Custom BG Media, SSH Form/VPS, Image Paste, Real Stop, Details, Slash/Mention Nav
     pub theme_search_query: String,
@@ -983,9 +999,6 @@ pub struct NakrothRootWindow {
     pub ssh_status_msg: String,
     pub project_details_modal: Option<PathBuf>,
     pub project_switcher_query: String,
-    pub ai_cancel_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    pub ai_cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub ai_active_tool_hint: String,
     pub ai_done_toast: Option<(String, std::time::Instant)>,
     pub composer_suggest_selected: usize,
     pub composer_suggest_scroll_handle: gpui::ScrollHandle,
@@ -999,7 +1012,8 @@ pub struct NakrothRootWindow {
     extension_crashes: Vec<std::time::Instant>,
     pub ext_activated_ids: std::collections::HashSet<String>,
     pub ext_commands: Vec<(String, String)>,
-    pub ext_status_items: std::collections::HashMap<String, String>,
+    ext_status_items: std::collections::HashMap<String, extension_ui::StatusItem>,
+    extension_ui: extension_ui::ExtensionUi,
     pub ext_webview_providers: Vec<String>,
     pub webview_servers: Vec<vsix_ext::webview_host::WebviewBridgeServer>,
     #[cfg(windows)]
@@ -1011,6 +1025,8 @@ pub struct NakrothRootWindow {
     pub soundboard_scroll: usize,
     pub active_context_menu: Option<context_menus::ActiveContextMenu>,
     pub editor_mouse_selecting: bool,
+    minimap_drag: Option<(usize, bool, (f32, usize))>,
+    minimap_cache: [std::cell::RefCell<Option<center_views::MinimapCache>>; 2],
     pub terminal_running_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub terminal_stream_rx: Option<std::sync::mpsc::Receiver<TerminalStreamEvent>>,
     pub active_lsp_command: Option<(String, String, bool)>,
@@ -1030,16 +1046,6 @@ pub struct NakrothRootWindow {
     pre_zen_docks: Option<DockLayoutState>,
     pub last_render_instant: std::time::Instant,
     pub power_studio_input_draft: String,
-    pub persistent_claude_worker: Option<persistent_agent::PersistentClaudeWorker>,
-    pub persistent_claude_meta: Option<(String, String, String, String, String, String, bool)>,
-    pub persistent_claude_in_chat: bool,
-    pub persistent_claude_target_thread: String,
-    persistent_claude_root: String,
-    pub persistent_agy_worker: Option<persistent_agent::PersistentAgyWorker>,
-    pub persistent_agy_meta: Option<(String, String, String, String, String, String)>,
-    pub persistent_agy_in_chat: bool,
-    pub persistent_agy_target_thread: String,
-    persistent_agy_root: String,
     pub fleet_worker_runner: persistent_agent::FleetWorkerRunner,
     pub interactive_pty: Option<pty_terminal::InteractivePtySession>,
     pub split_interactive_pty: Option<pty_terminal::InteractivePtySession>,
@@ -1051,7 +1057,6 @@ pub struct NakrothRootWindow {
     pub last_viewport_h: f32,
     pub web_preview_split: v112_features::WebPreviewSplitState,
     pub voice_waveform: voice_and_awake::VoiceWaveformState,
-    pub prompt_queue: Vec<QueuedPrompt>,
     pub collab_room_server: Option<collab_relay::room::CollabRoomServer>,
     pub daemon_server: Option<v113_daemon_acp::NakrothDaemonServer>,
     pub agy_acp_client: Option<v113_daemon_acp::AgyAcpClient>,
@@ -1066,16 +1071,8 @@ pub struct NakrothRootWindow {
     pub mobile_vps_port_draft: String,
     pub mobile_vps_url_draft: String,
     pub mobile_remove_confirm_device: Option<String>,
-    pub persistent_protocol_worker: Option<persistent_agent::PersistentProtocolWorker>,
-    pub persistent_protocol_meta: Option<(String, String, String, String, String, String, bool)>,
-    pub persistent_protocol_in_chat: bool,
-    pub persistent_protocol_target_thread: String,
-    persistent_protocol_root: String,
-    pub active_worker_slot: u8,
     pub prewarm_pending: bool,
-    pub prewarm_in_flight: bool,
-    pub pending_permissions: Vec<persistent_agent::StdioPermissionPrompt>,
-    pub lsp_client: Option<lang::lsp::LspStdioClient>,
+    lsp_clients: std::collections::BTreeMap<&'static str, lang::lsp::LspStdioClient>,
     pub lsp_popup_completions: Vec<EditorCompletionItem>,
     pub lsp_popup_selected: usize,
     pub lsp_hover_tooltip: Option<String>,
@@ -1106,7 +1103,8 @@ pub struct NakrothRootWindow {
     pub chat_inspected_editor_thread: Option<(String, usize)>,
     pub confirm_close_modal_open: bool,
     pending_tab_close: Vec<(usize, PathBuf)>,
-    pub disk_conflict_prompt: Option<v113_features::DiskConflictPrompt>,
+    disk_conflicts: Vec<v113_features::DiskConflictPrompt>,
+    pending_delete: Option<(PathBuf, bool)>,
     pub review_notes: ReviewNoteStore,
     pub review_note_target: Option<(PathBuf, usize, String)>,
     pub review_note_draft: String,
@@ -1156,7 +1154,7 @@ pub struct NakrothRootWindow {
     pub checkpoint_toast: String,
     pub debug_call_stack: Vec<String>,
     pub debug_variables: Vec<(String, String)>,
-    pub lsp_doc_version: i32,
+    tsrs_failed: bool,
     pub output_selected_channel: String,
     pub explorer_clipboard_path: Option<PathBuf>,
     pub keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard,
@@ -1203,11 +1201,9 @@ impl Drop for NakrothRootWindow {
         }
         self.agy_acp_client = None;
         self.kill_running_terminal_process();
-        self.persistent_claude_worker = None;
-        self.persistent_agy_worker = None;
-        self.persistent_protocol_worker = None;
+        for (_, mut run) in self.agent_runs.drain() { run.cancel(); }
         self.node_ext_host = None;
-        self.lsp_client = None;
+        self.lsp_clients.clear();
         self.dap_client = None;
         if let Some(mut tunnel) = self.mobile_tunnel.take() {
             tunnel.stop();
@@ -1536,6 +1532,11 @@ fn extension_transaction(buffer: &TextBuffer, selections: &[Selection], mut edit
     Some((edits, after))
 }
 
+fn displayed_editor_tab_idx(active: Option<usize>, primary: Option<usize>, split: Option<usize>) -> Option<usize> {
+    let active = active?;
+    Some(if split.is_some() { primary.unwrap_or(active) } else { active })
+}
+
 fn split_editor_target(active: Option<usize>, code_tabs: &[bool]) -> Option<usize> {
     active.filter(|&index| code_tabs.get(index) == Some(&true))
         .or_else(|| code_tabs.iter().position(|&code| code))
@@ -1544,8 +1545,8 @@ fn split_editor_target(active: Option<usize>, code_tabs: &[bool]) -> Option<usiz
 impl NakrothRootWindow {
     pub fn new(db: Option<StateDb>, initial_path: Option<String>, focus_handle: FocusHandle) -> Self {
         let settings = NakrothSettings::load_default().unwrap_or_default();
-        let vsix_runtime = vsix_ext::runtime::VsixLanguageRuntime::scan_enabled(
-            &paths::vscode_extensions_dir(), &settings.disabled_js_extensions,
+        let vsix_runtime = vsix_ext::runtime::VsixLanguageRuntime::scan_localized(
+            &paths::vscode_extensions_dir(), &settings.disabled_js_extensions, i18n::Locale::from_code(&settings.locale).code(),
         );
         let is_safe_workspace_dir = |p: &Path| -> bool {
             if !p.is_dir() {
@@ -1628,7 +1629,7 @@ impl NakrothRootWindow {
         let mut installed_icon_themes = Vec::new();
         for ext in &installed_ext_infos {
             for (lbl, th_path) in &ext.contributed_themes {
-                if let Ok(raw) = std::fs::read_to_string(th_path) {
+                if let Ok(raw) = extension_ui::read_extension_theme(th_path) {
                     if let Ok(mut parsed) = theme_core::parse_external_theme_jsonc(&raw) {
                         if parsed.name.trim().is_empty() || parsed.name == "Dark Modern (Default)" {
                             parsed.name = lbl.clone();
@@ -1762,7 +1763,7 @@ impl NakrothRootWindow {
         let discovered_mcp_servers = scan_discovered_mcp_servers(&root_path);
         let (discovered_global_skills, discovered_global_skills_total) =
             scan_global_agent_skills(&root_path, 5000);
-        let mut initial_thread = AgentThread::new("thread-1", "New chat", &project_name);
+        let mut initial_thread = AgentThread::new(&new_thread_id("thread"), "New chat", &project_name);
         initial_thread.provider = initial_provider;
         initial_thread.policy = claude_defaults.policy;
         initial_thread.effort_preset = claude_defaults.effort.clone();
@@ -1781,7 +1782,7 @@ impl NakrothRootWindow {
         initial_thread.meter.max_tokens = acp_client::sync::context_window_for_provider_model(
             &initial_thread.provider, initial_model_id,
         );
-        let mut initial_chat_thread = AgentThread::new("chat-1", "New chat", "Chat");
+        let mut initial_chat_thread = AgentThread::new(&new_thread_id("chat"), "New chat", "Chat");
         initial_chat_thread.provider = initial_thread.provider.clone();
         initial_chat_thread.policy = initial_thread.policy;
         initial_chat_thread.effort_preset = initial_thread.effort_preset.clone();
@@ -1901,7 +1902,8 @@ impl NakrothRootWindow {
             mascot_typing_until: None,
             mascot_celebrate_until: None,
             mascot_approval_since: None,
-            mascot_agent_running: false,
+            agent_runs: Default::default(),
+            idle_run: Default::default(),
             mascot_idle_tick_div: 0,
             voice_pack: initial_voice_pack,
             inbox,
@@ -1935,6 +1937,8 @@ impl NakrothRootWindow {
             ],
             terminal_input: String::new(),
             problems: Vec::new(),
+            node_problem: None,
+            node_build_output: None,
             output_channels,
             listening_ports,
             fleet,
@@ -2035,6 +2039,7 @@ impl NakrothRootWindow {
             ai_icon_target_cat: "folders".to_string(),
             discord_rpc: discord_rpc::DiscordRpcClient::default(),
             live_server: None,
+            browser: Default::default(),
             composer_todos_expanded: true,
             ai_creator_mode: 0,
             ai_creator_agent: "local".to_string(),
@@ -2042,6 +2047,7 @@ impl NakrothRootWindow {
             ai_creator_history: Vec::new(),
             creator_sub_tab: 0,
             creator_generic_prompt: String::new(),
+            creator_prompt_drafts: Default::default(),
             creator_regex_sample: String::new(),
             creator_output_text: String::new(),
             creator_output_lab: 0,
@@ -2078,6 +2084,7 @@ impl NakrothRootWindow {
             ext_loading: false,
             ext_error: None,
             ext_installing_id: None,
+            extension_updates: Default::default(),
             marketplace_items: Vec::new(),
             ext_total_results: 0,
             ext_page: 1,
@@ -2178,13 +2185,13 @@ impl NakrothRootWindow {
             last_bg_frame_at: std::time::Instant::now(),
             last_memtrim_at: std::time::Instant::now(),
             window_is_focused: true,
+            #[cfg(not(windows))]
             title_bar_press: Default::default(),
             usage_events,
             analytics_current_session_only: false,
             analytics_range: analytics_views::AnalyticsRange::Days30,
             analytics_metric: analytics_views::AnalyticsMetric::Cost,
             ai_thinking_tick: 0,
-            ai_turn_started_at: None,
             theme_search_query: String::new(),
             theme_filter_mode: 0,
             hovered_theme_card: None,
@@ -2208,9 +2215,6 @@ impl NakrothRootWindow {
             ssh_status_msg: String::new(),
             project_details_modal: None,
             project_switcher_query: String::new(),
-            ai_cancel_pid: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            ai_cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ai_active_tool_hint: String::new(),
             ai_done_toast: None,
             composer_suggest_selected: 0,
             composer_suggest_scroll_handle: gpui::ScrollHandle::new(),
@@ -2223,6 +2227,7 @@ impl NakrothRootWindow {
             ext_activated_ids: std::collections::HashSet::new(),
             ext_commands: Vec::new(),
             ext_status_items: std::collections::HashMap::new(),
+            extension_ui: Default::default(),
             ext_webview_providers: Vec::new(),
             webview_servers: Vec::new(),
             #[cfg(windows)]
@@ -2232,6 +2237,8 @@ impl NakrothRootWindow {
             soundboard_scroll: 0,
             active_context_menu: None,
             editor_mouse_selecting: false,
+            minimap_drag: None,
+            minimap_cache: Default::default(),
             terminal_running_pid: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             terminal_stream_rx: None,
             active_lsp_command: None,
@@ -2249,16 +2256,6 @@ impl NakrothRootWindow {
             pre_zen_docks: None,
             last_render_instant: std::time::Instant::now(),
             power_studio_input_draft: String::new(),
-            persistent_claude_worker: None,
-            persistent_claude_meta: None,
-            persistent_claude_in_chat: false,
-            persistent_claude_target_thread: String::new(),
-            persistent_claude_root: String::new(),
-            persistent_agy_worker: None,
-            persistent_agy_meta: None,
-            persistent_agy_in_chat: false,
-            persistent_agy_target_thread: String::new(),
-            persistent_agy_root: String::new(),
             fleet_worker_runner: persistent_agent::FleetWorkerRunner::new(),
             interactive_pty: None,
             split_interactive_pty: None,
@@ -2270,7 +2267,6 @@ impl NakrothRootWindow {
             last_viewport_h: 860.0,
             web_preview_split: v112_features::WebPreviewSplitState::default(),
             voice_waveform: voice_and_awake::VoiceWaveformState::default(),
-            prompt_queue: Vec::new(),
             collab_room_server: None,
             daemon_server: None,
             agy_acp_client: None,
@@ -2287,16 +2283,8 @@ impl NakrothRootWindow {
             mobile_vps_port_draft: init_vps_port,
             mobile_vps_url_draft: init_vps_url,
             mobile_remove_confirm_device: None,
-            persistent_protocol_worker: None,
-            persistent_protocol_meta: None,
-            persistent_protocol_in_chat: false,
-            persistent_protocol_target_thread: String::new(),
-            persistent_protocol_root: String::new(),
-            active_worker_slot: 0,
             prewarm_pending: false,
-            prewarm_in_flight: false,
-            pending_permissions: Vec::new(),
-            lsp_client: None,
+            lsp_clients: Default::default(),
             lsp_popup_completions: Vec::new(),
             lsp_popup_selected: 0,
             lsp_hover_tooltip: None,
@@ -2326,7 +2314,8 @@ impl NakrothRootWindow {
             chat_inspected_editor_thread: None,
             confirm_close_modal_open: false,
             pending_tab_close: Vec::new(),
-            disk_conflict_prompt: None,
+            disk_conflicts: Vec::new(),
+            pending_delete: None,
             review_notes: std::fs::read(paths::app_data_dir().join("review_notes.json"))
                 .ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default(),
             review_note_target: None,
@@ -2375,7 +2364,7 @@ impl NakrothRootWindow {
             checkpoint_toast: String::new(),
             debug_call_stack: Vec::new(),
             debug_variables: Vec::new(),
-            lsp_doc_version: 1,
+            tsrs_failed: false,
             output_selected_channel: "Nakroth".to_string(),
             explorer_clipboard_path: None,
             keep_awake_guard: crate::voice_and_awake::KeepAwakeGuard::default(),
@@ -2411,6 +2400,9 @@ impl NakrothRootWindow {
         }
         if !saved_session.project_threads.is_empty() {
             ws.project_threads = saved_session.project_threads.clone();
+            for pool in ws.project_threads.values_mut() {
+                agent_runtime::normalize_thread_ids(&mut pool.threads, "thread");
+            }
             if let Some(saved_cur) = ws.project_threads.get(&ws.project_path).cloned() {
                 if !saved_cur.threads.is_empty() {
                     ws.ai_threads = saved_cur.threads;
@@ -2421,12 +2413,14 @@ impl NakrothRootWindow {
         }
         if !saved_session.chat_threads.is_empty() {
             ws.chat_threads = saved_session.chat_threads.clone();
+            agent_runtime::normalize_thread_ids(&mut ws.chat_threads, "chat");
             ws.active_chat_thread_idx = saved_session
                 .active_chat_thread_idx
                 .min(ws.chat_threads.len() - 1);
             ws.active_chat_thread = ws.chat_threads[ws.active_chat_thread_idx].clone();
         }
         ws.hydrate_current_context_meter();
+        ws.prewarm_pending = ws.current_thread().provider == AgentProviderKind::CodexCli;
         ws.project_threads.entry(ws.project_path.clone()).or_insert_with(|| {
             session_ipc::SavedProjectThreads {
                 active_idx: ws.active_thread_idx,
@@ -2488,12 +2482,15 @@ impl NakrothRootWindow {
         if ws.settings.computer_use.enabled {
             ws.computer_use.grant_consent();
         }
+        #[cfg(not(test))]
         let _ = computer_use::ensure_agent_bridge_started(paths::app_data_dir().join("captures"));
         ws.sync_theme_translucency();
         ws.refresh_git_state();
         ws.reload_debug_launches();
+        ws.load_view_icons();
         ws.prepare_extension_host();
         ws.load_fleet_ledger_for_project();
+        #[cfg(not(test))]
         let _ = paths::cleanup_empty_chat_folders(&ws.effective_chat_dir());
         ws.persist_session_snapshot(None);
         ws
@@ -3046,12 +3043,16 @@ impl NakrothRootWindow {
 
     pub fn reload_vsix_runtime_and_host(&mut self) {
         self.extension_crashes.clear();
+        self.release_minimap(0);
+        self.release_minimap(1);
         self.vsix_runtime =
-            vsix_ext::runtime::VsixLanguageRuntime::scan_enabled(&paths::vscode_extensions_dir(), &self.settings.disabled_js_extensions);
+            vsix_ext::runtime::VsixLanguageRuntime::scan_localized(&paths::vscode_extensions_dir(), &self.settings.disabled_js_extensions,i18n::current_locale().code());
         self.ext_activated_ids.clear();
+        self.performance.extension_ready.clear();
         self.ext_status_items.clear();
         self.ext_completion_triggers.clear();
         self.ext_webview_providers.clear();
+        self.reset_side_views();
         for index in (0..self.open_tabs.len()).rev() {
             if matches!(&self.open_tabs[index].kind, OpenDocumentKind::ExtensionWebview { .. }) {
                 self.close_tab_at(index);
@@ -3066,6 +3067,7 @@ impl NakrothRootWindow {
         self.completion_request = None;
         self.provider_requests.clear();
         self.ext_commands.clear();
+        self.ext_commands.push(("nakroth.workspaceTrust".into(), "Extensions: Trust Workspace for This Session".into()));
         self.ext_commands.push(("nakroth.inlineAI".into(), "Nakroth: Request Inline AI Completion".into()));
         for meta in &self.vsix_runtime.installed_metas {
             if meta.js_disabled { continue; }
@@ -3078,6 +3080,12 @@ impl NakrothRootWindow {
                     continue;
                 }
             }
+            for view in &meta.side_views {
+                let focus = format!("{}.focus", view.view);
+                if !self.ext_commands.iter().any(|(c, _)| c == &focus) {
+                    self.ext_commands.push((focus, format!("{}: Show {}", view.title, view.label)));
+                }
+            }
             for (cid, title) in &meta.commands {
                 if !self.ext_commands.iter().any(|(c, _)| c == cid) {
                     self.ext_commands.push((cid.clone(), title.clone()));
@@ -3086,7 +3094,7 @@ impl NakrothRootWindow {
         }
         self.palette.extra_commands = self.ext_commands.clone();
 
-        if self.vsix_runtime.startup_host || self.open_tabs.iter().any(|tab| {
+        if self.vsix_runtime.needs_host_at_start(Path::new(&self.project_path)) || self.open_tabs.iter().any(|tab| {
             matches!(tab.kind, OpenDocumentKind::Code(_)) && self.vsix_runtime.needs_host_for_document(&tab.path)
         }) {
             self.ensure_lazy_node_ext_host();
@@ -3122,7 +3130,10 @@ impl NakrothRootWindow {
         if self.extension_crashes.len() >= 3 { return; }
         let cache_dir = paths::app_data_dir().join("cache");
         let root = PathBuf::from(&self.project_path);
-        match vsix_ext::node_host::NodeExtensionHost::spawn_runtime(&cache_dir, &root, &js_exts, self.vsix_runtime.use_vscode_host) {
+        self.performance.host_touched = Some(std::time::Instant::now());
+        self.performance.activation_errors.clear();
+        self.performance.extension_ready.clear();
+        match vsix_ext::node_host::NodeExtensionHost::spawn_with_catalog(&cache_dir, &root, &js_exts, self.vsix_runtime.use_vscode_host, i18n::current_locale().code(), &self.theme, self.vsix_runtime.language_ids(), self.vsix_runtime.zed_extensions.clone()) {
             Ok(host) => {
                 self.output_channels.push(
                     "Extensions",
@@ -3137,8 +3148,9 @@ impl NakrothRootWindow {
                     let Some(tab) = self.open_tabs.get(index) else { continue };
                     if let OpenDocumentKind::Code(ed) = &tab.kind {
                         let ext = tab.path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-                        let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
-                        host.notify_open_document(&tab.path, lang, &ed.buffer.rope.to_string());
+                        let lang = self.vsix_runtime.language_for_path(&tab.path).unwrap_or(&ext);
+                        host.restore_document(&tab.path, lang, &ed.buffer.rope.to_string(),
+                            self.extension_editor_defaults(), tab.is_dirty || ed.buffer.is_dirty());
                     }
                 }
                 self.node_ext_host = Some(host);
@@ -3154,6 +3166,19 @@ impl NakrothRootWindow {
     }
 
     pub fn execute_extension_command(&mut self, command_id: &str) {
+        self.execute_extension_command_args(command_id, &[]);
+    }
+
+    fn execute_extension_command_args(&mut self, command_id: &str, args: &[serde_json::Value]) {
+        if (command_id.ends_with(".focus") || command_id.starts_with("workbench.view.extension."))
+            && self.focus_contributed_view(command_id) { return; }
+        self.performance.host_touched = Some(std::time::Instant::now());
+        if command_id == "nakroth.workspaceTrust" {
+            self.ensure_lazy_node_ext_host();
+            if let Some(host) = &self.node_ext_host { host.request_workspace_trust(); }
+            else { self.settings_status_toast = "No extension host is active.".into(); }
+            return;
+        }
         if command_id == "nakroth.inlineAI" {
             self.input_target = InputTarget::Editor;
             self.request_inline_ai();
@@ -3174,14 +3199,14 @@ impl NakrothRootWindow {
                     [a, b, c, d]
                 }).collect();
                 let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
-                let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+                let lang = self.vsix_runtime.language_for_path(&path).unwrap_or(&ext);
                 let snapshot = ed.buffer.rope.clone();
                 host.queue_document_change(path, lang, move || snapshot.to_string());
                 host.focus_document(Some(path), &selections);
             } else {
                 host.focus_document(None, &[]);
             }
-            host.execute_command(command_id);
+            host.execute_command_with_arguments(command_id, args);
             self.output_channels
                 .push("Extensions", format!("Command requested: {command_id}"));
         } else {
@@ -3191,6 +3216,7 @@ impl NakrothRootWindow {
     }
 
     pub fn launch_extension_webview(&mut self, panel_id: &str) {
+        if self.reveal_docked(panel_id) {return;}
         if let Some(index) = self.open_tabs.iter().position(|tab| matches!(&tab.kind,
             OpenDocumentKind::ExtensionWebview { panel_id: id, .. } if id == panel_id)) {
             self.mode = WorkspaceMode::Editor;
@@ -3210,10 +3236,21 @@ impl NakrothRootWindow {
     }
 
     #[cfg(windows)]
+    fn visible_extension_panel_id(&self) -> Option<&str> {
+        if self.docks.bottom_visible && self.terminal_maximized {return None;}
+        let idx = displayed_editor_tab_idx(self.active_tab_idx, self.primary_tab_idx, self.split_tab_idx)?;
+        match &self.open_tabs.get(idx)?.kind {
+            OpenDocumentKind::ExtensionWebview { panel_id, .. } if !self.embedded_panel_obscured() => Some(panel_id),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
     fn embedded_panel_obscured(&self) -> bool {
         self.mode != WorkspaceMode::Editor || self.settings_open || self.standalone_page != StandalonePage::None
-            || self.ai_panel_fullscreen || self.terminal_maximized || self.palette.open || self.confirm_close_modal_open
-            || !self.pending_tab_close.is_empty() || self.disk_conflict_prompt.is_some() || self.conn_modal_open
+            || self.ai_panel_fullscreen || (self.docks.bottom_visible && self.terminal_maximized && self.docks.active_bottom_tab != BottomPanelTab::Extension)
+            || self.palette.open || self.confirm_close_modal_open
+            || !self.pending_tab_close.is_empty() || !self.disk_conflicts.is_empty() || self.pending_delete.is_some() || self.conn_modal_open
             || self.notification_popover_open || self.thread_history_open || self.shortcut_sheet_open
             || self.active_context_menu.is_some() || self.project_menu_open || self.ext_input_box.is_some()
             || self.ext_quick_pick.is_some() || self.ssh_host_key_prompt.is_some() || self.project_details_modal.is_some()
@@ -3234,6 +3271,7 @@ impl NakrothRootWindow {
         if self.node_ext_host.is_none() {
             self.ensure_lazy_node_ext_host();
         }
+        if self.show_extension_tab(ext_id) {return;}
         if let Some((view_id, view_name)) = meta.webview_views.first() {
             if let Some(host) = &self.node_ext_host {
                 host.open_webview_view(view_id, view_name);
@@ -3243,10 +3281,30 @@ impl NakrothRootWindow {
             }
         } else if let Some((cmd_id, _)) = meta.commands.first() {
             self.execute_extension_command(cmd_id);
+        } else {
+            self.focus_extension_tree(ext_id);
+        }
+    }
+
+    #[cfg(windows)]
+    fn retry_extension_view(&mut self, id: &str) {
+        if self.retry_docked(id) {return;}
+        let Some((kind,title)) = self.open_tabs.iter().find_map(|t| match &t.kind {
+            OpenDocumentKind::ExtensionWebview {panel_id,view_type,title,..} if panel_id==id => Some((view_type.clone(),title.clone())),
+            _ => None,
+        }) else {return};
+        if self.vsix_runtime.installed_metas.iter().any(|m|!m.js_disabled && m.webview_views.iter().any(|(v,_)|v==&kind)) {
+            self.ensure_lazy_node_ext_host();
+            if self.node_ext_host.is_none() {self.settings_status_toast="Extension host unavailable. See Extensions output.".into();return;}
+            self.stop_extension_webview(id);
+            if let Some(host)=&self.node_ext_host { host.open_webview_view(&kind,&title); }
+        } else {
+            self.embedded_panels.insert(id.to_owned(),Default::default());
         }
     }
 
     pub fn stop_extension_webview(&mut self, panel_id: &str) {
+        self.forget_side_panel(panel_id);
         self.webview_servers.retain(|s| s.panel_id != panel_id);
         let virtual_path = PathBuf::from(format!("nakroth://webview/{panel_id}"));
         if let Some(pos) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
@@ -3265,6 +3323,7 @@ impl NakrothRootWindow {
         html: String,
         reveal: bool,
         owner: &str,
+        view_type: &str,
     ) {
         let preview: String = html.chars().take(1200).collect();
         let url = if let Some(srv) = self.webview_servers.iter().find(|s| s.panel_id == panel_id) {
@@ -3280,6 +3339,7 @@ impl NakrothRootWindow {
             ) {
                 Ok(srv) => {
                     let u = srv.url.clone();
+                    srv.set_theme(self.webview_theme());
                     self.webview_servers.push(srv);
                     u
                 }
@@ -3290,6 +3350,7 @@ impl NakrothRootWindow {
             }
         };
 
+        if self.dock_event(panel_id,view_type,title,&url,&preview) {return;}
         let virtual_path = PathBuf::from(format!("nakroth://webview/{panel_id}"));
         if let Some(pos) = self.open_tabs.iter().position(|t| t.path == virtual_path) {
             self.open_tabs[pos].title = title.to_string();
@@ -3313,6 +3374,7 @@ impl NakrothRootWindow {
                 is_dirty: false,
                 kind: OpenDocumentKind::ExtensionWebview {
                     panel_id: panel_id.to_string(),
+                    view_type: view_type.to_owned(),
                     title: title.to_string(),
                     url,
                     html_preview: preview,
@@ -3325,15 +3387,28 @@ impl NakrothRootWindow {
     }
 
     pub fn poll_node_ext_host(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.sync_view_context();
+        self.sync_tree_visibility();
+        self.sync_file_decorations();
+        self.sync_extension_tabs();
+        self.expire_extension_task();
+        changed |= self.expire_view_requests();
 
         let crashed = self.node_ext_host.as_mut().is_some_and(|host| !host.is_alive());
         if crashed {
             self.node_ext_host = None;
             self.ext_activated_ids.clear();
+            self.performance.extension_ready.clear();
             self.ext_completion_triggers.clear();
             self.ext_status_items.clear();
             self.ext_webview_providers.clear();
+            self.reset_side_views();
+            #[cfg(windows)]
+            for panel in self.embedded_panels.values() {
+                panel.fail("Extension host exited. Reopen the view to reconnect.".into());
+                panel.hide();
+            }
+            self.performance.record_failure("Extension host exited");
             self.extension_crashes.push(std::time::Instant::now());
             self.ensure_lazy_node_ext_host();
             let message = if self.extension_crashes.len() >= 3 {
@@ -3353,8 +3428,15 @@ impl NakrothRootWindow {
             for srv in &self.webview_servers {
                 #[cfg(windows)]
                 if let Some(panel) = self.embedded_panels.get(&srv.panel_id) {
-                    changed |= panel.error_changed();
-                    panel.forward(host, srv);
+                    let visible = self.extension_panel_visible(&srv.panel_id);
+                    if panel.poll_state(visible) {
+                        if let Some(detail) = panel.error.borrow().as_ref() {
+                            self.performance.record_failure("Extension view unavailable");
+                            self.output_channels.push("Extensions", format!("WebView2: {detail}"));
+                        }
+                        changed = true;
+                    }
+                    panel.forward(host, srv, visible);
                 }
                 for msg in srv.drain_inbound_messages() {
                     host.post_webview_message(&srv.panel_id, msg);
@@ -3371,6 +3453,8 @@ impl NakrothRootWindow {
             return changed;
         }
 
+        self.performance.host_touched = Some(std::time::Instant::now());
+        let mut task_start = None;
         for ev in events {
             changed = true;
             match ev {
@@ -3378,19 +3462,28 @@ impl NakrothRootWindow {
                     self.output_channels
                         .push("Extensions", "Extension host ready");
                 }
-                vsix_ext::node_host::NodeHostEvent::Activated { id, ok, error } => {
+                vsix_ext::node_host::NodeHostEvent::Activated { id, ok, error, activation_ms } => {
+                    let key = id.to_ascii_lowercase();
                     if ok {
+                        self.performance.activation_errors.remove(&key);
+                        if let Some(elapsed) = activation_ms {
+                            self.performance.extension_ready.insert(key, std::time::Duration::from_millis(elapsed));
+                        }
                         self.ext_activated_ids.insert(id.clone());
                         self.output_channels
                             .push("Extensions", format!("Activated extension: {id}"));
                     } else if let Some(err) = error {
+                        self.performance.activation_errors.insert(key);
+                        self.performance.record_failure("Extension activation failed");
                         self.settings_status_toast = format!("Ext `{id}` note: {err}");
                         self.output_channels
                             .push("Extensions", format!("Extension {id} activation note: {err}"));
                     }
                 }
                 vsix_ext::node_host::NodeHostEvent::CommandRegistered { command } => {
-                    if !command.is_empty() && !self.ext_commands.iter().any(|(c, _)| c == &command) {
+                    let hidden = self.vsix_runtime.installed_metas.iter()
+                        .any(|meta| !meta.js_disabled && meta.hidden_commands.contains(&command));
+                    if !hidden && !command.is_empty() && !self.ext_commands.iter().any(|(c, _)| c == &command) {
                         self.ext_commands.push((command.clone(), format!("Ext: {command}")));
                         self.palette.extra_commands = self.ext_commands.clone();
                     }
@@ -3402,11 +3495,116 @@ impl NakrothRootWindow {
                             .push("Extensions", format!("[{level}] {message}"));
                     }
                 }
-                vsix_ext::node_host::NodeHostEvent::StatusBar { id, text, .. } => {
+                vsix_ext::node_host::NodeHostEvent::SaveDocuments {req,path} => {
+                    let root=Path::new(&self.project_path).canonicalize().ok();
+                    let targets:Vec<_>=self.open_tabs.iter().enumerate().filter(|(_,tab)| {
+                        matches!(tab.kind,OpenDocumentKind::Code(_)) && path.as_ref().is_none_or(|p|Path::new(p)==tab.path)
+                    }).map(|(i,_)|i).collect();
+                    let mut ok=path.is_none() || !targets.is_empty();
+                    for idx in targets {
+                        if !self.open_tabs[idx].is_dirty {continue;}
+                        if !root.as_ref().is_some_and(|r| self.open_tabs[idx].path.canonicalize().is_ok_and(|p|p.starts_with(r))) {ok=false;continue;}
+                        self.save_tab_at(idx,false,None);
+                        ok &= !self.open_tabs[idx].is_dirty;
+                    }
+                    if let Some(host)=&self.node_ext_host {host.save_result(req,ok);}
+                }
+                vsix_ext::node_host::NodeHostEvent::Tree {view,parent,data} => self.receive_tree(view,parent,data),
+                vsix_ext::node_host::NodeHostEvent::Progress {handle,text,cancellable} => {
+                    let id=format!("progress:{handle}");
+                    if text.is_empty() {self.ext_status_items.remove(&id);} else {
+                        self.ext_status_items.insert(id,extension_ui::StatusItem {
+                            tooltip:if cancellable {format!("Cancel {text}")} else {text.clone()},text,owner:String::new(),
+                            priority:100,command:String::new(),args:Vec::new(),cancellation:cancellable.then_some(handle),selector:None,
+                            left:false, color:String::new(), background:String::new(),
+                        });
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::ContextKey {key,value} => {
+                    if value.is_null() {self.extension_ui.context.remove(&key);}
+                    else if !key.is_empty() {self.extension_ui.context.insert(key,value);}
+                }
+                vsix_ext::node_host::NodeHostEvent::FocusView {command} => {
+                    if !self.focus_contributed_view(&command) {
+                        self.output_channels.push("Extensions", format!("No active view for {command}"));
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::LanguageStatus { handle, value } => self.language_status(handle, &value),
+                vsix_ext::node_host::NodeHostEvent::StatusBar { id, text, command, tooltip, args, owner, priority, left, color, background } => {
                     if text.trim().is_empty() {
                         self.ext_status_items.remove(&id);
                     } else {
-                        self.ext_status_items.insert(id, text);
+                        self.ext_status_items.insert(id, extension_ui::StatusItem { text, command, tooltip, args, owner, priority, left, color, background, cancellation:None, selector:None });
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::VirtualDocument { path, resource, text, reveal } => {
+                    let Some(id) = path.strip_prefix("nakroth://virtual/") else { continue };
+                    if uuid::Uuid::parse_str(id).is_err() || text.len() > 4 * 1024 * 1024 { continue; }
+                    let path = PathBuf::from(path);
+                    let index = self.open_tabs.iter().position(|tab| tab.path == path);
+                    if !reveal && index.is_none() { continue; }
+                    let title = resource["path"].as_str().and_then(|p| p.rsplit('/').next()).filter(|s| !s.is_empty())
+                        .or_else(|| resource["scheme"].as_str()).unwrap_or("Preview").chars().filter(|c| !c.is_control()).take(160).collect();
+                    let mut buffer = TextBuffer::from_str(BufferId(self.next_buffer_id), &text);
+                    self.next_buffer_id += 1;
+                    buffer.read_only = true;
+                    let mut editor = EditorViewState::new(buffer);
+                    self.extension_ui.virtual_resources.insert(path.clone(), resource);
+                    let index = match index {
+                        Some(index) => {
+                            let OpenDocumentKind::Code(old) = &self.open_tabs[index].kind else { continue };
+                            if !old.buffer.read_only { continue; }
+                            editor.viewport.scroll_offset_y = old.viewport.scroll_offset_y;
+                            editor.selections = old.selections.iter().map(|s| Selection {
+                                anchor:editor.buffer.clamp_char_boundary(s.anchor.min(text.len())),
+                                head:editor.buffer.clamp_char_boundary(s.head.min(text.len())), goal_column:None,
+                            }).collect();
+                            self.open_tabs[index].kind = OpenDocumentKind::Code(editor);
+                            index
+                        }
+                        None => {
+                            self.open_tabs.push(OpenTab { path, title, is_dirty:false, kind:OpenDocumentKind::Code(editor) });
+                            self.open_tabs.len() - 1
+                        }
+                    };
+                    if reveal {
+                        self.mode = WorkspaceMode::Editor;
+                        self.standalone_page = StandalonePage::None;
+                        self.settings_open = false;
+                        self.active_tab_idx = Some(index);
+                    }
+                    if self.active_tab_idx == Some(index) { self.sync_status_from_active_tab(); }
+                }
+                vsix_ext::node_host::NodeHostEvent::CloseTabs { request, group, ids } => {
+                    self.close_extension_tabs(request, group, &ids);
+                }
+                vsix_ext::node_host::NodeHostEvent::FileDialog { request, save, options } => {
+                    self.queue_extension_dialog(request, save, options);
+                }
+                vsix_ext::node_host::NodeHostEvent::LanguageConfiguration { handle, language, config } => {
+                    self.vsix_runtime.set_live_config(handle, language, config);
+                }
+                vsix_ext::node_host::NodeHostEvent::DocumentLanguage { path, language } => {
+                    if self.open_tabs.iter().any(|tab| tab.path == path) {
+                        self.vsix_runtime.set_document_language(path.clone(), language.clone());
+                        if self.active_open_path() == Some(&path) {
+                            self.extension_ui.invalidate_resource();
+                            self.sync_view_context();
+                            self.status.language = language;
+                        }
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::FileDecoration { handle, action, sequence, data } => {
+                    self.receive_file_decorations(handle, &action, sequence, &data);
+                }
+                vsix_ext::node_host::NodeHostEvent::EditorDecoration(change) => {
+                    if let Some(host) = self.node_ext_host.as_mut() {
+                        let registered = match &change {
+                            vsix_ext::decorations::DecorationChange::Register(_, style) => Some(style.clone()),
+                            _ => None,
+                        };
+                        host.decorations.apply(change);
+                        self.extension_ui.effects.invalidate(registered.as_ref(), Some(&host.decorations), &mut self.retired_previews);
                     }
                 }
                 vsix_ext::node_host::NodeHostEvent::Diagnostics { source, items } => {
@@ -3433,21 +3631,18 @@ impl NakrothRootWindow {
                         .count();
                 }
                 vsix_ext::node_host::NodeHostEvent::WorkspaceEdits { edits, request_id } => {
-                    let applied=self.apply_extension_edits(&edits);
-                    if let Some(host)=&self.node_ext_host { host.edits_applied(request_id,applied); }
+                    self.prompt_extension_edits(request_id, edits);
                 }
                 vsix_ext::node_host::NodeHostEvent::ApplyEdits { edits, format_id } => {
                     if let Some(request) = format_id {
                         self.apply_saved_format(request, &edits);
-                    } else {
-                        self.apply_extension_edits(&edits);
                     }
                 }
                 vsix_ext::node_host::NodeHostEvent::WebviewDisposed { panel_id } => {
                     self.stop_extension_webview(&panel_id);
                 }
-                vsix_ext::node_host::NodeHostEvent::WebviewOpen { panel_id, title, owner, .. } => {
-                    self.upsert_extension_webview_tab(&panel_id, &title, String::new(), true, &owner);
+                vsix_ext::node_host::NodeHostEvent::WebviewOpen { panel_id, title, owner, view_type } => {
+                    self.upsert_extension_webview_tab(&panel_id, &title, String::new(), true, &owner, &view_type);
                 }
                 vsix_ext::node_host::NodeHostEvent::WebviewHtml {
                     panel_id,
@@ -3455,8 +3650,26 @@ impl NakrothRootWindow {
                     html,
                 } => {
                     if self.webview_servers.iter().any(|s| s.panel_id == panel_id) {
-                        self.upsert_extension_webview_tab(&panel_id, &title, html, false, "");
+                        self.upsert_extension_webview_tab(&panel_id, &title, html, false, "", "");
                     }
+                }
+                vsix_ext::node_host::NodeHostEvent::WebviewFailed {view_id,panel_id,message} => {
+                    self.extension_ui.fail_request(&view_id);
+                    if let Some(id)=panel_id {
+                        #[cfg(windows)]
+                        if let Some(panel)=self.embedded_panels.get(&id) {panel.fail(message.clone());panel.hide();}
+                        #[cfg(not(windows))]
+                        self.stop_extension_webview(&id);
+                    }
+                    self.settings_status_toast=format!("{view_id} · {message}");
+                    self.output_channels.push("Extensions",self.settings_status_toast.clone());
+                }
+                vsix_ext::node_host::NodeHostEvent::WebviewMeta {panel_id,field,value} => {
+                    if field == "options" {
+                        if let Some(server) = self.webview_servers.iter().find(|s| s.panel_id == panel_id) {
+                            server.set_options(&value);
+                        }
+                    } else { self.update_panel_title(&panel_id,&field,&value); }
                 }
                 vsix_ext::node_host::NodeHostEvent::WebviewReveal { panel_id } => {
                     self.launch_extension_webview(&panel_id);
@@ -3466,17 +3679,50 @@ impl NakrothRootWindow {
                         srv.push_host_message(payload);
                     }
                 }
+                vsix_ext::node_host::NodeHostEvent::WebviewProviderRemoved {view_id} => {
+                    self.ext_webview_providers.retain(|id| id!=&view_id);
+                    self.extension_ui.fail_request(&view_id);
+                }
                 vsix_ext::node_host::NodeHostEvent::WebviewProviderRegistered { view_id } => {
                     if !self.ext_webview_providers.contains(&view_id) {
                         self.ext_webview_providers.push(view_id);
                     }
                 }
+                vsix_ext::node_host::NodeHostEvent::DebugAdapter { id, root, config, events } => {
+                    let Some(host) = &self.node_ext_host else { continue };
+                    if self.debug_running || self.dap_client.is_some() || self.pending_debug.is_some()
+                        || !root.is_absolute() || root != std::path::Path::new(&self.project_path) {
+                        host.decline_debug(&id);
+                        continue;
+                    }
+                    self.docks.active_bottom_tab = crate::panels::BottomPanelTab::DebugConsole;
+                    match host.debug_client(id.clone(), events, config) {
+                        Ok(client) => {
+                            self.debug_running = true;
+                            self.debug_paused = false;
+                            self.dap_client = Some(client);
+                        }
+                        Err(err) => {
+                            host.decline_debug(&id);
+                            self.debug_console_lines.push(format!("Debug adapter startup failed: {err}"));
+                        }
+                    }
+                }
+                vsix_ext::node_host::NodeHostEvent::TaskRun { id, root, task } => self.prompt_extension_task(id, root, &task),
+                vsix_ext::node_host::NodeHostEvent::TaskStart { id } => task_start = Some(id),
+                vsix_ext::node_host::NodeHostEvent::TaskStop { id } => self.stop_extension_task(&id),
+                vsix_ext::node_host::NodeHostEvent::TaskOutput { id, text } => self.extension_task_output(&id, &text),
+                vsix_ext::node_host::NodeHostEvent::TaskComplete { id, code } => self.complete_custom_task(&id, code),
                 vsix_ext::node_host::NodeHostEvent::QuickPickRequest {
                     request_id,
                     title,
                     placeholder,
                     items,
                 } => {
+                    if self.ext_quick_pick.is_some() || self.ext_input_box.is_some() {
+                        if let Some(host)=&self.node_ext_host {host.respond_quick_pick(&request_id,None);}
+                        continue;
+                    }
                     self.ext_quick_pick = Some(ExtQuickPickModal {
                         request_id,
                         title,
@@ -3493,6 +3739,10 @@ impl NakrothRootWindow {
                     placeholder,
                     value,
                 } => {
+                    if self.ext_quick_pick.is_some() || self.ext_input_box.is_some() {
+                        if let Some(host)=&self.node_ext_host {host.respond_input_box(&request_id,None);}
+                        continue;
+                    }
                     self.ext_input_box = Some(ExtInputBoxModal {
                         request_id,
                         title,
@@ -3501,16 +3751,53 @@ impl NakrothRootWindow {
                     });
                     self.input_target = InputTarget::ExtInputBox;
                 }
+                vsix_ext::node_host::NodeHostEvent::RevealRange { path, span, mode } => {
+                    self.reveal_extension_range(&path, span, mode);
+                }
+                vsix_ext::node_host::NodeHostEvent::EditorOptions { path, options } => {
+                    let Some(tab) = self.open_tabs.iter_mut().find(|tab| tab.path == path) else { continue };
+                    let OpenDocumentKind::Code(ed) = &mut tab.kind else { continue };
+                    let size = |key:&str| options[key].as_u64().filter(|n| (1..=8).contains(n)).map(|n| n as usize);
+                    ed.extension_tab_size = size("tabSize");
+                    ed.extension_indent_size = size("originalIndentSize");
+                    ed.extension_insert_spaces = options["insertSpaces"].as_bool();
+                    ed.extension_line_numbers = options["lineNumbers"].as_u64().filter(|&n| n <= 3).map(|n| n as u8);
+                    ed.extension_cursor_style = options["cursorStyle"].as_u64().filter(|n| (1..=6).contains(n)).map(|n| n as u8);
+                    ed.tab_size = ed.tab_width(self.settings.tab_size);
+                    self.last_editor_position = None;
+                }
+                vsix_ext::node_host::NodeHostEvent::EditorVisibility { path, show, column } => {
+                    let Some(index) = self.open_tabs.iter().position(|tab| tab.path == path && matches!(&tab.kind, OpenDocumentKind::Code(_))) else { continue };
+                    if !show {
+                        if self.pending_tab_close.is_empty() { self.close_tab_at(index); }
+                        continue;
+                    }
+                    self.mode = WorkspaceMode::Editor;
+                    self.settings_open = false;
+                    self.standalone_page = StandalonePage::None;
+                    let right = match column {
+                        Some(-2) => !self.split_focused_right,
+                        Some(n) if n >= 0 => n > 0,
+                        _ => self.split_focused_right,
+                    };
+                    if right && self.split_tab_idx.is_none() { self.toggle_split_editor(); }
+                    self.focus_editor_pane(index, right);
+                }
                 vsix_ext::node_host::NodeHostEvent::FocusDocument { path, selections } => {
                     let target = path.as_deref().unwrap_or_else(|| Path::new(&self.project_path));
                     if let Some(index) = self.open_tabs.iter().position(|tab| tab.path == target) {
                         self.active_tab_idx = Some(index);
-                        if let Some(&[row, start, end_row, end_col]) = selections.first() {
-                            if let OpenDocumentKind::Code(ed) = &mut self.open_tabs[index].kind {
-                                let start_b = ed.buffer.point_to_byte(editor_core::Point { row, column: start });
-                                let end_b = ed.buffer.point_to_byte(editor_core::Point { row: end_row, column: end_col });
-                                ed.selections = vec![Selection { anchor: start_b, head: end_b, goal_column: None }];
+                        if let OpenDocumentKind::Code(ed) = &mut self.open_tabs[index].kind {
+                            let ranges: Option<Vec<_>> = selections.iter().take(1024)
+                                .map(|&[row, start, end_row, end_col]| Some(Selection {
+                                    anchor: extension_byte(&ed.buffer, row, start)?,
+                                    head: extension_byte(&ed.buffer, end_row, end_col)?,
+                                    goal_column: None,
+                                })).collect();
+                            if let Some(ranges) = ranges.filter(|v| !v.is_empty()) {
+                                ed.selections = ranges;
                                 self.sync_status_from_active_tab();
+                                self.ensure_editor_cursor_visible();
                             }
                         }
                     }
@@ -3547,8 +3834,8 @@ impl NakrothRootWindow {
                         self.output_selected_channel = channel;
                     }
                 }
-                vsix_ext::node_host::NodeHostEvent::TerminalCommand { name, text } => {
-                    self.output_channels.push("Extensions", format!("[term:{name}] {text}"));
+                vsix_ext::node_host::NodeHostEvent::Terminal { root, id, action } => {
+                    self.handle_extension_terminal(root, id, action);
                 }
                 vsix_ext::node_host::NodeHostEvent::CompletionProviderRegistered { triggers } => {
                     for trig in triggers {
@@ -3642,11 +3929,17 @@ impl NakrothRootWindow {
                     if self.symbol_jump_open && self.accept_editor_provider("sym", &request_id) { self.editor_ext_symbols = symbols; }
                 }
                 vsix_ext::node_host::NodeHostEvent::Log { level, message } => {
+                    if level == "error" || level == "warn" {
+                        self.performance.record_failure(if level == "error" { "Extension host error" } else { "Extension host warning" });
+                    }
                     self.output_channels
                         .push("Extensions", format!("[host:{level}] {message}"));
                 }
             }
         }
+        // A terminate request in the same batch must invalidate approval before spawn.
+        if let Some(id) = task_start { self.start_extension_task(&id); }
+        self.dismiss_hidden_views();
         changed
     }
 
@@ -3981,31 +4274,31 @@ impl NakrothRootWindow {
             self.settings_status_toast = format!("Live Server :{p} stopped.");
             return;
         }
+        if let Some(url) = self.live_preview_url(true) {
+            self.settings_status_toast = format!("Live Server running at {url} (auto-reload on Ctrl+S)");
+            self.open_external_url(&url);
+        }
+    }
+
+    fn live_preview_url(&mut self, explicit_start: bool) -> Option<String> {
         let root = PathBuf::from(&self.project_path);
-        match live_server::NativeLiveServer::start(root.clone()) {
-            Ok(srv) => {
-                let rel_html = self
-                    .active_open_path()
-                    .and_then(|p| {
-                        let ext = p.extension()?.to_str()?;
-                        if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
-                            p.strip_prefix(&root).ok().map(|r| r.to_string_lossy().into_owned())
-                        } else {
-                            None
-                        }
-                    });
-                let url = srv.url_for(rel_html.as_deref());
-                let port = srv.port;
-                self.live_server = Some(srv);
-                self.open_external_url(&url);
-                self.settings_status_toast = format!("Live Server running at {url} (auto-reload on Ctrl+S)");
-                self.output_channels
-                    .push("Nakroth", format!("Live Server started on 127.0.0.1:{port} -> {url}"));
+        let page = live_server::preview_page(&root, self.active_open_path().map(PathBuf::as_path));
+        if self.live_server.is_none() {
+            if !explicit_start && page.is_none() {
+                self.settings_status_toast = "Open an HTML file or add index.html to use Web Preview.".into();
+                return None;
             }
-            Err(e) => {
-                self.settings_status_toast = format!("Live Server failed: {e}");
+            match live_server::NativeLiveServer::start(root) {
+                Ok(server) => self.live_server = Some(server),
+                Err(e) => {
+                    self.settings_status_toast = format!("Live Server failed: {e}");
+                    return None;
+                }
             }
         }
+        let url = self.live_server.as_ref()?.url_for(page.as_deref());
+        self.output_channels.push("Nakroth", format!("Live preview at {url}"));
+        Some(url)
     }
 
     pub fn sync_discord_presence(&mut self) {
@@ -4102,14 +4395,11 @@ impl NakrothRootWindow {
         }
         for ext in &self.installed_ext_infos {
             for (lbl, th_path) in &ext.contributed_themes {
-                if let Ok(raw) = std::fs::read_to_string(th_path) {
+                if let Ok(raw) = extension_ui::read_extension_theme(th_path) {
                     if let Ok(mut parsed) = theme_core::parse_external_theme_jsonc(&raw) {
                         if parsed.name.trim().is_empty() || parsed.name == "Dark Modern (Default)" {
                             parsed.name = lbl.clone();
                         }
-                        // Guarantee unique non-builtin ID so VSIX themes can NEVER overwrite Dark Modern (Default)!
-                        let ext_slug = crate::creative_ai::slugify(&format!("{}-{}", ext.id, lbl), "ext-theme");
-                        parsed.id = format!("vsix-{ext_slug}");
                         loaded_ids.push(parsed.id.clone());
                         self.themes.register(parsed);
                     }
@@ -4304,6 +4594,12 @@ impl NakrothRootWindow {
 
     pub fn respond_ext_quick_pick(&mut self, selected_index: Option<usize>) {
         if let Some(modal) = self.ext_quick_pick.take() {
+            if self.answer_extension_edits(&modal.request_id, selected_index) { return; }
+            if self.approve_extension_terminal(&modal.request_id, selected_index) { return; }
+            if self.approve_extension_task(&modal.request_id, selected_index) {
+                self.input_target = InputTarget::None;
+                return;
+            }
             if let Some(host) = &self.node_ext_host {
                 host.respond_quick_pick(&modal.request_id, selected_index);
             }
@@ -4596,15 +4892,8 @@ impl NakrothRootWindow {
         }
         match v114_features::rollback_creator_version(&root, version_id) {
             Ok((msg, dest)) => {
-                // Reload open editor tab if this file is currently open
-                if let Some(tab) = self.open_tabs.iter_mut().find(|t| t.path == dest) {
-                    if let Ok(restored) = std::fs::read_to_string(&dest) {
-                        if let OpenDocumentKind::Code(ed) = &mut tab.kind {
-                            ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &restored);
-                            ed.invalidate_horizontal_extent();
-                            tab.is_dirty = false;
-                        }
-                    }
+                if let Some(idx) = self.open_tabs.iter().position(|t| t.path == dest) {
+                    self.reconcile_disk(idx, false);
                 }
                 self.refresh_agents_mcp_and_skills();
                 let _ = self.explorer.refresh();
@@ -5328,26 +5617,7 @@ impl NakrothRootWindow {
     }
 
     pub fn open_external_url(&self, url: &str) {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return;
-        }
-        #[cfg(windows)]
-        {
-            if trimmed.chars().any(char::is_control) { return; }
-            use windows::core::{w, HSTRING};
-            use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-            // SAFETY: ShellExecuteW receives a live UTF-16 HTTP(S) URI without a command interpreter.
-            unsafe { let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(trimmed), None, None, SW_SHOWNORMAL); }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("open").arg(trimmed).spawn();
-        }
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        {
-            let _ = Command::new("xdg-open").arg(trimmed).spawn();
-        }
+        self.browser.open_web(url);
     }
 
     pub fn install_marketplace_item_async(
@@ -5355,6 +5625,7 @@ impl NakrothRootWindow {
         item: MarketplaceExtensionItem,
         cx: &mut Context<Self>,
     ) {
+        if self.extension_install_busy() { return; }
         self.ext_installing_id = Some(item.id.clone());
         let ext_root = paths::vscode_extensions_dir();
         cx.spawn(async move |this, cx| {
@@ -5376,7 +5647,7 @@ impl NakrothRootWindow {
                             .cloned()
                         {
                             if let Some((lbl, th_path)) = ext_info.contributed_themes.first() {
-                                if let Ok(raw) = std::fs::read_to_string(th_path) {
+                                if let Ok(raw) = extension_ui::read_extension_theme(th_path) {
                                     if let Ok(mut parsed) = theme_core::parse_external_theme_jsonc(&raw) {
                                         if parsed.name.trim().is_empty() {
                                             parsed.name = lbl.clone();
@@ -5436,6 +5707,7 @@ impl NakrothRootWindow {
             if let Some(chosen_path) = chosen_path {
                 if chosen_path.is_file() {
                     let _ = this.update(cx, |ws, cx| {
+                        if ws.extension_install_busy() { cx.notify(); return; }
                         let ext_dir = paths::vscode_extensions_dir();
                         match vsix_ext::install_local_vsix(&chosen_path, &ext_dir) {
                             Ok(inst) => {
@@ -5447,7 +5719,7 @@ impl NakrothRootWindow {
                                     .cloned()
                                 {
                                     if let Some((lbl, th_path)) = ext_info.contributed_themes.first() {
-                                        if let Ok(raw) = std::fs::read_to_string(th_path) {
+                                        if let Ok(raw) = extension_ui::read_extension_theme(th_path) {
                                             if let Ok(mut parsed) =
                                                 theme_core::parse_external_theme_jsonc(&raw)
                                             {
@@ -5509,10 +5781,15 @@ impl NakrothRootWindow {
     }
 
     pub fn uninstall_extension_id(&mut self, ext_id: &str) {
+        if self.extension_install_busy() { return; }
         let Some(ext) = self.installed_ext_infos.iter().find(|ext| ext.id.eq_ignore_ascii_case(ext_id) || ext.folder_name == ext_id) else {
             self.ext_error = Some(format!("Extension {ext_id} is not installed."));
             return;
         };
+        if vsix_ext::is_builtin(&ext.install_dir) {
+            self.ext_error=Some("Built-in extensions ship with Nakroth. You can disable their JavaScript in the extension details.".into());
+            return;
+        }
         let id = ext.id.clone();
         let root = paths::vscode_extensions_dir();
         self.node_ext_host = None;
@@ -5552,7 +5829,9 @@ impl NakrothRootWindow {
 
     pub fn persist_docks(&self) {
         if let Some(db) = &self.db {
-            let _ = self.pre_zen_docks.as_ref().unwrap_or(&self.docks).save(db, &self.project_path);
+            let mut saved = self.pre_zen_docks.as_ref().unwrap_or(&self.docks).clone();
+            self.extension_ui.restore_native_layout(&mut saved);
+            let _ = saved.save(db, &self.project_path);
         }
     }
 
@@ -5643,6 +5922,8 @@ impl NakrothRootWindow {
             self.settings.recent_themes.insert(0, theme_id.to_string());
             self.settings.recent_themes.truncate(8);
             self.sync_theme_translucency();
+            self.load_view_icons();
+            if let Some(host)=&self.node_ext_host {host.set_theme(&self.theme);}
             let _ = self.settings.save_to(&paths::settings_file());
         }
     }
@@ -5666,6 +5947,9 @@ impl NakrothRootWindow {
             th.bg_popover = Rgba { a: 0.94, ..th.bg_popover };
         }
         self.theme = th;
+        for server in &self.webview_servers {
+            server.set_theme(self.webview_theme());
+        }
     }
 
     pub fn apply_window_blur_mode(&mut self, mode_str: &str) {
@@ -6115,71 +6399,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     /// Real Stop / Esc interrupt: terminates the running CLI agent subprocess tree cleanly.
     pub fn stop_active_ai_turn(&mut self) {
-        use std::sync::atomic::Ordering;
-        let was_running = self.mascot_agent_running;
+        let was_running = self.current_run().mascot_agent_running;
         if was_running && self.current_thread().attention == agent_panel::chat::ThreadAttentionState::Working {
             self.current_thread_mut().attention = agent_panel::chat::ThreadAttentionState::Read;
         }
-        self.ai_cancel_flag.store(true, Ordering::SeqCst);
         if computer_use::is_global_computer_use_allowed() {
             self.computer_use.on_human_override_or_esc();
             self.settings.computer_use.enabled = false;
             let _ = self.settings.save_to(&paths::settings_file());
         }
-        self.pending_permissions.clear();
-        let active_slot = self.active_worker_slot;
-        self.active_worker_slot = 0;
-
-        if active_slot == 1 {
-            if let Some(mut worker) = self.persistent_claude_worker.take() {
-                worker.kill();
-                self.persistent_claude_meta = None;
-            }
-        }
-        let mut keep_warm_worker = false;
-        if active_slot == 2 {
-            if let Some(worker) = self.persistent_agy_worker.as_mut() {
-                if worker.abort_active_turn() {
-                    keep_warm_worker = true;
-                } else {
-                    self.persistent_agy_worker = None;
-                    self.persistent_agy_meta = None;
-                }
-            }
-        }
-        if active_slot == 3 {
-            if let Some(worker) = self.persistent_protocol_worker.as_mut() {
-                if matches!(
-                    worker.protocol,
-                    persistent_agent::PersistentCliProtocol::OmpPiRpc
-                        | persistent_agent::PersistentCliProtocol::OpenCodeSession
-                ) && worker.is_alive()
-                {
-                    worker.abort_active_turn();
-                    keep_warm_worker = worker.is_alive();
-                } else {
-                    worker.kill_active_turn();
-                }
-            }
-        }
-        let pid = self.ai_cancel_pid.swap(0, Ordering::SeqCst);
-        if pid > 0 && !keep_warm_worker {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .creation_flags(0x0800_0000)
-                    .output();
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-            }
-        }
-        self.mascot_agent_running = false;
-        self.ai_turn_started_at = None;
-        self.ai_active_tool_hint.clear();
+        self.current_run_mut().cancel();
         self.mascot_animator.set_state(AgentActivityState::Idle);
         let th = self.current_thread_mut();
         for b in th.blocks.iter_mut().rev() {
@@ -6467,7 +6696,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.notify_stream_result(true, &self.project_path.clone(), is_error, thread_title, snippet);
     }
 
+    fn notify_worker_completion(&mut self, visible: bool, root: &str, chat: bool, tid: &str, success: &str) {
+        let thread = self.worker_thread(root, chat, tid);
+        let failed = thread.is_none_or(AgentThread::current_turn_failed);
+        let title = thread.map_or_else(|| tid.to_string(), |thread| thread.title.clone());
+        let snippet = if failed { "Agent failed. See the conversation for details." } else { success };
+        self.notify_stream_result(visible, root, failed, &title, snippet);
+    }
+
     fn notify_stream_result(&mut self, visible: bool, root: &str, is_error: bool, thread_title: &str, snippet: &str) {
+        if is_error { self.performance.record_failure("Agent turn failed"); }
         let project = if root == self.project_path { self.project_name.as_str() } else {
             Path::new(root).file_name().and_then(|name| name.to_str()).unwrap_or(root)
         }.to_owned();
@@ -6481,7 +6719,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             thread_title.trim()
         };
         let body = if snippet.trim().is_empty() {
-            format!("{} — Response completed", project)
+            if is_error { format!("{project} - Agent failed") } else { format!("{project} - Response completed") }
         } else {
             format!("{} — {}", project, snippet.trim())
         };
@@ -6525,7 +6763,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn notify_mascot_typing(&mut self) {
-        if self.mascot_agent_running {
+        if self.current_run().mascot_agent_running {
             return;
         }
         self.mascot_celebrate_until = None;
@@ -6537,7 +6775,6 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     /// Exact `nakroth` `start_celebrate`: shows Celebrate for 2400ms then auto-returns to Idle.
     pub fn start_mascot_celebrate(&mut self) {
-        self.mascot_agent_running = false;
         self.mascot_typing_until = None;
         self.mascot_approval_since = None;
         self.mascot_animator.set_state(AgentActivityState::Celebrating);
@@ -6547,7 +6784,6 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     /// Exact `nakroth` `pending_permission` escalation: Plead -> Worry after 15s waiting.
     pub fn start_mascot_waiting_approval(&mut self) {
-        self.mascot_agent_running = false;
         self.mascot_typing_until = None;
         self.mascot_celebrate_until = None;
         self.mascot_approval_since = Some(std::time::Instant::now());
@@ -6566,7 +6802,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.mascot_animator
                     .set_state(AgentActivityState::WaitingApproval);
             }
-        } else if !self.mascot_agent_running {
+        } else if !self.current_run().mascot_agent_running {
             if let Some(until) = self.mascot_celebrate_until {
                 if now >= until {
                     self.mascot_celebrate_until = None;
@@ -6580,6 +6816,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
 
+        let elapsed_ms = now.saturating_duration_since(self.last_anim_tick).as_millis() as usize;
         let dt_secs = self.last_anim_tick.elapsed().as_secs_f32().clamp(0.0, 0.1);
         self.last_anim_tick = now;
         self.mascot_idle_tick_div = self.mascot_idle_tick_div.wrapping_add(1);
@@ -6595,7 +6832,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
         if self.settings.memtrim_enabled
             && !self.window_is_focused
-            && !self.mascot_agent_running
+            && !self.has_any_running_agent()
             && self.last_memtrim_at.elapsed().as_secs() >= 300
         {
             self.last_memtrim_at = now;
@@ -6641,32 +6878,23 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
 
         let mut ext_anim_moved = false;
-        if self.window_is_focused {
-            if self.standalone_page == StandalonePage::Extensions {
-                if let Some(detail) = &mut self.standalone_ext_detail {
-                    if !detail.animated_frames.is_empty() && self.mascot_idle_tick_div % 3 == 0 {
-                        detail.anim_tick = detail.anim_tick.wrapping_add(1);
-                        ext_anim_moved = true;
-                    }
-                }
-            }
-            if let Some(idx) = self.active_tab_idx {
-                if let Some(tab) = self.open_tabs.get_mut(idx) {
-                    if let OpenDocumentKind::ExtensionDetail {
-                        animated_frames,
-                        anim_tick,
-                        ..
-                    } = &mut tab.kind
-                    {
-                        if !animated_frames.is_empty() && self.mascot_idle_tick_div % 3 == 0 {
-                            *anim_tick = anim_tick.wrapping_add(1);
-                            ext_anim_moved = true;
-                        }
-                    }
-                }
+        if self.window_is_focused && !self.settings_open {
+            let preview = if self.standalone_page == StandalonePage::Extensions {
+                self.standalone_ext_detail.as_mut().map(|d|(&d.animated_frames,&mut d.anim_tick))
+            } else if self.standalone_page == StandalonePage::None && self.mode == WorkspaceMode::Editor {
+                self.active_tab_idx.and_then(|idx|self.open_tabs.get_mut(idx)).and_then(|tab|match &mut tab.kind {
+                    OpenDocumentKind::ExtensionDetail{animated_frames,anim_tick,..}=>Some((&*animated_frames,anim_tick)),
+                    _=>None,
+                })
+            } else {None};
+            if let Some((images,time))=preview {
+                let next=time.wrapping_add(elapsed_ms);
+                ext_anim_moved=images.iter().any(|(_,frames)|frames.len()>1 &&
+                    agent_panel::idle::preview_index(frames,*time)!=agent_panel::idle::preview_index(frames,next));
+                *time=next;
             }
         }
-        if self.mascot_agent_running && self.mascot_idle_tick_div % 2 == 0 {
+        if self.current_run().mascot_agent_running && self.mascot_idle_tick_div % 2 == 0 {
             self.ai_thinking_tick = self.ai_thinking_tick.wrapping_add(1);
         }
 
@@ -6682,6 +6910,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             false
         };
         let mut toast_changed = false;
+        while let Ok(message) = self.browser.messages.try_recv() {
+            self.output_channels.push("Nakroth", message.clone());
+            self.settings_status_toast = message;
+            toast_changed = true;
+        }
         if let Some((_, ts)) = self.ai_done_toast {
             if ts.elapsed().as_millis() >= 4500 {
                 self.ai_done_toast = None;
@@ -6761,7 +6994,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 toast_changed = true;
             }
         }
-        if self.pending_tab_close.is_empty() && !self.confirm_close_modal_open && self.disk_conflict_prompt.is_none() {
+        if self.pending_tab_close.is_empty() && !self.confirm_close_modal_open && self.disk_conflicts.is_empty() && self.pending_delete.is_none() {
             let now = std::time::Instant::now();
             let delay = self.settings.auto_save_delay_ms;
             let due = self.open_tabs.iter_mut().position(|tab| {
@@ -6770,7 +7003,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
                 false
             });
-            if let Some(index) = due { self.save_tab_at(index, true); }
+            if let Some(index) = due { self.save_tab_at(index, true, None); }
         }
         let mut folds_changed = false;
         for tab in &mut self.open_tabs {
@@ -6795,7 +7028,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             || scene_moved
             || ext_anim_moved
             || bg_moved
-            || (self.mascot_agent_running && self.mascot_idle_tick_div % 2 == 0)
+            || (self.current_run().mascot_agent_running && self.mascot_idle_tick_div % 2 == 0)
             || ext_changed
             || fim_hover_changed
             || git_changed
@@ -6811,8 +7044,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     /// Unfocused windows retain the lower-frequency background ticker.
     pub fn next_tick_interval_ms(&self) -> u64 {
         if !self.window_is_focused {
-            return if self.mascot_agent_running { 120 } else { 260 };
+            return if self.has_any_running_agent() { 120 } else { 260 };
         }
+        let preview_visible = !self.settings_open && match self.standalone_page {
+            StandalonePage::Extensions => self.standalone_ext_detail.as_ref().is_some_and(|d|d.animated_frames.iter().any(|(_,frames)|frames.len()>1)),
+            StandalonePage::None if self.mode==WorkspaceMode::Editor=>self.active_tab_idx.and_then(|idx|self.open_tabs.get(idx)).is_some_and(|t|matches!(&t.kind,OpenDocumentKind::ExtensionDetail{animated_frames,..} if animated_frames.iter().any(|(_,frames)|frames.len()>1))),
+            _=>false,
+        };
+        if preview_visible { return 16; }
         let has_scene = self.backdrop.effective_kind() != AnimatedSceneKind::StaticNone;
         let has_pty = (self.docks.bottom_visible
             && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some()))
@@ -6821,7 +7060,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     .is_some_and(|id| self.fleet_task_ptys.contains_key(id)));
         if has_pty {
             16
-        } else if has_scene || self.mascot_agent_running {
+        } else if has_scene || self.has_any_running_agent() {
             33
         } else if self.custom_bg_frames.len() > 1
             || (self.docks.right_visible
@@ -6845,9 +7084,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.output_channels.push("AI Routing", "Dropped stream event without a thread ID".to_string());
             return;
         }
+        let visible = self.is_chat_pool_active() == in_chat;
         if in_chat {
             if self.active_chat_thread.id == target_thread_id {
-                self.active_chat_thread.apply_event(ev, &mut self.mascot_animator);
+                if visible { self.active_chat_thread.apply_event(ev, &mut self.mascot_animator); }
+                else {
+                    self.active_chat_thread.apply_event(ev, &mut self.mascot_animator.clone());
+                    self.active_chat_thread.mark_unread();
+                }
                 return;
             }
             if let Some(th) = self.chat_threads.iter_mut().find(|t| t.id == target_thread_id) {
@@ -6859,7 +7103,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.output_channels.push("AI Routing", format!("Dropped stream event for missing chat thread {target_thread_id}"));
         } else {
             if self.active_thread.id == target_thread_id {
-                self.active_thread.apply_event(ev, &mut self.mascot_animator);
+                if visible { self.active_thread.apply_event(ev, &mut self.mascot_animator); }
+                else {
+                    self.active_thread.apply_event(ev, &mut self.mascot_animator.clone());
+                    self.active_thread.mark_unread();
+                }
                 return;
             }
             if let Some(th) = self.ai_threads.iter_mut().find(|t| t.id == target_thread_id) {
@@ -6946,30 +7194,36 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         (tid.to_owned(), model)
     }
 
-    pub fn poll_live_workers_and_relays(&mut self) -> bool {
-        let mut changed = self.refresh_shared_todos(false);
+    fn poll_thread_workers(&mut self, run: &mut AgentRuntime, visible_run: bool,
+        completed: &mut Vec<(String, bool, String, &'static str)>) -> bool {
+        let mut changed = false;
 
         // 1. Persistent Claude Stream-JSON Worker (0ms cold-boot follow-up turns!)
         let mut claude_events = Vec::new();
         let mut claude_dead = false;
-        if let Some(worker) = &mut self.persistent_claude_worker {
+        if let Some(worker) = &mut run.persistent_claude_worker {
             claude_events = worker.poll_events();
             if !worker.is_alive() {
                 claude_dead = true;
             }
         }
-        if !claude_events.is_empty() {
+        if !claude_events.is_empty() && run.active_worker_slot == 1 {
             changed = true;
-            let in_chat = self.persistent_claude_in_chat;
-            let target_tid = self.persistent_claude_target_thread.clone();
-            let origin = self.persistent_claude_root.clone();
+            let in_chat = run.persistent_claude_in_chat;
+            let target_tid = run.persistent_claude_target_thread.clone();
+            let origin = run.persistent_claude_root.clone();
             let visible = self.worker_visible(&origin, in_chat, &target_tid);
             for item in claude_events {
                 match item {
                     Ok(ev) => {
+                        if let AcpStreamEvent::SessionStarted { session_id, .. } = &ev {
+                            if let Some(meta) = &mut run.persistent_claude_meta {
+                                if !session_id.is_empty() { meta.4.clone_from(session_id); }
+                            }
+                        }
                         let is_done = matches!(ev, AcpStreamEvent::TurnCompleted { .. });
                         if let AcpStreamEvent::ToolCallStarted { ref title, .. } = ev {
-                            self.ai_active_tool_hint = title.chars().take(60).collect();
+                            run.ai_active_tool_hint = title.chars().take(60).collect();
                         }
                         if let AcpStreamEvent::TodoListUpdated { ref items } = ev {
                             if !origin.is_empty() {
@@ -6996,26 +7250,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         }
                         self.route_stream_event(&origin, in_chat, &target_tid, ev);
                         if is_done {
-                            let owns_turn = self.active_worker_slot == 1;
-                            if owns_turn {
-                                self.mascot_agent_running = false;
-                                self.active_worker_slot = 0;
-                                self.ai_active_tool_hint.clear();
-                                self.ai_turn_started_at = None;
-                            }
+                            run.finish_turn();
                             if in_chat || origin == self.project_path {
                                 self.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
-                            let title = self.worker_thread(&origin, in_chat, &target_tid)
-                                .map_or_else(|| target_tid.clone(), |thread| thread.title.clone());
-                            self.notify_stream_result(visible && owns_turn, &origin, false, &title, "Claude Code response completed");
+                            completed.push((origin.clone(), in_chat, target_tid.clone(), "Claude Code response completed"));
                         }
                     }
                     Err(err_msg) => {
                         if persistent_agent::is_stale_session_error(&err_msg) {
                             self.clear_target_stale_session(&origin, in_chat, &target_tid);
                         }
-                        self.settings_status_toast = format!("Claude stream error: {err_msg}");
+                        if visible { self.settings_status_toast = format!("Claude stream error: {err_msg}"); }
                         let ev = AcpStreamEvent::Error {
                             code: "claude-stream".into(),
                             message: err_msg,
@@ -7029,45 +7275,47 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         if claude_dead {
-            self.persistent_claude_worker = None;
-            self.persistent_claude_meta = None;
-            if self.mascot_agent_running && self.active_worker_slot == 1 {
-                self.mascot_agent_running = false;
-                self.active_worker_slot = 0;
-                self.ai_turn_started_at = None;
-                self.ai_active_tool_hint.clear();
-                self.mascot_animator.set_state(AgentActivityState::Idle);
+            run.persistent_claude_worker = None;
+            run.persistent_claude_meta = None;
+            if run.mascot_agent_running && run.active_worker_slot == 1 {
+                run.finish_turn();
+                if visible_run { self.mascot_animator.set_state(AgentActivityState::Idle); }
             }
         }
 
         // 1b. Persistent Antigravity (`agy`) Stream-JSON Worker (0ms cold-boot follow-up turns!)
         let mut agy_events = Vec::new();
         let mut agy_dead = false;
-        if let Some(worker) = &mut self.persistent_agy_worker {
+        if let Some(worker) = &mut run.persistent_agy_worker {
             agy_events = worker.poll_events();
             if !worker.is_alive() {
                 agy_dead = true;
             }
         }
-        if !agy_events.is_empty() {
+        if !agy_events.is_empty() && run.active_worker_slot == 2 {
             changed = true;
-            let in_chat = self.persistent_agy_in_chat;
-            let target_tid = self.persistent_agy_target_thread.clone();
-            let origin = self.persistent_agy_root.clone();
+            let in_chat = run.persistent_agy_in_chat;
+            let target_tid = run.persistent_agy_target_thread.clone();
+            let origin = run.persistent_agy_root.clone();
             let visible = self.worker_visible(&origin, in_chat, &target_tid);
             for item in agy_events {
                 match item {
                     Ok(ev) => {
+                        if let AcpStreamEvent::SessionStarted { session_id, .. } = &ev {
+                            if let Some(meta) = &mut run.persistent_agy_meta {
+                                if !session_id.is_empty() { meta.5.clone_from(session_id); }
+                            }
+                        }
                         let is_done = matches!(ev, AcpStreamEvent::TurnCompleted { .. });
                         match &ev {
                             AcpStreamEvent::ToolCallStarted { title, .. } => {
-                                self.ai_active_tool_hint = title.chars().take(60).collect();
+                                run.ai_active_tool_hint = title.chars().take(60).collect();
                             }
                             AcpStreamEvent::ThinkingDelta { .. } => {
-                                self.ai_active_tool_hint = "Thinking...".into();
+                                run.ai_active_tool_hint = "Thinking...".into();
                             }
                             AcpStreamEvent::MessageDelta { .. } => {
-                                self.ai_active_tool_hint = "Responding...".into();
+                                run.ai_active_tool_hint = "Responding...".into();
                             }
                             _ => {}
                         }
@@ -7091,26 +7339,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         }
                         self.route_stream_event(&origin, in_chat, &target_tid, ev);
                         if is_done {
-                            let owns_turn = self.active_worker_slot == 2;
-                            if owns_turn {
-                                self.mascot_agent_running = false;
-                                self.active_worker_slot = 0;
-                                self.ai_active_tool_hint.clear();
-                                self.ai_turn_started_at = None;
-                            }
+                            run.finish_turn();
                             if in_chat || origin == self.project_path {
                                 self.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
-                            let title = self.worker_thread(&origin, in_chat, &target_tid)
-                                .map_or_else(|| target_tid.clone(), |thread| thread.title.clone());
-                            self.notify_stream_result(visible && owns_turn, &origin, false, &title, "Antigravity response completed");
+                            completed.push((origin.clone(), in_chat, target_tid.clone(), "Antigravity response completed"));
                         }
                     }
                     Err(err_msg) => {
                         if persistent_agent::is_stale_session_error(&err_msg) {
                             self.clear_target_stale_session(&origin, in_chat, &target_tid);
                         }
-                        self.settings_status_toast = format!("Antigravity stream error: {err_msg}");
+                        if visible { self.settings_status_toast = format!("Antigravity stream error: {err_msg}"); }
                         let ev = AcpStreamEvent::Error {
                             code: "agy-stream".into(),
                             message: err_msg,
@@ -7124,81 +7364,76 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         if agy_dead {
-            self.persistent_agy_worker = None;
-            self.persistent_agy_meta = None;
-            if self.mascot_agent_running && self.active_worker_slot == 2 {
-                self.mascot_agent_running = false;
-                self.active_worker_slot = 0;
-                self.ai_turn_started_at = None;
-                self.ai_active_tool_hint.clear();
-                self.mascot_animator.set_state(AgentActivityState::Idle);
+            run.persistent_agy_worker = None;
+            run.persistent_agy_meta = None;
+            if run.mascot_agent_running && run.active_worker_slot == 2 {
+                run.finish_turn();
+                if visible_run { self.mascot_animator.set_state(AgentActivityState::Idle); }
             }
         }
 
         let mut new_perms = Vec::new();
-        if let Some(worker) = &mut self.persistent_claude_worker {
+        if let Some(worker) = &mut run.persistent_claude_worker {
             new_perms.extend(worker.poll_permission_requests());
         }
-        if let Some(worker) = &mut self.persistent_agy_worker {
+        if let Some(worker) = &mut run.persistent_agy_worker {
             new_perms.extend(worker.poll_permission_requests());
         }
 
         // 1c. Persistent Multi-CLI Protocol Worker (Codex, OpenCode, OMP/Pi, Gemini, Cursor)
         let mut proto_events = Vec::new();
         let mut proto_dead = false;
-        if let Some(worker) = &mut self.persistent_protocol_worker {
+        if let Some(worker) = &mut run.persistent_protocol_worker {
             new_perms.extend(worker.poll_permission_requests());
             proto_events = worker.poll_events();
             if !worker.is_alive() {
                 proto_dead = true;
             }
         }
-        if !new_perms.is_empty() {
-            self.pending_permissions.extend(new_perms);
-            self.sync_mobile_relay_snapshot();
+        if run.mascot_agent_running && !new_perms.is_empty() {
+            run.pending_permissions.extend(new_perms);
             changed = true;
         }
-        if !proto_events.is_empty() {
+        if !proto_events.is_empty() && run.active_worker_slot == 3 {
             changed = true;
-            let in_chat = self.persistent_protocol_in_chat;
-            let target_tid = self.persistent_protocol_target_thread.clone();
-            let origin = self.persistent_protocol_root.clone();
+            let in_chat = run.persistent_protocol_in_chat;
+            let target_tid = run.persistent_protocol_target_thread.clone();
+            let origin = run.persistent_protocol_root.clone();
             let visible = self.worker_visible(&origin, in_chat, &target_tid);
             for item in proto_events {
                 match item {
                     Ok(ev) => {
+                        if let AcpStreamEvent::SessionStarted { session_id, .. } = &ev {
+                            if let Some(meta) = &mut run.persistent_protocol_meta {
+                                if !session_id.is_empty() { meta.4.clone_from(session_id); }
+                            }
+                        }
                         let is_done = matches!(ev, AcpStreamEvent::TurnCompleted { .. });
                         match &ev {
                             AcpStreamEvent::ToolCallStarted { title, .. } => {
-                                self.ai_active_tool_hint = title.chars().take(60).collect();
+                                run.ai_active_tool_hint = title.chars().take(60).collect();
                             }
-                            AcpStreamEvent::ThinkingDelta { .. } => {
-                                self.ai_active_tool_hint = "Thinking...".into();
+                            AcpStreamEvent::ThinkingDelta { is_complete, .. } => {
+                                run.ai_active_tool_hint = if *is_complete { "Waiting for agent..." } else { "Thinking..." }.into();
                             }
-                            AcpStreamEvent::MessageDelta { .. } => {
-                                self.ai_active_tool_hint = "Responding...".into();
+                            AcpStreamEvent::MessageDelta { text_delta, .. } => {
+                                if !text_delta.trim().is_empty() { run.first_answer(); }
+                                run.ai_active_tool_hint = "Responding...".into();
                             }
                             _ => {}
                         }
                         self.route_stream_event(&origin, in_chat, &target_tid, ev);
                         if is_done {
-                            let owns_turn = self.active_worker_slot == 3;
-                            if owns_turn {
-                                self.mascot_agent_running = false;
-                                self.active_worker_slot = 0;
-                                self.ai_active_tool_hint.clear();
-                                self.ai_turn_started_at = None;
-                            }
+                            self.performance.record_timing(run.timing());
+                            run.finish_turn();
                             if in_chat || origin == self.project_path {
                                 self.sync_target_thread_to_pool(in_chat, &target_tid);
                             }
-                            let title = self.worker_thread(&origin, in_chat, &target_tid)
-                                .map_or_else(|| target_tid.clone(), |thread| thread.title.clone());
-                            self.notify_stream_result(visible && owns_turn, &origin, false, &title, "Agent response completed");
+                            completed.push((origin.clone(), in_chat, target_tid.clone(), "Agent response completed"));
                         }
                     }
                     Err(err_msg) => {
-                        self.settings_status_toast = format!("Agent stream error: {err_msg}");
+                        if visible { self.settings_status_toast = format!("Agent stream error: {err_msg}"); }
                         let ev = AcpStreamEvent::Error {
                             code: "proto-stream".into(),
                             message: err_msg,
@@ -7210,47 +7445,49 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             if visible && self.transcript_auto_follow {
                 self.transcript_scroll_handle.scroll_to_bottom();
             }
-            self.sync_mobile_relay_snapshot();
         }
-        if proto_dead && self.mascot_agent_running && self.active_worker_slot == 3 {
-            // Avoid stuck spinner if protocol worker crashed or exited without TurnCompleted
-            let retrying = self
-                .persistent_protocol_worker
-                .as_ref()
-                .map(|w| w.is_alive())
-                .unwrap_or(false);
-            if !retrying {
-                self.mascot_agent_running = false;
-                self.active_worker_slot = 0;
-                self.ai_turn_started_at = None;
-                self.ai_active_tool_hint.clear();
-                self.mascot_animator.set_state(AgentActivityState::Idle);
+        if proto_dead {
+            run.persistent_protocol_worker = None;
+            run.persistent_protocol_meta = None;
+            if run.mascot_agent_running && run.active_worker_slot == 3 {
+                run.finish_turn();
+                self.route_stream_event(&run.persistent_protocol_root, run.persistent_protocol_in_chat,
+                    &run.persistent_protocol_target_thread, AcpStreamEvent::Error {
+                        code: "protocol-disconnected".into(),
+                        message: "The agent disconnected before completing the turn".into(),
+                    });
                 changed = true;
             }
+        } else if run.active_worker_slot == 3
+            && run.persistent_protocol_worker.as_ref().is_some_and(|worker| worker.waiting_for_exit())
+            && run.ai_active_tool_hint != "Finishing CLI..."
+        {
+            run.finishing();
+            changed = true;
         }
 
         // 1d. Silent-Hang Watchdog: ONLY checks the worker owning the active turn (`active_worker_slot`)
         // AND requires the current turn itself to have elapsed >180s (so a freshly started turn on a
         // warm worker that sat idle earlier never gets aborted on tick 1!).
-        if self.mascot_agent_running && self.pending_permissions.is_empty() {
+        if run.mascot_agent_running && run.pending_permissions.is_empty() {
             const MAX_SILENT_IDLE_MS: u64 = 180_000;
-            let turn_elapsed_ms = self
+            let turn_elapsed_ms = run
                 .ai_turn_started_at
                 .map(|st| st.elapsed().as_millis() as u64)
                 .unwrap_or(0);
             let hung = turn_elapsed_ms > MAX_SILENT_IDLE_MS
-                && match self.active_worker_slot {
-                    1 => self
+                && match run.active_worker_slot {
+                    1 => run
                         .persistent_claude_worker
                         .as_ref()
                         .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
                         .unwrap_or(false),
-                    2 => self
+                    2 => run
                         .persistent_agy_worker
                         .as_ref()
                         .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
                         .unwrap_or(false),
-                    3 => self
+                    3 => run
                         .persistent_protocol_worker
                         .as_ref()
                         .map(|w| w.is_alive() && w.idle_ms() > MAX_SILENT_IDLE_MS)
@@ -7258,46 +7495,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     _ => false,
                 };
             if hung {
-                let slot = self.active_worker_slot;
+                let slot = run.active_worker_slot;
                 let origin = match slot {
-                    1 => self.persistent_claude_root.clone(),
-                    2 => self.persistent_agy_root.clone(),
-                    3 => self.persistent_protocol_root.clone(),
+                    1 => run.persistent_claude_root.clone(),
+                    2 => run.persistent_agy_root.clone(),
+                    3 => run.persistent_protocol_root.clone(),
                     _ => self.project_path.clone(),
                 };
                 let (target_chat, target_tid) = match slot {
-                    1 => (self.persistent_claude_in_chat, self.persistent_claude_target_thread.clone()),
-                    2 => (self.persistent_agy_in_chat, self.persistent_agy_target_thread.clone()),
-                    3 => (self.persistent_protocol_in_chat, self.persistent_protocol_target_thread.clone()),
+                    1 => (run.persistent_claude_in_chat, run.persistent_claude_target_thread.clone()),
+                    2 => (run.persistent_agy_in_chat, run.persistent_agy_target_thread.clone()),
+                    3 => (run.persistent_protocol_in_chat, run.persistent_protocol_target_thread.clone()),
                     _ => (self.is_chat_pool_active(), self.current_thread().id.clone()),
                 };
-                self.active_worker_slot = 0;
-                match slot {
-                    1 => {
-                        if let Some(mut worker) = self.persistent_claude_worker.take() {
-                            worker.kill();
-                            self.persistent_claude_meta = None;
-                        }
-                    }
-                    2 => {
-                        if let Some(worker) = self.persistent_agy_worker.as_mut() {
-                            if !worker.abort_active_turn() {
-                                self.persistent_agy_worker = None;
-                                self.persistent_agy_meta = None;
-                            }
-                        }
-                    }
-                    3 => {
-                        if let Some(worker) = self.persistent_protocol_worker.as_mut() {
-                            worker.abort_active_turn();
-                        }
-                    }
-                    _ => {}
-                }
-                self.mascot_agent_running = false;
-                self.ai_turn_started_at = None;
-                self.ai_active_tool_hint.clear();
-                self.mascot_animator.set_state(AgentActivityState::ErrorWarning);
+                run.cancel();
+                if visible_run { self.mascot_animator.set_state(AgentActivityState::ErrorWarning); }
                 self.settings_status_toast = "Agent produced no output for 180s and was reset".into();
                 self.route_stream_event(&origin, target_chat, &target_tid, AcpStreamEvent::Error {
                     code: "watchdog-timeout".into(),
@@ -7315,39 +7527,63 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
                 changed = true;
             }
-        } else if !self.mascot_agent_running && self.settings.chat_idle_stop_mins > 0 {
+        } else if !run.mascot_agent_running && run.pending_permissions.is_empty() && self.settings.chat_idle_stop_mins > 0 {
             let idle_limit_ms = (self.settings.chat_idle_stop_mins as u64) * 60_000;
-            if self
+            if run
                 .persistent_claude_worker
                 .as_ref()
                 .map(|w| w.idle_ms() > idle_limit_ms)
                 .unwrap_or(false)
             {
-                if let Some(mut w) = self.persistent_claude_worker.take() {
+                if let Some(mut w) = run.persistent_claude_worker.take() {
                     w.kill();
                 }
-                self.persistent_claude_meta = None;
+                run.persistent_claude_meta = None;
             }
-            if self
+            if run
                 .persistent_agy_worker
                 .as_ref()
                 .map(|w| w.idle_ms() > idle_limit_ms)
                 .unwrap_or(false)
             {
-                if let Some(mut w) = self.persistent_agy_worker.take() {
+                if let Some(mut w) = run.persistent_agy_worker.take() {
                     w.kill();
                 }
-                self.persistent_agy_meta = None;
+                run.persistent_agy_meta = None;
             }
-            if self
+            if run
                 .persistent_protocol_worker
                 .as_ref()
                 .map(|w| w.idle_ms() > idle_limit_ms)
                 .unwrap_or(false)
             {
-                self.persistent_protocol_worker = None;
-                self.persistent_protocol_meta = None;
+                run.persistent_protocol_worker = None;
+                run.persistent_protocol_meta = None;
             }
+        }
+        changed
+    }
+
+    pub fn poll_live_workers_and_relays(&mut self) -> bool {
+        let mut changed = self.refresh_shared_todos(false);
+        if !self.agent_runs.is_empty() {
+            let visible = self.run_key();
+            let mut runs = std::mem::take(&mut self.agent_runs);
+            let mut refresh_relay = false;
+            let mut completed = Vec::new();
+            runs.retain(|key, run| {
+                let updated = self.poll_thread_workers(run, *key == visible, &mut completed);
+                changed |= updated;
+                refresh_relay |= updated && *key == visible;
+                run.retained()
+            });
+            self.agent_runs = runs;
+            // Auto-compaction may retire the just-finished worker and must see its queue.
+            for (root, chat, id, message) in completed {
+                let visible = self.worker_visible(&root, chat, &id);
+                self.notify_worker_completion(visible, &root, chat, &id, message);
+            }
+            if refresh_relay { self.sync_mobile_relay_snapshot(); }
         }
 
         // 2. Interactive ConPTY / VT100 Terminal grid polling, auto-spawn & pixel-accurate dynamic resize
@@ -7377,18 +7613,25 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let (desired_pty_cols, desired_pty_rows) = self.compute_terminal_grid_size();
         let mut pty_dirty = false;
         let mut pty_done = false;
+        let mut node_problem = None;
         let mut osc52_clip: Option<String> = None;
         if let Some(pty) = &mut self.interactive_pty {
             if can_resize_pty {
                 pty.resize(desired_pty_cols, desired_pty_rows);
             }
             pty_dirty = pty.poll_bytes();
+            node_problem = pty.take_node_problem();
             if let Some(txt) = pty.take_osc52_clipboard() {
                 osc52_clip = Some(txt);
             }
             if !pty.is_running() {
                 pty_done = true;
             }
+        }
+        if let Some(problem) = node_problem {
+            self.output_channels.push("Build & Run", format!("{}:{}:{} {}",
+                problem.file.display(), problem.line, problem.column, problem.message));
+            self.report_node_problem(Some(problem));
         }
         let mut spty_done = false;
         if let Some(spty) = &mut self.split_interactive_pty {
@@ -7422,7 +7665,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             changed = true;
         }
         changed |= pty_dirty;
-        if pty_done {
+        let extension_done = pty_done && self.interactive_pty.as_ref().is_some_and(|pty| pty.extension_id.is_some());
+        changed |= self.poll_extension_terminals();
+        if pty_done && !extension_done {
             if let Some(mut pty) = self.interactive_pty.take() {
                 pty.set_scrollback(0);
                 self.terminal_lines.extend(pty.visible_text().lines().map(str::to_owned));
@@ -7473,53 +7718,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 let _ = self.explorer.refresh();
                 self.palette.workspace_files = collect_workspace_files(&root, 400);
             }
-            for tab in &mut self.open_tabs {
-                if watched_paths.contains(&tab.path) {
-                    if let OpenDocumentKind::Code(ed) = &mut tab.kind {
-                        if tab.is_dirty {
-                            if let Some(conflict) = v113_features::check_disk_conflict(
-                                &tab.path,
-                                &ed.buffer.rope.to_string(),
-                                true,
-                            ) {
-                                self.disk_conflict_prompt = Some(conflict);
-                            }
-                            continue;
-                        }
-                        if let Ok(fresh) = TextBuffer::open_file(ed.buffer.id, &tab.path) {
-                            if fresh.rope != ed.buffer.rope {
-                                let next_version = ed.buffer.version.wrapping_add(1);
-                                ed.buffer = fresh;
-                                ed.buffer.version = next_version;
-                                ed.buffer.saved_version = next_version;
-                                ed.pending_format = None;
-                                if let Some(host) = &self.node_ext_host {
-                                    let ext = tab.path.extension().and_then(|s| s.to_str()).unwrap_or_default();
-                                    let lang = self.vsix_runtime.language_for_ext(ext).unwrap_or(ext);
-                                    let snapshot = ed.buffer.rope.clone();
-                                    host.queue_document_change(&tab.path, lang, move || snapshot.to_string());
-                                }
-                                for sel in &mut ed.selections {
-                                    sel.head = ed.buffer.clamp_char_boundary(sel.head);
-                                    sel.anchor = ed.buffer.clamp_char_boundary(sel.anchor);
-                                }
-                                ed.invalidate_horizontal_extent();
-                                ed.pending_change_since = Some(std::time::Instant::now());
-                            } else {
-                                ed.buffer.disk_mtime = fresh.disk_mtime;
-                                ed.buffer.has_bom = fresh.has_bom;
-                                ed.buffer.encoding = fresh.encoding;
-                                ed.buffer.line_ending = fresh.line_ending;
-                            }
-                        }
-                    }
+            for idx in (0..self.open_tabs.len()).rev() {
+                let path = &self.open_tabs[idx].path;
+                if watched_paths.contains(path) || watched_paths.iter().any(|p| v113_features::watch_affects(path, p)) {
+                    self.reconcile_disk(idx, false);
                 }
             }
             changed = true;
         }
 
         // 3. Fleet Real Parallel CLI Workers & Per-Task Independent PTYs
-        let active_running_agents = (if self.mascot_agent_running { 1usize } else { 0usize })
+        let active_running_agents = self.agent_runs.values().filter(|run| run.mascot_agent_running).count()
             + self
                 .fleet
                 .tasks
@@ -7563,20 +7772,19 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
                         accent_idx = t.accent_index;
                         task_title = t.title.clone();
-                        let tail_start = t.output_lines.len().saturating_sub(14);
-                        final_tail = t.output_lines[tail_start..].join("\n");
-                        if exit_code != 0 {
-                            t.error_message = Some(if t.last_output_preview.is_empty() {
-                                format!("Worker exited with code {exit_code}")
-                            } else {
-                                format!("Exit {exit_code}: {}", t.last_output_preview)
-                            });
-                        } else {
-                            t.error_message = None;
+                        let tail = &t.output_lines[t.output_lines.len().saturating_sub(14)..];
+                        final_tail = tail.rsplit(String::is_empty).next().unwrap_or_default().join("\n");
+                        t.error_message = (exit_code != 0).then(|| {
+                            persistent_agent::fleet_failure_message(exit_code, &final_tail)
+                        });
+                        if let Some(error) = &t.error_message {
+                            t.last_output_preview = error.chars().take(120).collect();
+                            final_tail = error.clone();
                         }
                     }
                     if !final_tail.trim().is_empty() {
-                        self.fleet.push_task_chat(&task_id, "agent", final_tail);
+                        let role = if exit_code == 0 { "agent" } else { "system" };
+                        self.fleet.push_task_chat(&task_id, role, final_tail);
                     }
                     if exit_code == 0 {
                         self.fleet.set_task_phase(&task_id, fleet_core::TaskPhase::ReviewReady);
@@ -7584,21 +7792,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     } else {
                         self.fleet.set_task_phase(&task_id, fleet_core::TaskPhase::Failed);
                     }
-                    self.fleet.record_activity(
-                        &task_title,
-                        format!("Finished with exit code {exit_code}"),
-                        accent_idx,
-                    );
+                    let result = if exit_code == 0 {
+                        "Fleet worker ready for review".to_string()
+                    } else {
+                        persistent_agent::fleet_failure_message(exit_code, "")
+                    };
+                    self.fleet.record_activity(&task_title, result.clone(), accent_idx);
                     self.record_fleet_ledger_event(
                         Some(&task_id),
                         &task_title,
                         if exit_code == 0 { "worker_review_ready" } else { "worker_failed" },
-                        &format!("Worker finished (exit {exit_code})"),
+                        &result,
                     );
-                    self.notify_ai_turn_result(
-                        exit_code != 0,
-                        &task_title,
-                        &format!("Fleet worker finished (exit {exit_code})"),
+                    self.notify_stream_result(
+                        self.mode == WorkspaceMode::Fleet && !self.current_run().mascot_agent_running,
+                        &self.project_path.clone(), exit_code != 0, &task_title, &result,
                     );
                 }
             }
@@ -7617,7 +7825,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 collab_relay::MobileRelayEvent::Approve { task_id } => {
                     self.inbox.mark_resolved(&task_id);
                     if task_id == "latest" {
-                        if let Some(first_id) = self.pending_permissions.first().map(|p| p.request_id.clone()) {
+                        if let Some(first_id) = self.current_run().pending_permissions.first().map(|p| self.current_run().approval_id(&p.request_id)) {
                             self.respond_pending_permission(&first_id, true);
                         }
                     } else {
@@ -7630,7 +7838,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
                 collab_relay::MobileRelayEvent::Reject { task_id } => {
                     if task_id == "latest" {
-                        if let Some(first_id) = self.pending_permissions.first().map(|p| p.request_id.clone()) {
+                        if let Some(first_id) = self.current_run().pending_permissions.first().map(|p| self.current_run().approval_id(&p.request_id)) {
                             self.respond_pending_permission(&first_id, false);
                         }
                     } else {
@@ -7650,7 +7858,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             std::time::Instant::now(),
                         ));
                     } else if !trimmed.is_empty() {
-                        self.prompt_queue.push(QueuedPrompt {
+                        self.enqueue_prompt(QueuedPrompt {
                             text: trimmed,
                             automatic: true,
                             attachments: Vec::new(),
@@ -7669,8 +7877,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     self.sync_current_thread_to_pool();
                 }
                 collab_relay::MobileRelayEvent::RemoveQueuedPrompt { index } => {
-                    if index < self.prompt_queue.len() {
-                        self.prompt_queue.remove(index);
+                    if index < self.current_run().prompt_queue.len() {
+                        self.current_run_mut().prompt_queue.remove(index);
                     }
                 }
                 collab_relay::MobileRelayEvent::DevicePaired { label, .. } => {
@@ -7688,45 +7896,66 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         // 5. Live LSP & DAP Events
-        let mut lsp_def_jump: Option<(PathBuf, usize)> = None;
-        if let Some(lsp) = &self.lsp_client {
-            for ev in lsp.poll_events() {
+        let mut lsp_def_jump = None;
+        self.sync_lsp_buffers(None);
+        let active_uri = self.active_open_path().map(|p| ide_runtime::path_to_file_uri(p));
+        let caret = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)).and_then(|tab| {
+            let OpenDocumentKind::Code(ed) = &tab.kind else { return None };
+            let (line, col) = ed.buffer.byte_to_utf16_col(ed.selections.first()?.head);
+            Some((line as u32, col as u32))
+        });
+        let mut failed_servers = Vec::new();
+        let mut lsp_events = Vec::new();
+        for (&name, client) in &mut self.lsp_clients {
+            client.retain_current_requests(active_uri.as_deref().zip(caret));
+            for ev in client.poll_events() {
+                lsp_events.push((name, client.binary_name().to_owned(), ev));
+            }
+        }
+        for (name, binary, ev) in lsp_events {
+                match &ev {
+                    lang::lsp::LspEvent::Hover { origin_uri, .. } | lang::lsp::LspEvent::Definition { origin_uri, .. }
+                    | lang::lsp::LspEvent::DefinitionUnavailable { origin_uri }
+                    | lang::lsp::LspEvent::Completions { origin_uri, .. } if active_uri.as_ref() != Some(origin_uri) => continue,
+                    _ => {}
+                }
                 changed = true;
                 match ev {
                     lang::lsp::LspEvent::Diagnostics { uri, items } => {
-                        let p = PathBuf::from(uri.trim_start_matches("file:///"));
-                        self.problems.retain(|pr| pr.file != p);
+                        let Some(p) = lang::lsp::uri_to_pathbuf(&uri) else { continue };
+                        self.clear_lsp_problems(Some(name), Some(&p));
                         for d in items {
                             self.problems.push(vsix_ext::tasks_runner::MatchedProblem {
                                 file: p.clone(),
-                                line: (d.range.start.line + 1) as usize,
-                                column: (d.range.start.character + 1) as usize,
+                                line: (d.range.start.line as usize).saturating_add(1),
+                                column: (d.range.start.character as usize).saturating_add(1),
                                 severity: format!("{:?}", d.severity).to_ascii_lowercase(),
-                                message: d.message,
+                                message: format!("[LSP {name}] {}", d.message),
                             });
                         }
                         self.status.error_count = self.problems.iter().filter(|p| p.severity == "error").count();
-                        self.status.warning_count = self.problems.iter().filter(|p| p.severity != "error").count();
+                        self.status.warning_count = self.problems.iter().filter(|p| p.severity == "warning").count();
                     }
-                    lang::lsp::LspEvent::Hover(h) => {
+                    lang::lsp::LspEvent::Hover { text: h, .. } => {
                         self.lsp_hover_tooltip = Some(h.clone());
                         self.output_channels.push("LSP", h);
                     }
-                    lang::lsp::LspEvent::Completions(list) => {
+                    lang::lsp::LspEvent::Completions { items: list, .. } => {
                         if !list.is_empty() {
-                            let mut merged: Vec<EditorCompletionItem> = list
-                                .iter()
-                                .map(|s| EditorCompletionItem {
-                                    label: s.clone(),
-                                    insert_text: s.clone(),
-                                    detail: "LSP".to_string(),
-                                    documentation: String::new(),
-                                    icon_svg_path: None,
-                                    kind: "LSP".to_string(),
-                                    source: "lsp".to_string(),
-                                    additional_edits: Vec::new(),
-                                })
-                                .collect();
+                            let convert = |range: lang::lsp::LspRange, new_text| vsix_ext::node_host::HostTextEdit {
+                                path: String::new(), snippet_selection: None,
+                                start_line: range.start.line as usize, start_char: range.start.character as usize,
+                                end_line: range.end.line as usize, end_char: range.end.character as usize, new_text,
+                            };
+                            let mut merged: Vec<_> = list.into_iter().map(|s| {
+                                let mut additional_edits = Vec::new();
+                                if let Some(range) = s.range { additional_edits.push(convert(range, String::new())); }
+                                additional_edits.extend(s.additional_edits.into_iter().map(|e| convert(e.range, e.new_text)));
+                                EditorCompletionItem {
+                                    label: s.label, insert_text: s.insert_text, detail: s.detail, documentation: s.documentation,
+                                    icon_svg_path: None, kind: "LSP".into(), source: "lsp".into(), additional_edits,
+                                }
+                            }).collect();
                             let mut seen: std::collections::HashSet<String> =
                                 merged.iter().map(|m| m.label.to_ascii_lowercase()).collect();
                             for existing in std::mem::take(&mut self.lsp_popup_completions) {
@@ -7738,21 +7967,38 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             self.lsp_popup_selected = 0;
                             self.recompute_editor_ghost_text();
                         }
-                        self.output_channels.push("LSP", format!("Completions: {}", list.join(", ")));
                     }
-                    lang::lsp::LspEvent::Definition { uri, line, .. } => {
-                        let p = PathBuf::from(uri.trim_start_matches("file:///"));
-                        lsp_def_jump = Some((p, (line + 1) as usize));
+                    lang::lsp::LspEvent::DefinitionUnavailable { .. } => {
+                        self.goto_local_definition();
+                    }
+                    lang::lsp::LspEvent::Definition { uri, line, character, .. } => {
+                        if let Some(path) = lang::lsp::uri_to_pathbuf(&uri) {
+                            lsp_def_jump = Some((path, line as usize, character as usize));
+                        }
                     }
                     lang::lsp::LspEvent::Initialized => {
-                        self.output_channels.push("LSP", "Language server initialized");
+                        self.output_channels.push("LSP", format!("{binary} initialized"));
+                    }
+                    lang::lsp::LspEvent::InitializeFailed | lang::lsp::LspEvent::Disconnected => {
+                        self.output_channels.push("LSP", format!("{binary} failed to initialize or disconnected"));
+                        failed_servers.push(name);
                     }
                 }
-            }
         }
-        if let Some((path, line_1based)) = lsp_def_jump {
+        for name in failed_servers { self.remove_failed_lsp(name); }
+        if let Some((path, line, character)) = lsp_def_jump {
             if path.is_file() {
-                self.open_path_in_editor(path, Some(line_1based));
+                self.open_path_in_editor(path.clone(), Some(line.saturating_add(1)));
+                if let Some(OpenTab { path: active, kind: OpenDocumentKind::Code(ed), .. }) =
+                    self.active_tab_idx.and_then(|i| self.open_tabs.get_mut(i))
+                {
+                    if *active == path {
+                        if let Some(byte) = extension_byte(&ed.buffer, line, character) {
+                            ed.selections = vec![Selection::caret(byte)];
+                            self.sync_status_from_active_tab();
+                        }
+                    }
+                }
             }
         }
         let mut dap_request_stack = false;
@@ -7772,6 +8018,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         }
                         if let Err(err) = dap.configuration_done() {
                             self.debug_console_lines.push(format!("Debug configuration failed: {err}"));
+                            self.debug_running = false;
+                            break;
                         }
                     }
                     vsix_ext::debugger::DapEvent::Continued { .. } => {
@@ -7780,8 +8028,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         self.debug_variables.clear();
                     }
                     vsix_ext::debugger::DapEvent::Response { command, success: false, message, .. } => {
-                        self.debug_console_lines.push(format!("{command} failed: {}", message.unwrap_or_default()));
-                        if matches!(command.as_str(), "initialize" | "launch" | "attach") { self.debug_running = false; }
+                        let reason = message.as_deref().unwrap_or("adapter returned no error details");
+                        self.debug_console_lines.push(format!("{command} failed: {reason}"));
+                        if matches!(command.as_str(), "initialize" | "launch" | "attach" | "configurationDone") {
+                            self.debug_running = false;
+                            break;
+                        }
                     }
                     vsix_ext::debugger::DapEvent::Output { output, .. } => {
                         let line = output.trim_end().to_string();
@@ -7807,6 +8059,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                             if let Err(err) = dap.initialized(&body) {
                                 self.debug_console_lines.push(format!("Launch failed: {err}"));
                                 self.debug_running = false;
+                                break;
                             }
                         } else if command == "stackTrace" {
                             if let Some(frames) = body.get("stackFrames").and_then(|v| v.as_array()) {
@@ -7852,7 +8105,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.debug_console_lines.drain(..excess);
             }
         }
-        if !self.debug_running { self.dap_client = None; }
+        if !self.debug_running && self.dap_client.take().is_some() {
+            self.debug_paused = false;
+            self.debug_call_stack.clear();
+            self.debug_variables.clear();
+        }
         if dap_request_stack {
             if let Some(dap) = self.dap_client.as_mut() {
                 let _ = dap.request_stack_trace();
@@ -7869,6 +8126,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if let Some(rx) = &self.terminal_stream_rx {
             for _ in 0..80 {
                 match rx.try_recv() {
+                    Ok(TerminalStreamEvent::Started(pid)) => self.extension_task_started(pid),
                     Ok(TerminalStreamEvent::Line(line)) => {
                         drained.push(line);
                         changed = true;
@@ -7889,9 +8147,17 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
         if !drained.is_empty() {
             let chunk = drained.join("\n");
-            let matched = run_rustc_problem_matcher(&chunk);
+            let matched = if let Some(output) = &mut self.node_build_output {
+                ide_runtime::append_node_output(output, &chunk);
+                output.push('\n');
+                for line in &drained { self.output_channels.push("Build & Run", line.clone()); }
+                Vec::new()
+            } else {
+                run_rustc_problem_matcher(&chunk)
+            };
             if !matched.is_empty() {
-                self.problems = matched;
+                self.problems.retain(|p| p.message.starts_with("[LSP "));
+                self.problems.extend(matched);
                 self.status.error_count = self
                     .problems
                     .iter()
@@ -7911,6 +8177,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }
         }
         if let Some(code) = finished_code {
+            self.finish_extension_task(Some(code));
             self.terminal_stream_rx = None;
             self.terminal_cmd_running = false;
             self.terminal_running_pid
@@ -7920,10 +8187,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             } else {
                 format!("✗ [exit {code}]")
             };
+            if let Some(output) = self.node_build_output.take() {
+                self.output_channels.push("Build & Run", badge.clone());
+                if code != 0 {
+                    self.report_node_problem(vsix_ext::tasks_runner::node_problem(&output));
+                }
+            }
             self.terminal_lines.push(badge);
             self.output_channels
                 .push("Nakroth", format!("Terminal process finished (exit={code})"));
-            if !self.mascot_agent_running {
+            if !self.current_run().mascot_agent_running {
                 if code == 0 {
                     self.start_mascot_celebrate();
                 } else {
@@ -7967,10 +8240,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn kill_running_terminal_process(&mut self) {
+        if self.extension_task_cancel().is_some() {
+            self.finish_extension_task(None);
+            self.terminal_stream_rx = None;
+            self.terminal_cmd_running = false;
+        }
         if self.pending_debug.take().is_some() { self.debug_running = false; }
         let pid = self
             .terminal_running_pid
-            .swap(0, std::sync::atomic::Ordering::Relaxed);
+            .swap(0, std::sync::atomic::Ordering::SeqCst);
         if pid != 0 {
             let pid_str = pid.to_string();
             std::thread::spawn(move || {
@@ -7988,10 +8266,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.terminal_lines
                 .push(format!("^C [killed process PID {pid}]"));
             self.terminal_stream_rx = None;
+            self.node_build_output = None;
             self.terminal_cmd_running = false;
             self.active_lsp_command = None;
             self.pending_lsp_commands.clear();
-            if !self.mascot_agent_running {
+            if !self.current_run().mascot_agent_running {
                 self.mascot_animator.set_state(AgentActivityState::Idle);
             }
         }
@@ -8273,10 +8552,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             .position(|b| b == binary_name)
         {
             self.settings.disabled_lsp_servers.remove(pos);
+            if let Some(path) = self.open_tabs.iter().find(|tab| ide_runtime::server_for_path(&tab.path)
+                .is_some_and(|spec| spec.binary_name == binary_name)).map(|tab| tab.path.clone()) {
+                self.ensure_lsp_started_for_path(&path);
+            }
         } else {
             self.settings
                 .disabled_lsp_servers
                 .push(binary_name.to_string());
+            self.clear_lsp_problems(Some(binary_name), None);
+            if let Some(client) = self.lsp_clients.remove(binary_name) {
+                std::thread::spawn(move || drop(client));
+            }
         }
         let _ = self.settings.save_to(&paths::settings_file());
     }
@@ -8430,9 +8717,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 for (_, mut fpty) in self.fleet_task_ptys.drain() {
                     fpty.close();
                 }
-                self.persistent_claude_worker = None;
-                self.persistent_agy_worker = None;
-                self.persistent_protocol_worker = None;
+                for (_, mut run) in self.agent_runs.drain() { run.cancel(); }
                 self.node_ext_host = None;
                 std::process::exit(0);
             }
@@ -8464,7 +8749,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 Ok(staged_path) => {
                     self.dev_runtime.pending_swap_binary = Some(staged_path);
                     self.dev_runtime.build_status = "New build ready for hot-swap!".to_string();
-                    if self.settings.dev_auto_hot_swap && !self.mascot_agent_running {
+                    if self.settings.dev_auto_hot_swap && !self.has_any_running_agent() {
                         self.trigger_dev_hot_swap();
                     }
                 }
@@ -8527,7 +8812,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         self.dev_runtime.build_status =
                             "Detected fresh Nakroth binary — ready to hot-swap".to_string();
                         dirty = true;
-                        if self.settings.dev_auto_hot_swap && !self.mascot_agent_running {
+                        if self.settings.dev_auto_hot_swap && !self.has_any_running_agent() {
                             self.trigger_dev_hot_swap();
                         }
                     }
@@ -8918,7 +9203,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let title = custom_title
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("Chat #{next_n}"));
-        let mut thread = AgentThread::new(&format!("chat-{next_n}"), &title, "Chat");
+        let mut thread = AgentThread::new(&new_thread_id("chat"), &title, "Chat");
         thread.provider = self.active_chat_thread.provider.clone();
         thread.model_id = self.active_chat_thread.model_id.clone();
         thread.policy = self.active_chat_thread.policy;
@@ -8940,6 +9225,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
         self.active_chat_thread_idx = idx;
         self.active_chat_thread = self.chat_threads[idx].clone();
+        self.active_chat_thread.mark_read();
         self.hydrate_current_context_meter();
         self.synced_models = self.models_for_provider(&self.active_chat_thread.provider);
         self.effort_level = self.active_chat_thread.effort_preset.clone();
@@ -8954,9 +9240,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             *slot = self.active_chat_thread.clone();
         }
         let deleted_id = self.chat_threads[idx].id.clone();
-        self.prompt_queue.retain(|prompt| !prompt.in_chat || prompt.thread_id != deleted_id);
+        self.discard_run(true, &deleted_id);
         if self.chat_threads.len() <= 1 {
-            let mut fresh = AgentThread::new("chat-1", "New chat", "Chat");
+            let mut fresh = AgentThread::new(&new_thread_id("chat"), "New chat", "Chat");
             fresh.provider = self.active_chat_thread.provider.clone();
             fresh.model_id = self.active_chat_thread.model_id.clone();
             fresh.policy = self.active_chat_thread.policy;
@@ -8992,7 +9278,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn switch_workspace_root(&mut self, root: PathBuf) {
         if self.project_path != root.to_string_lossy() {
+            self.tsrs_failed = false;
+            self.clear_lsp_problems(None, None);
+            let clients = std::mem::take(&mut self.lsp_clients);
+            if !clients.is_empty() { std::thread::spawn(move || drop(clients)); }
             if self.zen_mode { self.toggle_zen_mode(); }
+            self.live_server = None;
+            self.web_preview_split = Default::default();
+            self.pending_delete = None;
             if self.pending_debug.is_some() { self.stop_real_debug_session(); }
             self.debug_config_idx = 0;
             self.git_inputs.entry(self.project_path.clone()).or_default().1 = std::mem::take(&mut self.git_commit_draft);
@@ -9040,6 +9333,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.terminal_env = Default::default();
         if self.node_ext_host.is_some() {
             self.reload_vsix_runtime_and_host();
+        } else if self.vsix_runtime.needs_host_at_start(&root) {
+            self.ensure_lazy_node_ext_host();
         }
         self.project_name = root
             .file_name()
@@ -9062,7 +9357,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.active_thread_idx = saved_pool.active_idx.min(self.ai_threads.len() - 1);
                 self.active_thread = self.ai_threads[self.active_thread_idx].clone();
             } else {
-                let mut fresh = AgentThread::new("thread-1", "New chat", &self.project_name);
+                let mut fresh = AgentThread::new(&new_thread_id("thread"), "New chat", &self.project_name);
                 fresh.project_path = self.project_path.clone();
                 fresh.provider = self.active_thread.provider.clone();
                 fresh.model_id = self.active_thread.model_id.clone();
@@ -9073,7 +9368,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.active_thread = fresh;
             }
         } else {
-            let mut fresh = AgentThread::new("thread-1", "New chat", &self.project_name);
+            let mut fresh = AgentThread::new(&new_thread_id("thread"), "New chat", &self.project_name);
             fresh.project_path = self.project_path.clone();
             fresh.provider = self.active_thread.provider.clone();
             fresh.model_id = self.active_thread.model_id.clone();
@@ -9195,8 +9490,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn has_any_running_agent(&self) -> bool {
-        self.mascot_agent_running
-            || !self.pending_permissions.is_empty()
+        self.agent_runs.values().any(|run| run.mascot_agent_running || !run.pending_permissions.is_empty())
             || self
                 .fleet
                 .tasks
@@ -9234,7 +9528,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let title = custom_title
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("Thread {next_n}"));
-        let mut thread = AgentThread::new(&format!("thread-{next_n}"), &title, &self.project_name);
+        let mut thread = AgentThread::new(&new_thread_id("thread"), &title, &self.project_name);
         thread.project_path = self.project_path.clone();
         thread.provider = self.active_thread.provider.clone();
         thread.model_id = self.active_thread.model_id.clone();
@@ -9289,7 +9583,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.active_context_menu = None;
         self.creator_model_dropdown_open = false;
         self.fleet_captain_picker_open = false;
+        let previous_pool = self.is_chat_pool_active();
         self.mode = target;
+        if previous_pool != self.is_chat_pool_active() {
+            self.effort_level = self.current_thread().effort_preset.clone();
+            self.synced_models = self.models_for_provider(&self.current_thread().provider);
+        }
         self.hydrate_current_context_meter();
     }
 
@@ -9319,14 +9618,14 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if idx >= self.ai_threads.len() {
             return;
         }
-        if idx == self.active_thread_idx && self.mascot_agent_running {
+        if !self.is_chat_pool_active() && idx == self.active_thread_idx && self.current_run().mascot_agent_running {
             self.stop_active_ai_turn();
         }
         self.sync_active_thread_to_pool();
         let deleted_id = self.ai_threads[idx].id.clone();
-        self.prompt_queue.retain(|prompt| prompt.in_chat || prompt.thread_id != deleted_id || prompt.project_path != self.project_path);
+        self.discard_run(false, &deleted_id);
         if self.ai_threads.len() <= 1 {
-            let mut fresh = AgentThread::new("thread-1", "New chat", &self.project_name);
+            let mut fresh = AgentThread::new(&new_thread_id("thread"), "New chat", &self.project_name);
             fresh.project_path = self.project_path.clone();
             fresh.provider = self.active_thread.provider.clone();
             fresh.model_id = self.active_thread.model_id.clone();
@@ -9359,6 +9658,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn sync_provider_environment(&mut self, provider: AgentProviderKind) {
+        if self.current_run().mascot_agent_running {
+            self.settings_status_toast = "Wait for this turn to finish or stop it first".into();
+            return;
+        }
+        if self.current_thread().provider != provider {
+            self.current_run_mut().reset_workers();
+        }
         let caps = provider_capabilities(&provider);
         let models = self.models_for_provider(&provider);
         let next_model = models
@@ -9397,16 +9703,23 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.sync_current_thread_to_pool();
     }
 
-    /// Silently pre-warms ONLY the currently selected persistent CLI worker (`claude`, `agy`, or `omp`/`pi`)
-    /// on a background thread (`CREATE_NO_WINDOW`, 0 tokens, no prompt) so the very first user turn runs
-    /// with 0ms cold-boot latency. Automatically retires idle workers from other providers to keep RAM lean.
+    /// Prewarm only the selected session. Other sessions may still own live turns.
     pub fn maybe_prewarm_active_worker(&mut self, cx: &mut Context<Self>) {
-        if !self.prewarm_pending || self.prewarm_in_flight || self.mascot_agent_running {
+        if !self.prewarm_pending || self.current_run().prewarm_in_flight || self.current_run().mascot_agent_running {
             return;
         }
         self.prewarm_pending = false;
-
+        if self.performance.economy {return;}
         let cur_provider = self.current_thread().provider.clone();
+        if cur_provider == AgentProviderKind::CodexCli {
+            // Resolve launchers in the background without starting a session or running hooks.
+            cx.background_executor().spawn(async {
+                let _ = persistent_agent::resolve_cli_path_cached("codex");
+                #[cfg(windows)]
+                let _ = persistent_agent::resolve_cli_path_cached("node.exe");
+            }).detach();
+            return;
+        }
         let bin_opt = match cur_provider {
             AgentProviderKind::ClaudeCodeCli => Some("claude"),
             AgentProviderKind::AntigravityCli => Some("agy"),
@@ -9421,20 +9734,20 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
         // Keep at most ONE warm worker in RAM: release idle workers belonging to other providers.
         if bin_name_static != "claude" {
-            if let Some(mut old) = self.persistent_claude_worker.take() {
+            if let Some(mut old) = self.current_run_mut().persistent_claude_worker.take() {
                 old.kill();
             }
-            self.persistent_claude_meta = None;
+            self.current_run_mut().persistent_claude_meta = None;
         }
         if bin_name_static != "agy" {
-            if let Some(mut old) = self.persistent_agy_worker.take() {
+            if let Some(mut old) = self.current_run_mut().persistent_agy_worker.take() {
                 old.kill();
             }
-            self.persistent_agy_meta = None;
+            self.current_run_mut().persistent_agy_meta = None;
         }
         if !matches!(bin_name_static, "omp" | "pi" | "opencode") {
-            self.persistent_protocol_worker = None;
-            self.persistent_protocol_meta = None;
+            self.current_run_mut().persistent_protocol_worker = None;
+            self.current_run_mut().persistent_protocol_meta = None;
         }
 
         let Some(bin_path) = persistent_agent::resolve_cli_path_cached(bin_name_static) else {
@@ -9442,7 +9755,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         let in_chat = self.is_chat_pool_active();
         let cwd = if in_chat {
-            self.effective_chat_dir().to_string_lossy().into_owned()
+            let Some(dir) = self.active_chat_thread.chat_workspace_dir.as_ref() else { return };
+            dir.to_string_lossy().into_owned()
         } else {
             self.project_path.clone()
         };
@@ -9454,7 +9768,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let cur_thread_id = self.current_thread().id.clone();
         let resume_sid = self.current_thread().resume_session_id_for_current_provider();
         let resume_sid_key = resume_sid.clone().unwrap_or_default();
-        let effort_now = self.effort_level.clone();
+        let effort_now = self.current_thread().effort_preset.clone();
         let disable_claudeai_connectors = if in_chat {
             !self.settings.chat_connectors_enabled
         } else {
@@ -9472,8 +9786,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     perm_cli_val.clone(),
                     disable_claudeai_connectors,
                 );
-                let already_warm = self.persistent_claude_meta.as_ref() == Some(&meta_key)
-                    && self
+                let already_warm = self.current_run().persistent_claude_meta.as_ref() == Some(&meta_key)
+                    && self.current_run()
                         .persistent_claude_worker
                         .as_ref()
                         .map(|w| w.is_alive())
@@ -9498,7 +9812,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     } else {
                         None
                     };
-                self.prewarm_in_flight = true;
+                let warm_key = self.run_key();
+                let before_warmup = self.current_run_mut().ai_cancel_flag.clone();
+                self.current_run_mut().prewarm_in_flight = true;
                 let bg_disabled_mcp = self.settings.disabled_mcp_servers.clone();
                 let bg = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {
@@ -9521,14 +9837,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         })
                         .await;
                     let _ = this.update(cx, |ws, _cx| {
-                        ws.prewarm_in_flight = false;
+                        let Some(run) = ws.agent_runs.get_mut(&warm_key) else { return };
+                        run.prewarm_in_flight = false;
+                        if !std::sync::Arc::ptr_eq(&run.ai_cancel_flag, &before_warmup) || ws.run_key() != warm_key { return; }
                         if let Ok(mut worker) = res {
-                            if !ws.mascot_agent_running
+                            if !ws.current_run().mascot_agent_running
                                 && ws.current_thread().provider == AgentProviderKind::ClaudeCodeCli
-                                && ws.persistent_claude_worker.is_none()
+                                && ws.current_run().persistent_claude_worker.is_none()
                             {
-                                ws.persistent_claude_worker = Some(worker);
-                                ws.persistent_claude_meta = Some(meta_key);
+                                ws.current_run_mut().persistent_claude_worker = Some(worker);
+                                ws.current_run_mut().persistent_claude_meta = Some(meta_key);
                             } else {
                                 worker.kill();
                             }
@@ -9551,8 +9869,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     cur_thread_id.clone(),
                     resume_sid_key.clone(),
                 );
-                let already_warm = self.persistent_agy_meta.as_ref() == Some(&meta_key)
-                    && self
+                let already_warm = self.current_run().persistent_agy_meta.as_ref() == Some(&meta_key)
+                    && self.current_run()
                         .persistent_agy_worker
                         .as_ref()
                         .map(|w| w.is_alive())
@@ -9560,7 +9878,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 if already_warm {
                     return;
                 }
-                self.prewarm_in_flight = true;
+                let warm_key = self.run_key();
+                let before_warmup = self.current_run_mut().ai_cancel_flag.clone();
+                self.current_run_mut().prewarm_in_flight = true;
                 let bg = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {
                     let res = bg
@@ -9576,14 +9896,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         })
                         .await;
                     let _ = this.update(cx, |ws, _cx| {
-                        ws.prewarm_in_flight = false;
+                        let Some(run) = ws.agent_runs.get_mut(&warm_key) else { return };
+                        run.prewarm_in_flight = false;
+                        if !std::sync::Arc::ptr_eq(&run.ai_cancel_flag, &before_warmup) || ws.run_key() != warm_key { return; }
                         if let Ok(mut worker) = res {
-                            if !ws.mascot_agent_running
+                            if !ws.current_run().mascot_agent_running
                                 && ws.current_thread().provider == AgentProviderKind::AntigravityCli
-                                && ws.persistent_agy_worker.is_none()
+                                && ws.current_run().persistent_agy_worker.is_none()
                             {
-                                ws.persistent_agy_worker = Some(worker);
-                                ws.persistent_agy_meta = Some(meta_key);
+                                ws.current_run_mut().persistent_agy_worker = Some(worker);
+                                ws.current_run_mut().persistent_agy_meta = Some(meta_key);
                             } else {
                                 worker.kill();
                             }
@@ -9606,8 +9928,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     effort_now.clone(),
                     autopilot,
                 );
-                let already_warm = self.persistent_protocol_meta.as_ref() == Some(&meta_key)
-                    && self
+                let already_warm = self.current_run().persistent_protocol_meta.as_ref() == Some(&meta_key)
+                    && self.current_run()
                         .persistent_protocol_worker
                         .as_ref()
                         .map(|w| w.is_alive())
@@ -9616,8 +9938,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     return;
                 }
                 // Retire stale worker from a different protocol/model/cwd so the new warm worker installs cleanly!
-                self.persistent_protocol_worker = None;
-                self.persistent_protocol_meta = None;
+                self.current_run_mut().persistent_protocol_worker = None;
+                self.current_run_mut().persistent_protocol_meta = None;
 
                 let Some(protocol) = persistent_agent::PersistentCliProtocol::from_bin_name(&bin_name)
                 else {
@@ -9649,7 +9971,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     })
                 };
                 let target_provider = cur_provider.clone();
-                self.prewarm_in_flight = true;
+                let warm_key = self.run_key();
+                let before_warmup = self.current_run_mut().ai_cancel_flag.clone();
+                self.current_run_mut().prewarm_in_flight = true;
                 let bg = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {
                     let res = bg
@@ -9667,14 +9991,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                         })
                         .await;
                     let _ = this.update(cx, |ws, _cx| {
-                        ws.prewarm_in_flight = false;
+                        let Some(run) = ws.agent_runs.get_mut(&warm_key) else { return };
+                        run.prewarm_in_flight = false;
+                        if !std::sync::Arc::ptr_eq(&run.ai_cancel_flag, &before_warmup) || ws.run_key() != warm_key { return; }
                         if let Ok(worker) = res {
-                            if !ws.mascot_agent_running
+                            if !ws.current_run().mascot_agent_running
                                 && ws.current_thread().provider == target_provider
-                                && ws.persistent_protocol_meta.as_ref() != Some(&meta_key)
+                                && ws.current_run().persistent_protocol_meta.as_ref() != Some(&meta_key)
                             {
-                                ws.persistent_protocol_worker = Some(worker);
-                                ws.persistent_protocol_meta = Some(meta_key);
+                                ws.current_run_mut().persistent_protocol_worker = Some(worker);
+                                ws.current_run_mut().persistent_protocol_meta = Some(meta_key);
                             }
                         }
                     });
@@ -9704,6 +10030,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn select_synced_model(&mut self, label: &str) {
+        if self.current_run().mascot_agent_running {
+            self.settings_status_toast = "Wait for this turn to finish or stop it first".into();
+            return;
+        }
         let capacity = self.synced_context_window(label);
         self.current_thread_mut().model_id = label.to_string();
         self.current_thread_mut().meter.used_tokens = 0;
@@ -9728,9 +10058,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let mut switched = false;
             match active_prov {
                 AgentProviderKind::AntigravityCli => {
-                    if let Some(w) = self.persistent_agy_worker.as_mut() {
+                    if let Some(w) = self.current_run_mut().persistent_agy_worker.as_mut() {
                         if w.set_model_live(&raw_m, &eff) {
-                            if let Some(meta) = self.persistent_agy_meta.as_mut() {
+                            if let Some(meta) = self.current_run_mut().persistent_agy_meta.as_mut() {
                                 meta.1 = raw_m.clone();
                             }
                             switched = true;
@@ -9741,15 +10071,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 | AgentProviderKind::PiCli
                 | AgentProviderKind::OpenCodeCli => {
                     let expected_bin = acp_client::sync::agent_key_for_provider(&active_prov);
-                    let matches_proto = self
+                    let matches_proto = self.current_run()
                         .persistent_protocol_meta
                         .as_ref()
                         .map(|m| m.0 == expected_bin)
                         .unwrap_or(false);
                     if matches_proto {
-                        if let Some(w) = self.persistent_protocol_worker.as_mut() {
+                        if let Some(w) = self.current_run_mut().persistent_protocol_worker.as_mut() {
                             if w.set_model_live(&raw_m) {
-                                if let Some(meta) = self.persistent_protocol_meta.as_mut() {
+                                if let Some(meta) = self.current_run_mut().persistent_protocol_meta.as_mut() {
                                     meta.2 = raw_m.clone();
                                 }
                                 switched = true;
@@ -9811,13 +10141,13 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if let Some(pos) = if in_chat {
             self.chat_threads
                 .iter()
-                .position(|th| th.external_session_id.as_deref() == Some(session.session_id.as_str()))
+                .position(|th| th.external_session_provider.as_ref() == Some(&session.provider) && th.external_session_id.as_deref() == Some(session.session_id.as_str()))
         } else {
             self.ai_threads
                 .iter()
-                .position(|th| th.external_session_id.as_deref() == Some(session.session_id.as_str()))
+                .position(|th| th.external_session_provider.as_ref() == Some(&session.provider) && th.external_session_id.as_deref() == Some(session.session_id.as_str()))
         } {
-            self.switch_ai_thread(pos);
+            if in_chat { self.switch_chat_thread(pos); } else { self.switch_ai_thread(pos); }
             self.thread_history_open = false;
             self.docks.right_visible = true;
             self.input_target = InputTarget::AiComposer;
@@ -9825,13 +10155,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         let (turns, total_tok) = load_past_session_transcript(&session);
-        self.sync_active_thread_to_pool();
-        let next_n = if in_chat {
-            self.chat_threads.len() + 1
-        } else {
-            self.ai_threads.len() + 1
-        };
-        let mut thread = AgentThread::new(&format!("resumed-{next_n}"), &session.title, &self.project_name);
+        self.sync_current_thread_to_pool();
+        let mut thread = AgentThread::new(&new_thread_id("resumed"), &session.title, &self.project_name);
         thread.provider = session.provider.clone();
         let models = sync_models_for_provider(&session.provider);
         thread.model_id = models
@@ -9894,11 +10219,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.input_target = InputTarget::AiComposer;
     }
 
-    /// Forks the active thread into a brand-new tab (`fork-N`), preserving full transcript,
-    /// provider, model, policy, and external session metadata without altering the original tab.
+    /// A fork carries the visible transcript into a separate provider session.
     pub fn fork_current_thread(&mut self, custom_name: Option<&str>) {
         let in_chat = self.is_chat_pool_active();
-        self.sync_active_thread_to_pool();
+        self.sync_current_thread_to_pool();
         let src = self.current_thread().clone();
         let pool_len = if in_chat {
             self.chat_threads.len()
@@ -9918,8 +10242,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     format!("Fork · {}", base.chars().take(28).collect::<String>())
                 }
             });
-        let mut forked = src.clone();
-        forked.id = format!("fork-{next_n}");
+        let mut forked = src;
+        forked.thinking_started_at = None;
+        for block in &mut forked.blocks {
+            if let TranscriptBlock::Thinking { is_complete, .. } = block { *is_complete = true; }
+        }
+        forked.id = new_thread_id("fork");
+        forked.external_session_id = None;
+        forked.external_session_provider = None;
+        forked.source_path = None;
+        forked.chat_workspace_dir = None;
+        forked.attention = agent_panel::chat::ThreadAttentionState::Read;
+        forked.to_check = false;
         forked.title = forked_title.clone();
         forked.draft_input.clear();
         forked.last_input_epoch_secs = chrono::Utc::now().timestamp().max(0) as u64;
@@ -9989,11 +10323,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.explorer_scroll = 0;
     }
 
+    fn extension_editor_defaults(&self) -> serde_json::Value {
+        let tab = self.settings.tab_size.clamp(1,8);
+        let cursor = match self.settings.editor_cursor_style.as_str() { "block" => 2, "underline" => 3, _ => 1 };
+        serde_json::json!({"tabSize":tab,"indentSize":tab,"originalIndentSize":"tabSize",
+            "insertSpaces":self.settings.insert_spaces,"lineNumbers":u8::from(self.settings.line_numbers),"cursorStyle":cursor})
+    }
+
     fn editor_cell_width(&self) -> f32 {
         if self.editor_advance > 0.0 { self.editor_advance } else { (self.settings.editor_font_size * 0.6).max(5.5) }
     }
 
-    fn editor_content_width(&self, right: bool, large: bool) -> f32 {
+    fn editor_content_width(&self, right: bool, large: bool, numbers: bool) -> f32 {
         let width = self.editor_bounds[right as usize].get().map(|b| f32::from(b.size.width)).unwrap_or_else(|| {
             let available = self.last_viewport_w - 52.0
                 - if self.docks.left_visible { self.docks.left_width + 6.0 } else { 0.0 }
@@ -10002,14 +10343,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 else if self.web_preview_split.open { available - 420.0 } else { available };
             pane - if self.settings.minimap_enabled && !large { 84.0 } else { 0.0 }
         });
-        let gutter = if self.settings.line_numbers { 56.0 } else { 2.0 };
+        let gutter = if numbers { 56.0 } else { 2.0 };
         (width - gutter - 22.0).max(1.0)
     }
 
     fn editor_layout(&self, ed: &editor_view::EditorViewState, right: bool) -> (editor_view::wrap::Layout, f32) {
-        let width = self.editor_content_width(right, ed.buffer.len_bytes() >= v112_features::LARGE_FILE_GUARD_BYTES);
+        let width = self.editor_content_width(right, ed.buffer.len_bytes() >= v112_features::LARGE_FILE_GUARD_BYTES, ed.show_line_numbers(self.settings.line_numbers));
         let cols = if self.settings.word_wrap { (width / self.editor_cell_width()).floor().max(1.0) as usize } else { 0 };
-        (ed.layout_for(cols, self.settings.tab_size.clamp(1,8)), width)
+        let layout = ed.layout_for(cols, ed.tab_width(self.settings.tab_size));
+        let Some(host) = self.node_ext_host.as_ref() else { return (layout, width) };
+        let Some(tab) = self.open_tabs.iter().find(|tab| matches!(&tab.kind, OpenDocumentKind::Code(editor) if std::ptr::eq(ed, editor))) else {
+            return (layout, width);
+        };
+        let icons = (self.editor_line_height_px().clamp(10., 48.) / self.editor_cell_width()).ceil() as usize;
+        (self.extension_ui.effects.layout(layout, &ed.buffer, &tab.path.to_string_lossy(), right,
+            &self.theme, icons.clamp(1, 16), &host.decorations), width)
     }
 
     pub fn ensure_editor_cursor_visible(&mut self) {
@@ -10026,6 +10374,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             else { return };
         viewport.line_height_px = height;
         viewport.viewport_height_px = height * rows as f32;
+        viewport.manual_scroll_at = None;
         layout.reveal(viewport, at, rows, width, cell, self.settings.scroll_beyond_last_line);
     }
 
@@ -10038,12 +10387,16 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.editor_advance = system.ch_advance(system.resolve_font(&font),px(self.settings.editor_font_size))
             .map(f32::from).unwrap_or(0.0);
         let right = self.split_focused_right && self.split_tab_idx.is_some();
-        let width = self.editor_content_width(right,ed.buffer.len_bytes() >= v112_features::LARGE_FILE_GUARD_BYTES);
-        let key = (idx,right,ed.buffer.version,ed.selections.first().map_or(0,|s| s.head),self.pane_rows(right),
-            if self.settings.word_wrap { self.settings.tab_size.max(1) } else { 0 },width.to_bits(),self.editor_cell_width().to_bits());
+        let width = self.editor_content_width(right,ed.buffer.len_bytes() >= v112_features::LARGE_FILE_GUARD_BYTES, ed.show_line_numbers(self.settings.line_numbers));
+        let (version, head) = ed.scroll_anchor();
+        let key = (idx,right,version,head,self.pane_rows(right),
+            ed.tab_width(self.settings.tab_size),width.to_bits(),self.editor_cell_width().to_bits());
         if self.last_editor_position != Some(key) && !self.editor_mouse_selecting {
             self.last_editor_position = Some(key);
-            self.ensure_editor_cursor_visible();
+            let viewport = if right && self.primary_tab_idx == self.split_tab_idx { &self.split_viewport } else { &ed.viewport };
+            if viewport.manual_scroll_at != Some((version, head)) {
+                self.ensure_editor_cursor_visible();
+            }
         }
     }
 
@@ -10136,6 +10489,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             return;
         }
 
+        if self.has_extension_task() {
+            self.terminal_lines.push("Stop the extension task before starting another command.".into());
+            return;
+        }
         if self.pending_debug.is_some() {
             self.terminal_lines.push("A debug task is running. Stop it before starting another command.".into());
             return;
@@ -10185,10 +10542,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     fn stream_prepared_command(&mut self, mut command: Command) {
         self.terminal_running_pid = Default::default();
         let pid_arc = self.terminal_running_pid.clone();
+        let task_cancel = self.extension_task_cancel();
         let (tx, rx) = std::sync::mpsc::sync_channel::<TerminalStreamEvent>(1024);
+        self.node_build_output = None;
         self.terminal_stream_rx = Some(rx);
         self.terminal_cmd_running = true;
-        if !self.mascot_agent_running {
+        if !self.current_run().mascot_agent_running {
             self.mascot_animator.set_state(AgentActivityState::Typing);
         }
 
@@ -10196,9 +10555,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             use std::io::{BufRead, BufReader};
             use std::process::Stdio;
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            if task_cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) { return; }
             match command.spawn() {
                 Ok(mut child) => {
-                    pid_arc.store(child.id(), std::sync::atomic::Ordering::Relaxed);
+                    pid_arc.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+                    if let Some(cancel) = task_cancel {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) || tx.send(TerminalStreamEvent::Started(child.id())).is_err() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            pid_arc.store(0, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
                     let tx_err = tx.clone();
                     let err_thread = child.stderr.take().map(|stderr| {
                         std::thread::spawn(move || {
@@ -10548,7 +10916,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn run_active_notebook_cell(&mut self, cell_idx: usize) {
         if let Some(idx) = self.active_tab_idx {
             if let Some(OpenTab {
-                kind: OpenDocumentKind::Notebook(nb),
+                kind: OpenDocumentKind::Notebook(nb, _),
                 is_dirty,
                 ..
             }) = self.open_tabs.get_mut(idx)
@@ -10562,11 +10930,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn clear_active_notebook_outputs(&mut self) {
         if let Some(idx) = self.active_tab_idx {
             if let Some(OpenTab {
-                kind: OpenDocumentKind::Notebook(nb),
-                ..
+                kind: OpenDocumentKind::Notebook(nb, _),
+                is_dirty, ..
             }) = self.open_tabs.get_mut(idx)
             {
                 nb.clear_all_outputs();
+                *is_dirty = true;
             }
         }
     }
@@ -10718,6 +11087,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn cycle_ai_model(&mut self) {
+        if self.current_run().mascot_agent_running { return; }
         let models = [
             "claude-sonnet-4-5",
             "claude-opus-4-1",
@@ -10728,18 +11098,20 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         ];
         let pos = models
             .iter()
-            .position(|m| *m == self.active_thread.model_id)
+            .position(|m| *m == self.current_thread().model_id)
             .unwrap_or(0);
-        self.active_thread.model_id = models[(pos + 1) % models.len()].to_string();
-        self.sync_active_thread_to_pool();
+        self.current_thread_mut().model_id = models[(pos + 1) % models.len()].to_string();
+        self.sync_current_thread_to_pool();
     }
 
     pub fn cycle_effort_level(&mut self) {
-        self.effort_level = match self.effort_level.as_str() {
+        self.effort_level = match self.current_thread().effort_preset.as_str() {
             "Low" => "Medium".to_string(),
             "Medium" => "High".to_string(),
             _ => "Low".to_string(),
         };
+        self.current_thread_mut().effort_preset = self.effort_level.clone();
+        self.sync_current_thread_to_pool();
     }
 
     pub fn record_fleet_event(&mut self, title: &str, detail: &str) {
@@ -10772,9 +11144,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn sync_status_from_active_tab(&mut self) {
+        self.sync_view_context();
         if let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) {
             let lang = LanguageId::from_path(&tab.path);
-            self.status.language = format!("{lang:?}");
+            self.status.language = self.vsix_runtime.document_language(&tab.path).map(str::to_owned).unwrap_or_else(|| format!("{lang:?}"));
             if let OpenDocumentKind::Code(ev) = &tab.kind {
                 let pt = ev.active_point();
                 self.status.cursor_line = pt.row + 1;
@@ -10854,7 +11227,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         } else if ext == "ipynb" {
             let raw = std::fs::read_to_string(&path).unwrap_or_default();
             if let Ok(nb) = NotebookDocument::from_json_str(&raw) {
-                OpenDocumentKind::Notebook(nb)
+                OpenDocumentKind::Notebook(nb, editor_core::disk_fingerprint(raw.as_bytes()))
             } else {
                 self.load_code_or_hex(&path)
             }
@@ -10917,10 +11290,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 if let OpenDocumentKind::Code(ed) = &tab.kind {
                     let lang_id = self
                         .vsix_runtime
-                        .language_for_ext(&ext)
+                        .language_for_path(&tab.path)
                         .unwrap_or(ext.as_str());
                     let text = ed.buffer.slice_bytes(0..ed.buffer.len_bytes());
-                    host.notify_open_document(&tab.path, lang_id, &text);
+                    host.open_document_with_options(&tab.path, lang_id, &text, self.extension_editor_defaults());
                 }
             }
         }
@@ -11087,17 +11460,30 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if idx >= self.open_tabs.len() {
             return;
         }
+        if let Some(lsp) = ide_runtime::lsp_for_path(&mut self.lsp_clients, &self.open_tabs[idx].path) {
+            if matches!(self.open_tabs[idx].kind, OpenDocumentKind::Code(_)) {
+                let path = self.open_tabs[idx].path.clone();
+                let _ = lsp.did_close(&ide_runtime::path_to_file_uri(&path));
+                self.clear_lsp_problems(None, Some(&path));
+            }
+        }
         if let Some(host) = &self.node_ext_host {
             if matches!(self.open_tabs[idx].kind, OpenDocumentKind::Code(_)) {
                 host.notify_close_document(&self.open_tabs[idx].path);
             }
         }
         if let OpenDocumentKind::ExtensionWebview { panel_id, .. } = &self.open_tabs[idx].kind {
-            if let Some(host) = &self.node_ext_host { host.close_webview(panel_id); }
-            self.webview_servers.retain(|s| s.panel_id != *panel_id);
-            #[cfg(windows)]
-            self.embedded_panels.remove(panel_id);
+            if self.dock_kind(panel_id).is_none() {
+                self.extension_ui.forget_meta(panel_id);
+                if let Some(host) = &self.node_ext_host { host.close_webview(panel_id); }
+                self.webview_servers.retain(|s| s.panel_id != *panel_id);
+                #[cfg(windows)]
+                self.embedded_panels.remove(panel_id);
+            }
         }
+        self.disk_conflicts.retain(|c| c.path != self.open_tabs[idx].path);
+        self.extension_ui.virtual_resources.remove(&self.open_tabs[idx].path);
+        self.vsix_runtime.close_document(&self.open_tabs[idx].path);
         self.open_tabs.remove(idx);
         self.active_tab_idx = match self.active_tab_idx {
             _ if self.open_tabs.is_empty() => None,
@@ -11121,23 +11507,138 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.sync_status_from_active_tab();
     }
 
+    fn queue_disk_conflict(&mut self, idx: usize, revision: Option<[u8; 32]>) {
+        let tab = &mut self.open_tabs[idx];
+        if let OpenDocumentKind::Code(ed) = &mut tab.kind {
+            ed.auto_save_since = None;
+            ed.pending_format = None;
+        }
+        if let Some(prompt) = self.disk_conflicts.iter_mut().find(|c| c.path == tab.path) {
+            prompt.revision = revision;
+        } else {
+            self.disk_conflicts.push(v113_features::DiskConflictPrompt { path: tab.path.clone(), revision });
+        }
+    }
+
+    fn refresh_workspace_files(&mut self) {
+        let _ = self.explorer.refresh();
+        for index in (0..self.open_tabs.len()).rev() {
+            self.reconcile_disk(index, false);
+        }
+        self.refresh_git_state();
+        self.refresh_tests_and_tasks();
+    }
+
+    fn reconcile_disk(&mut self, idx: usize, reload: bool) {
+        use v113_features::DiskAction;
+        let tab = &mut self.open_tabs[idx];
+        let saved = match &tab.kind {
+            OpenDocumentKind::Code(ed) if ed.buffer.read_only => return,
+            OpenDocumentKind::Code(ed) => ed.buffer.disk_fingerprint,
+            OpenDocumentKind::Notebook(_, fingerprint) => Some(*fingerprint),
+            OpenDocumentKind::Sqlite { .. } | OpenDocumentKind::CsvTable { .. }
+            | OpenDocumentKind::ImagePreview { .. } | OpenDocumentKind::FluxDoc(_)
+            | OpenDocumentKind::ZipArchive { .. } | OpenDocumentKind::HexBinary { .. } => {
+                if !tab.is_dirty && matches!(tab.path.try_exists(), Ok(false)) {
+                    self.remove_closed_tab(idx);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let bytes = match v113_features::read_disk(&tab.path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.ai_done_toast = Some((format!("Cannot read {}: {e}", tab.path.display()), std::time::Instant::now()));
+                return;
+            }
+        };
+        let revision = bytes.as_deref().map(editor_core::disk_fingerprint);
+        let action = v113_features::disk_action(saved, revision, tab.is_dirty && !(reload && bytes.is_some()));
+        if action == DiskAction::Conflict {
+            self.queue_disk_conflict(idx, revision);
+            return;
+        }
+        self.disk_conflicts.retain(|c| c.path != tab.path);
+        if action == DiskAction::Close {
+            self.remove_closed_tab(idx);
+            return;
+        }
+        if action == DiskAction::Unchanged && !reload { return; }
+        let Some(bytes) = bytes else { return };
+        match &mut tab.kind {
+            OpenDocumentKind::Code(ed) => {
+                let mut fresh = TextBuffer::from_file_bytes(ed.buffer.id, &tab.path, &bytes);
+                fresh.version = ed.buffer.version.wrapping_add(1);
+                fresh.saved_version = fresh.version;
+                fresh.read_only = ed.buffer.read_only;
+                ed.buffer = fresh;
+                ed.pending_format = None;
+                ed.auto_save_since = None;
+                for sel in &mut ed.selections {
+                    sel.head = ed.buffer.clamp_char_boundary(sel.head);
+                    sel.anchor = ed.buffer.clamp_char_boundary(sel.anchor);
+                }
+                ed.invalidate_horizontal_extent();
+                ed.pending_change_since = Some(std::time::Instant::now());
+                if let Some(host) = &self.node_ext_host {
+                    let ext = tab.path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+                    let lang = self.vsix_runtime.language_for_ext(ext).unwrap_or(ext);
+                    let snapshot = ed.buffer.rope.clone();
+                    host.queue_document_change(&tab.path, lang, move || snapshot.to_string());
+                }
+            }
+            OpenDocumentKind::Notebook(nb, fingerprint) => {
+                let Some(fresh) = std::str::from_utf8(&bytes).ok().and_then(|s| NotebookDocument::from_json_str(s).ok()) else {
+                    self.ai_done_toast = Some((format!("Cannot reload invalid notebook {}", tab.path.display()), std::time::Instant::now()));
+                    return;
+                };
+                *nb = fresh;
+                *fingerprint = editor_core::disk_fingerprint(&bytes);
+            }
+            _ => return,
+        }
+        tab.is_dirty = false;
+        if self.active_tab_idx == Some(idx) { self.sync_status_from_active_tab(); }
+    }
+
     pub fn save_active_tab(&mut self) {
         let Some(idx) = self.active_tab_idx else {
             return;
         };
-        self.save_tab_at(idx, true);
+        self.save_tab_at(idx, true, None);
     }
 
-    fn save_tab_at(&mut self, idx: usize, format: bool) {
+    fn save_tab_at(&mut self, idx: usize, format: bool, approval: Option<&v113_features::DiskConflictPrompt>) {
         let trim_ws = self.settings.trim_trailing_whitespace;
         let fmt_save = format && self.settings.format_on_save;
         let Some(tab) = self.open_tabs.get_mut(idx) else {
             return;
         };
-        if let OpenDocumentKind::Notebook(nb) = &tab.kind {
+        let saved = match &tab.kind {
+            OpenDocumentKind::Code(ed) if ed.buffer.read_only => return,
+            OpenDocumentKind::Code(ed) => ed.buffer.disk_fingerprint,
+            OpenDocumentKind::Notebook(_, fingerprint) => Some(*fingerprint),
+            _ => return,
+        };
+        // Autosave and explicit saves can run before the debounced watcher.
+        let revision = match v113_features::read_disk(&tab.path) {
+            Ok(bytes) => bytes.as_deref().map(editor_core::disk_fingerprint),
+            Err(e) => {
+                self.ai_done_toast = Some((format!("Save blocked for {}: {e}", tab.path.display()), std::time::Instant::now()));
+                return;
+            }
+        };
+        if saved != revision && !approval.is_some_and(|p| p.approves(&tab.path, revision)) {
+            self.queue_disk_conflict(idx, revision);
+            return;
+        }
+        self.disk_conflicts.retain(|c| c.path != tab.path);
+        if let OpenDocumentKind::Notebook(nb, fingerprint) = &mut tab.kind {
             let p = tab.path.clone();
             if let Ok(json_body) = nb.to_json_pretty() {
-                if std::fs::write(&p, json_body).is_ok() {
+                if std::fs::write(&p, &json_body).is_ok() {
+                    *fingerprint = editor_core::disk_fingerprint(json_body.as_bytes());
                     tab.is_dirty = false;
                     self.output_channels
                         .push("Nakroth", format!("Saved Jupyter Notebook {}", p.display()));
@@ -11179,6 +11680,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     if let Ok(o) = cmd.output() {
                         if o.status.success() {
                             if let Ok(bytes) = std::fs::read(&p) {
+                                ev.buffer.disk_fingerprint = Some(editor_core::disk_fingerprint(&bytes));
+                                ev.buffer.disk_mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
                                 let reloaded = editor_core::encoding::decode_bytes(&bytes).text;
                                 let len = ev.buffer.len_bytes();
                                 let before = ev.selections.clone();
@@ -11191,6 +11694,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                                     before,
                                     false,
                                 );
+                                ev.buffer.saved_version = ev.buffer.version;
                                 for sel in &mut ev.selections {
                                     sel.anchor = ev.buffer.clamp_char_boundary(sel.anchor);
                                     sel.head = ev.buffer.clamp_char_boundary(sel.head);
@@ -11231,7 +11735,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     if fmt_save && p.extension().and_then(|e| e.to_str()) != Some("rs") {
                         self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
                         ev.pending_format = Some((self.ext_completion_req_seq, ev.buffer.version));
-                        host.format_document(&p, self.settings.tab_size, self.ext_completion_req_seq);
+                        host.format_with_options(&p, ev.indent_width(self.settings.tab_size), ev.extension_insert_spaces.unwrap_or(self.settings.insert_spaces), self.ext_completion_req_seq);
                     }
                 }
             }
@@ -11248,7 +11752,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let (layout,_) = self.editor_layout(ed,right);
         let viewport = if right && self.primary_tab_idx == self.split_tab_idx { &self.split_viewport } else { &ed.viewport };
         let origin = self.editor_bounds[right as usize].get().map_or(0.0, |b| f32::from(b.origin.x));
-        let gutter = if self.settings.line_numbers {56.0} else {2.0};
+        let gutter = if ed.show_line_numbers(self.settings.line_numbers) {56.0} else {2.0};
         let scroll = if layout.cols==0 {viewport.scroll_offset_x} else {0.0};
         let cell = ((mouse_x - origin - gutter - 10.0 + scroll) / self.editor_cell_width()).round().max(0.0) as usize;
         layout.hit(&ed.buffer,visual,cell).column
@@ -11425,49 +11929,71 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn toggle_active_editor_line_comment(&mut self) {
-        let Some(idx) = self.active_tab_idx else {
-            return;
-        };
-        let Some(tab) = self.open_tabs.get_mut(idx) else {
-            return;
-        };
-        let ext = tab
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_string();
-        let comment_tok = self.vsix_runtime.line_comment_for_ext(&ext);
-        if let OpenDocumentKind::Code(ev) = &mut tab.kind {
-            let row = ev.active_point().row;
-            let line = ev.buffer.line_text(row);
-            let s = ev.buffer.point_to_byte(editor_core::Point { row, column: 0 });
-            let e = ev.buffer.point_to_byte(editor_core::Point { row, column: line.len() });
-            let trimmed = line.trim_start();
-            let indent = &line[..line.len() - trimmed.len()];
-            let prefix_sp = format!("{comment_tok} ");
-            let new_line = if let Some(rest) = trimmed.strip_prefix(&prefix_sp) {
-                format!("{indent}{rest}")
-            } else if let Some(rest) = trimmed.strip_prefix(&comment_tok) {
-                format!("{indent}{rest}")
+        self.toggle_editor_comment(false);
+    }
+
+    fn toggle_editor_comment(&mut self, block: bool) {
+        let Some(tab) = self.active_tab_idx.and_then(|i| self.open_tabs.get_mut(i)) else { return };
+        let OpenDocumentKind::Code(ed) = &mut tab.kind else { return };
+        if ed.buffer.read_only { return; }
+        let line_token = self.vsix_runtime.line_comment_for_path(&tab.path);
+        let block_pair = self.vsix_runtime.block_comment_for_path(&tab.path);
+        let mut spans: Vec<_> = ed.selections.iter().map(|sel| {
+            let range = sel.range();
+            let start = ed.buffer.byte_to_point(range.start).row;
+            let end = ed.buffer.byte_to_point(range.end);
+            let last = if end.column == 0 && end.row > start { end.row - 1 } else { end.row };
+            (start, last)
+        }).collect();
+        spans.sort_unstable();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (start, last) in spans {
+            if let Some((_, end)) = ranges.last_mut().filter(|(_, end)| *end >= start) {
+                *end = (*end).max(last);
+            } else { ranges.push((start, last)); }
+        }
+        let mut edits = Vec::new();
+        for (first, last) in ranges {
+            if block || line_token == "<!--" {
+                let Some((open, close)) = block_pair else { return };
+                let left = ed.buffer.line_text(first);
+                let right = ed.buffer.line_text(last);
+                let start = ed.buffer.rope.line_to_byte(first) + left.len() - left.trim_start().len();
+                let end = (ed.buffer.rope.line_to_byte(last) + right.trim_end().len()).max(start);
+                let text = ed.buffer.slice_bytes(start..end);
+                if let Some(inner) = text.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
+                    let left_padding = usize::from(inner.starts_with(' '));
+                    let right_padding = usize::from(inner.len() > left_padding && inner.ends_with(' '));
+                    edits.push(TextEdit { range: start..start + open.len() + left_padding, new_text: String::new() });
+                    edits.push(TextEdit { range: end - close.len() - right_padding..end, new_text: String::new() });
+                } else {
+                    edits.push(TextEdit { range: start..start, new_text: format!("{open} ") });
+                    edits.push(TextEdit { range: end..end, new_text: format!(" {close}") });
+                }
             } else {
-                format!("{indent}{prefix_sp}{trimmed}")
-            };
-            let before = ev.selections.clone();
-            let after = vec![Selection::caret(s + new_line.len())];
-            if ev.buffer.apply_edits(
-                vec![TextEdit {
-                    range: s..e,
-                    new_text: new_line,
-                }],
-                before,
-                after.clone(),
-                false,
-            ) {
-                ev.selections = after;
-                tab.is_dirty = true;
-                ev.schedule_save();
+                let lines: Vec<_> = (first..=last).filter_map(|row| {
+                    let line = ed.buffer.line_text(row);
+                    let text = line.trim_start();
+                    if text.is_empty() && first != last { return None; }
+                    let start = ed.buffer.rope.line_to_byte(row) + line.len() - text.len();
+                    let remove = text.strip_prefix(&line_token).map(|tail| line_token.len() + usize::from(tail.starts_with(' ')));
+                    Some((start, remove))
+                }).collect();
+                let uncomment = lines.iter().all(|(_, n)| n.is_some());
+                for (start, remove) in lines {
+                    let (length, new_text) = if uncomment { (remove.unwrap_or_default(), String::new()) }
+                        else { (0, format!("{line_token} ")) };
+                    edits.push(TextEdit { range: start..start + length, new_text });
+                }
             }
+        }
+        let Some((edits, after)) = extension_transaction(&ed.buffer, &ed.selections, edits) else { return };
+        if ed.buffer.apply_edits(edits, ed.selections.clone(), after.clone(), false) {
+            ed.selections = after;
+            tab.is_dirty = true;
+            ed.schedule_save();
+            self.notify_lsp_active_tab_changed();
+            self.sync_status_from_active_tab();
         }
     }
 
@@ -12182,7 +12708,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let (cols, rows) = self.compute_terminal_grid_size();
         let scrollback = self.settings.terminal_scrollback;
         match pty_terminal::InteractivePtySession::spawn_configured(
-            &self.terminal_env, &self.project_path,
+            &self.terminal_env,
             profile,
             &self.project_path,
             cols,
@@ -12339,7 +12865,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let (cols, rows) = self.compute_terminal_grid_size();
             let scrollback = self.settings.terminal_scrollback;
             match pty_terminal::InteractivePtySession::spawn_configured(
-                &self.terminal_env, &self.project_path,
+                &self.terminal_env,
                 &prof,
                 &self.project_path,
                 cols,
@@ -12366,7 +12892,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             let (cols, rows) = self.compute_terminal_grid_size();
             let scrollback = self.settings.terminal_scrollback;
             match pty_terminal::InteractivePtySession::spawn_configured(
-                &self.terminal_env, &self.project_path,
+                &self.terminal_env,
                 &prof,
                 &self.project_path,
                 cols,
@@ -12397,7 +12923,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let (cols, rows) = self.compute_terminal_grid_size();
         let scrollback = self.settings.terminal_scrollback;
         let spawned = pty_terminal::InteractivePtySession::spawn_configured(
-            &self.terminal_env, &self.project_path,
+            &self.terminal_env,
             profile,
             &self.project_path,
             cols,
@@ -12451,7 +12977,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             if let Some(slot) = self.terminal_tabs.get_mut(self.active_terminal_tab_idx) {
                 self.interactive_pty = slot.pty.take();
             }
-            self.ensure_primary_terminal_ready();
+            if self.docks.bottom_visible && self.docks.active_bottom_tab == BottomPanelTab::Terminal {
+                self.ensure_primary_terminal_ready();
+            }
         } else {
             let mut removed = self.terminal_tabs.remove(idx);
             if let Some(mut old) = removed.pty.take() {
@@ -12733,8 +13261,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             "LAN".into()
         };
         snap.public_url = pub_url;
-        snap.agent_busy = self.mascot_agent_running;
-        snap.prompt_queue = self.prompt_queue.iter().map(|p| p.text.clone()).collect();
+        snap.agent_busy = self.current_run().mascot_agent_running;
+        snap.prompt_queue = self.current_run().prompt_queue.iter().map(|p| p.text.clone()).collect();
         snap.context_pct = if th.meter.max_tokens > 0 {
             ((th.meter.used_tokens as f64 / th.meter.max_tokens as f64) * 100.0).clamp(0.0, 100.0) as u8
         } else {
@@ -12751,11 +13279,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 available: p.installed,
             })
             .collect();
-        snap.pending_approvals = self
+        snap.pending_approvals = self.current_run()
             .pending_permissions
             .iter()
             .map(|p| collab_relay::MobilePendingApproval {
-                id: p.request_id.clone(),
+                id: self.current_run().approval_id(&p.request_id),
                 title: p.tool_name.clone(),
                 detail: p.tool_input.chars().take(320).collect(),
             })
@@ -12782,24 +13310,24 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn respond_pending_permission(&mut self, request_id: &str, allow: bool) {
-        let pos = self
+        let pos = self.current_run()
             .pending_permissions
             .iter()
-            .position(|p| p.request_id == request_id);
+            .position(|p| self.current_run().approval_id(&p.request_id) == request_id);
         let Some(idx) = pos else {
             return;
         };
-        let prompt = self.pending_permissions[idx].clone();
+        let prompt = self.current_run().pending_permissions[idx].clone();
         let send_res = match &prompt.protocol {
             persistent_agent::PermissionProtocol::ClaudeControl => {
-                if let Some(w) = &mut self.persistent_claude_worker {
+                if let Some(w) = &mut self.current_run_mut().persistent_claude_worker {
                     w.respond_permission(&prompt.request_id, allow)
                 } else {
                     Err(anyhow::anyhow!("Claude worker is not running"))
                 }
             }
             persistent_agent::PermissionProtocol::AgyAcpJsonRpc => {
-                if let Some(w) = &mut self.persistent_agy_worker {
+                if let Some(w) = &mut self.current_run_mut().persistent_agy_worker {
                     w.respond_permission(&prompt.request_id, allow)
                 } else {
                     Err(anyhow::anyhow!("Antigravity worker is not running"))
@@ -12808,7 +13336,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             persistent_agent::PermissionProtocol::AcpJsonRpc
             | persistent_agent::PermissionProtocol::OmpConfirm
             | persistent_agent::PermissionProtocol::OmpSelect { .. } => {
-                if let Some(w) = &mut self.persistent_protocol_worker {
+                if let Some(w) = &mut self.current_run_mut().persistent_protocol_worker {
                     w.respond_permission(&prompt.request_id, allow, &prompt.protocol)
                 } else {
                     Err(anyhow::anyhow!("Protocol worker is not running"))
@@ -12817,7 +13345,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         match send_res {
             Ok(()) => {
-                self.pending_permissions.remove(idx);
+                self.current_run_mut().pending_permissions.remove(idx);
             }
             Err(err) => {
                 let msg = format!(
@@ -12828,15 +13356,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 self.settings_status_toast = msg;
                 let worker_missing = match &prompt.protocol {
                     persistent_agent::PermissionProtocol::ClaudeControl => {
-                        self.persistent_claude_worker.is_none()
+                        self.current_run().persistent_claude_worker.is_none()
                     }
                     persistent_agent::PermissionProtocol::AgyAcpJsonRpc => {
-                        self.persistent_agy_worker.is_none()
+                        self.current_run().persistent_agy_worker.is_none()
                     }
-                    _ => self.persistent_protocol_worker.is_none(),
+                    _ => self.current_run().persistent_protocol_worker.is_none(),
                 };
                 if worker_missing {
-                    self.pending_permissions.remove(idx);
+                    self.current_run_mut().pending_permissions.remove(idx);
                 }
             }
         }
@@ -12950,7 +13478,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.ensure_document_host(&path);
         if let Some(host) = &self.node_ext_host {
             let ext = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_ascii_lowercase();
-            let lang = self.vsix_runtime.language_for_ext(&ext).unwrap_or(&ext);
+            let lang = self.vsix_runtime.language_for_path(&path).unwrap_or(&ext);
             self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
             let id = format!("{kind}-{}", self.ext_completion_req_seq);
             let text = self.active_editor_text();
@@ -12977,6 +13505,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn clear_editor_completions(&mut self) {
         self.provider_requests.clear();
+        for client in self.lsp_clients.values_mut() { client.retain_current_requests(None); }
         self.editor_hover_pending = None;
         self.completion_request = None;
         self.lsp_popup_completions.clear();
@@ -12998,7 +13527,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     fn apply_saved_format(&mut self, request: u64, edits: &[vsix_ext::node_host::HostTextEdit]) {
         let Some(first) = edits.first() else { return };
-        if edits.iter().any(|e| e.path != first.path) || self.disk_conflict_prompt.is_some() { return; }
+        if edits.iter().any(|e| e.path != first.path) || !self.disk_conflicts.is_empty() || self.pending_delete.is_some() { return; }
         let path = Path::new(&first.path);
         let Some(index) = self.open_tabs.iter().position(|tab| tab.path == path) else { return };
         let tab = &mut self.open_tabs[index];
@@ -13007,7 +13536,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let Some(saved) = ed.buffer.disk_mtime else { return };
         if std::fs::metadata(path).and_then(|m| m.modified()).ok() != Some(saved) { return; }
         if self.apply_extension_edits(edits) {
-            self.save_tab_at(index, false);
+            self.save_tab_at(index, false, None);
         }
     }
 
@@ -13078,9 +13607,22 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn trigger_lsp_hover_at_pos(&mut self, row: usize, col: usize) {
         let Some((row, col)) = self.request_editor_provider("hov", Some((row, col))) else { return };
+        let note=self.node_ext_host.as_ref().zip(self.active_open_path()).and_then(|(host,path)| {
+            let path=path.to_string_lossy();
+            let found=host.decorations.visible(&path,row..row+1).find_map(|(style,d)| {
+                let hit=style["isWholeLine"]==true || (d.start <= (row,col) && ((row,col)<d.end || d.start==d.end && (row,col)==d.end));
+                if hit {d.options["hoverMessage"].as_str().map(str::to_owned)} else {None}
+            });
+            found
+        });
+        if let Some(note)=note {
+            self.provider_requests.remove("hov");
+            self.lsp_hover_tooltip=Some(note);
+            return;
+        }
         if let Some(path) = self.active_open_path().cloned() {
-            if let Some(lsp) = self.lsp_client.as_mut() {
-                let _ = lsp.request_hover(&ide_runtime::path_to_file_uri(&path), row as u32, col as u32);
+            if let Some(lsp) = ide_runtime::lsp_for_path(&mut self.lsp_clients, &path) {
+                let _ = lsp.request_mouse_hover(&ide_runtime::path_to_file_uri(&path), row as u32, col as u32);
             }
         }
     }
@@ -13391,6 +13933,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         self.ensure_document_host(&tab_path);
+        if explicit_invoke { self.ensure_lsp_started_for_path(&tab_path); }
 
         let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.active_tab_idx.and_then(|i| self.open_tabs.get(i)) else { return };
         let head = ed.selections.first().map_or(0, |s| s.head);
@@ -13399,7 +13942,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         if let Some(host) = &self.node_ext_host {
             let lang_id = self
                 .vsix_runtime
-                .language_for_ext(&ext)
+                .language_for_path(&tab_path)
                 .unwrap_or(ext.as_str());
             self.ext_completion_req_seq = self.ext_completion_req_seq.wrapping_add(1);
             self.completion_request = Some((self.ext_completion_req_seq, version));
@@ -13412,8 +13955,8 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         }
 
         // 2. Async query to native LSP server if running
-        if let Some(lsp) = &mut self.lsp_client {
-            let uri = format!("file:///{}", tab_path.to_string_lossy().replace('\\', "/"));
+        if let Some(lsp) = ide_runtime::lsp_for_path(&mut self.lsp_clients, &tab_path) {
+            let uri = ide_runtime::path_to_file_uri(&tab_path);
             let _ = lsp.request_completion(&uri, pt.row as u32, character as u32);
         }
 
@@ -13425,7 +13968,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         // 3a. VSIX Snippets matching extension
         let mapped_lang = self
             .vsix_runtime
-            .language_for_ext(&ext)
+            .language_for_path(&tab_path)
             .unwrap_or(ext.as_str())
             .to_ascii_lowercase();
         for (snip_lang, entries) in &self.vsix_runtime.snippets_by_lang {
@@ -13572,7 +14115,12 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 } else { ae.new_text.clone() };
                 edits.push(TextEdit { range: start..end, new_text });
             }
-            if !inserted { edits.push(TextEdit { range: head..head, new_text: insert_text.to_string() }); }
+            if !inserted {
+                let start = if item.source == "lsp" {
+                    head - before.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').map(char::len_utf8).sum::<usize>()
+                } else { head };
+                edits.push(TextEdit { range: start..head, new_text: insert_text.to_string() });
+            }
             let Some((edits, after)) = extension_transaction(&ed.buffer, &[Selection::caret(head)], edits) else { return };
             if ed.buffer.apply_edits(edits, prev_sel, after.clone(), false) {
                 ed.selections = after;
@@ -13591,10 +14139,10 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             .sum::<usize>();
         let start_b = head.saturating_sub(prefix_len);
         let template = if item.source == "vsix" {
-            self.vsix_runtime.snippet_template(path.extension().and_then(|s|s.to_str()).unwrap_or_default(), &item.label)
+            self.vsix_runtime.snippet_template_for_path(path, &item.label)
         } else { None };
         let (insert_text,selection)=if let Some(template)=template {
-            expand_editor_snippet(template,path,start_b,before,self.settings.tab_size,self.settings.insert_spaces)
+            expand_editor_snippet(template,path,start_b,before,ed.indent_width(self.settings.tab_size),ed.extension_insert_spaces.unwrap_or(self.settings.insert_spaces))
         } else { (insert_text.to_owned(),Selection::caret(start_b + insert_text.len())) };
         let after = vec![selection];
         if ed.buffer.apply_edits(
@@ -13615,16 +14163,21 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn trigger_lsp_goto_definition(&mut self) {
         let Some((row, column)) = self.request_editor_provider("def", None) else { return };
+        if let Some(path) = self.active_open_path().cloned() { self.ensure_lsp_started_for_path(&path); }
+        let Some(tab) = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)) else { return };
+        if let Some(lsp) = ide_runtime::lsp_for_path(&mut self.lsp_clients, &tab.path) {
+            let uri = ide_runtime::path_to_file_uri(&tab.path);
+            if lsp.request_definition(&uri, row as u32, column as u32).is_ok() { return; }
+        }
+        self.goto_local_definition();
+    }
+
+    fn goto_local_definition(&mut self) {
         let Some(tab) = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)) else { return };
         let OpenDocumentKind::Code(ed) = &tab.kind else { return };
         let pt = ed.active_point();
         let line = ed.buffer.line_text(pt.row);
         let sym = symbol_at_byte(&line, pt.column);
-        if let Some(lsp) = &mut self.lsp_client {
-            let uri = ide_runtime::path_to_file_uri(&tab.path);
-            let _ = lsp.request_definition(&uri, row as u32, column as u32);
-            let _ = lsp.request_hover(&uri, row as u32, column as u32);
-        }
         if sym.len() >= 2 {
             let total = ed.buffer.len_lines();
             for r in 0..total {
@@ -13876,11 +14429,48 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     pub fn scroll_editor_horizontal(&mut self, tab_idx: usize, delta: f32, viewport_width: f32) {
         let char_width = self.editor_cell_width();
+        let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.open_tabs.get(tab_idx) else { return; };
+        let width = self.editor_layout(ed, false).0.projected_width;
         if let Some(OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.open_tabs.get_mut(tab_idx) {
             let max = editor_view::ViewportMetrics::max_horizontal_scroll(
-                ed.longest_with_tabs(self.settings.tab_size.clamp(1,8)), char_width, viewport_width);
+                ed.longest_with_tabs(ed.tab_width(self.settings.tab_size)).max(width), char_width, viewport_width);
             ed.viewport.scroll_offset_x = if self.settings.word_wrap { 0.0 } else { (ed.viewport.scroll_offset_x + delta).clamp(0.0,max) };
         }
+    }
+
+    fn reveal_extension_range(&mut self, path: &Path, [row, col, end_row, end_col]: [usize; 4], mode: u8) {
+        let Some(index) = self.open_tabs.iter().position(|tab| tab.path == path) else { return };
+        let OpenDocumentKind::Code(ed) = &self.open_tabs[index].kind else { return };
+        let right = self.split_tab_idx == Some(index) && (self.primary_tab_idx != Some(index) || self.split_focused_right);
+        let Some(start) = extension_byte(&ed.buffer, row, col) else { return };
+        let Some(end) = extension_byte(&ed.buffer, end_row, end_col) else { return };
+        if end < start { return; }
+        let (layout, width) = self.editor_layout(ed, right);
+        let first = layout.position(&ed.buffer, ed.buffer.byte_to_point(start));
+        let last = layout.position(&ed.buffer, ed.buffer.byte_to_point(end));
+        let anchor = ed.scroll_anchor();
+        let rows = self.pane_rows(right).max(1);
+        let height = self.editor_line_height_px();
+        let cell = self.editor_cell_width();
+        let beyond = self.settings.scroll_beyond_last_line;
+        let viewport = if right && self.primary_tab_idx == self.split_tab_idx { &mut self.split_viewport }
+            else if let OpenDocumentKind::Code(ed) = &mut self.open_tabs[index].kind { &mut ed.viewport }
+            else { return };
+        let top = (viewport.scroll_offset_y / height).floor() as usize;
+        let outside = first.0 < top || last.0 >= top.saturating_add(rows);
+        if mode == 2 && !outside { return; }
+        viewport.line_height_px = height;
+        viewport.viewport_height_px = rows as f32 * height;
+        layout.reveal(viewport, first, rows, width, cell, beyond);
+        let target = match mode {
+            1 | 2 => first.0.saturating_sub(rows.saturating_sub(last.0 - first.0 + 1) / 2),
+            3 => first.0,
+            _ if !outside => top,
+            _ if first.0 < top || last.0 - first.0 >= rows => first.0,
+            _ => (last.0 + 1).saturating_sub(rows),
+        };
+        let max = editor_view::ViewportMetrics::last_top_row(layout.total, rows, beyond);
+        viewport.scroll_manually(target.min(max) as f32 * height, anchor);
     }
 
     pub fn scroll_editor_to_row(&mut self, row: usize) {
@@ -14004,6 +14594,7 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
     pub fn send_ai_prompt(&mut self, cx: &mut Context<Self>) {
+        let submitted_at = std::time::Instant::now();
         let in_chat = self.is_chat_pool_active();
         let text = self.current_thread().draft_input.trim().to_string();
         let attached_now = self.current_thread().attachments.clone();
@@ -14026,8 +14617,14 @@ fn encode_base64(bytes: &[u8]) -> String {
             cx.notify();
             return;
         }
-        if self.mascot_agent_running && !text.starts_with('/') {
-            self.prompt_queue.push(QueuedPrompt {
+        if text == "/stop" {
+            self.current_thread_mut().draft_input.clear();
+            self.stop_active_ai_turn();
+            cx.notify();
+            return;
+        }
+        if (self.current_run().mascot_agent_running || !self.current_run().pending_permissions.is_empty()) && text != "/clear" {
+            self.enqueue_prompt(QueuedPrompt {
                 text,
                 automatic: false,
                 attachments: attached_now,
@@ -14041,7 +14638,7 @@ fn encode_base64(bytes: &[u8]) -> String {
             self.v114.touch_caret();
             self.settings_status_toast = format!(
                 "Prompt queued (#{} — select Run Now to send)",
-                self.prompt_queue.len()
+                self.current_run().prompt_queue.len()
             );
             return;
         }
@@ -14102,7 +14699,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                     if !finish_shell_block(&mut thread.blocks, &message_id, output) { return; }
                     if active {
                         ws.sync_target_thread_to_pool(in_chat, &tid);
-                        if ok && !ws.mascot_agent_running && ws.is_chat_pool_active() == in_chat {
+                        if ok && !ws.current_run().mascot_agent_running && ws.is_chat_pool_active() == in_chat {
                             ws.start_mascot_celebrate();
                         }
                     } else { thread.mark_unread(); }
@@ -14112,29 +14709,41 @@ fn encode_base64(bytes: &[u8]) -> String {
             return;
         }
 
-        let term_tail = self
-            .terminal_lines
-            .iter()
-            .rev()
-            .take(30)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let problems_txt = self
-            .problems
-            .iter()
-            .take(20)
-            .map(|p| format!("{}:{}: {:?} {}", p.file.display(), p.line, p.severity, p.message))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let git_diff_txt = self
-            .git_changes
-            .iter()
-            .take(25)
-            .map(|g| format!("{:?}/{:?} {}", g.staged, g.working, g.path))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let term_tail = if text.contains("@terminal") {
+            self
+                .terminal_lines
+                .iter()
+                .rev()
+                .take(30)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+        let problems_txt = if text.contains("@problems") {
+            self
+                .problems
+                .iter()
+                .take(20)
+                .map(|p| format!("{}:{}: {:?} {}", p.file.display(), p.line, p.severity, p.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+        let git_diff_txt = if text.contains("@git") {
+            self
+                .git_changes
+                .iter()
+                .take(25)
+                .map(|g| format!("{:?}/{:?} {}", g.staged, g.working, g.path))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
         let mut effective_user_text = v113_features::expand_smart_context_mentions(
             &text,
             &term_tail,
@@ -14238,6 +14847,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                     return;
                 }
                 slash_commands::SlashCommandOutcome::ClearThread => {
+                    self.current_run_mut().reset_workers();
                     let th = self.current_thread_mut();
                     th.blocks.clear();
                     th.attachments.clear();
@@ -14245,21 +14855,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                     th.external_session_id = None;
                     th.external_session_provider = None;
                     th.meter.used_tokens = 0;
-                    if let Some(mut w) = self.persistent_claude_worker.take() {
-                        w.kill();
-                        self.persistent_claude_meta = None;
-                    }
-                    if let Some(mut w) = self.persistent_agy_worker.take() {
-                        w.kill();
-                        self.persistent_agy_meta = None;
-                    }
-                    if let Some(mut w) = self.persistent_protocol_worker.take() {
-                        w.kill_active_turn();
-                        self.persistent_protocol_meta = None;
-                    }
-                    self.ai_active_tool_hint.clear();
                     self.sync_current_thread_to_pool();
-                    self.mascot_agent_running = false;
                     self.mascot_animator.set_state(AgentActivityState::Idle);
                     self.persist_session_snapshot(None);
                     return;
@@ -14312,7 +14908,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                 slash_commands::SlashCommandOutcome::SwitchModel(new_model) => {
                     let clean_m = new_model.trim().to_string();
                     self.select_synced_model(&clean_m);
-                    let live_switched = self
+                    let live_switched = self.current_run_mut()
                         .persistent_protocol_worker
                         .as_mut()
                         .map(|w| w.set_model_live(&clean_m))
@@ -14345,7 +14941,7 @@ fn encode_base64(bytes: &[u8]) -> String {
                     };
                     self.effort_level = norm.to_string();
                     self.current_thread_mut().effort_preset = norm.to_string();
-                    let live_switched = self
+                    let live_switched = self.current_run_mut()
                         .persistent_protocol_worker
                         .as_mut()
                         .map(|w| w.set_thinking_level_live(norm))
@@ -14389,15 +14985,7 @@ fn encode_base64(bytes: &[u8]) -> String {
 
         if text == "/clear" {
             self.stop_active_ai_turn();
-            // Drop persistent workers so the next prompt starts a 100% fresh session (just like New Chat)
-            if let Some(mut w) = self.persistent_claude_worker.take() {
-                w.kill();
-                self.persistent_claude_meta = None;
-            }
-            self.persistent_agy_worker = None;
-            self.persistent_agy_meta = None;
-            self.persistent_protocol_worker = None;
-            self.persistent_protocol_meta = None;
+            self.current_run_mut().reset_workers();
             let th = self.current_thread_mut();
             th.blocks.clear();
             th.title = "New chat".to_string();
@@ -14407,7 +14995,7 @@ fn encode_base64(bytes: &[u8]) -> String {
             th.meter.used_tokens = 0;
             self.transcript_scroll = 0;
             self.sync_current_thread_to_pool();
-            self.mascot_agent_running = false;
+            self.current_run_mut().mascot_agent_running = false;
             self.mascot_animator.set_state(AgentActivityState::Idle);
             return;
         }
@@ -14434,7 +15022,10 @@ fn encode_base64(bytes: &[u8]) -> String {
             let cmd_s = cmd.trim().to_string();
             let call_id = format!("call-{}", self.current_thread().blocks.len());
             let cwd = self.project_path.clone();
-            self.mascot_agent_running = true;
+            let root = cwd.clone();
+            let target = self.current_thread().id.clone();
+            self.current_run_mut().begin_turn();
+            let command_turn = self.current_run().ai_cancel_flag.clone();
             let start_ev = AcpStreamEvent::ToolCallStarted {
                 call_id: call_id.clone(),
                 tool_name: "terminal_run".to_string(),
@@ -14479,14 +15070,15 @@ fn encode_base64(bytes: &[u8]) -> String {
                         full_output: output,
                         diff_hunks: None,
                     };
-                    if in_chat {
-                        ws.active_chat_thread.apply_event(done_ev, &mut ws.mascot_animator);
-                    } else {
-                        ws.active_thread.apply_event(done_ev, &mut ws.mascot_animator);
+                    let key = RunKey::new(&root, in_chat, &target);
+                    let Some(run) = ws.agent_runs.get_mut(&key).filter(|r| r.owns(&command_turn)) else { return };
+                    run.finish_turn();
+                    ws.route_stream_event(&root, in_chat, &target, done_ev);
+                    if in_chat || root == ws.project_path { ws.sync_target_thread_to_pool(in_chat, &target); }
+                    if ws.worker_visible(&root, in_chat, &target) {
+                        ws.start_mascot_celebrate();
+                        ws.play_mascot_chime(ChimeEvent::TurnDone);
                     }
-                    ws.sync_current_thread_to_pool();
-                    ws.start_mascot_celebrate();
-                    ws.play_mascot_chime(ChimeEvent::TurnDone);
                     cx.notify();
                 });
             })
@@ -14697,7 +15289,21 @@ fn encode_base64(bytes: &[u8]) -> String {
             }
         }
 
-        injected_blocks.insert(0, agent_skills::todos::instructions(std::path::Path::new(&self.project_path)));
+        let native_byok_agent = matches!(
+            cur_provider,
+            AgentProviderKind::NativeAnthropic
+                | AgentProviderKind::NativeOpenAi
+                | AgentProviderKind::NativeGemini
+                | AgentProviderKind::NativeDeepSeek
+                | AgentProviderKind::NativeOllamaLocal
+                | AgentProviderKind::NativeCustomOpenAiCompatible { .. }
+        );
+        let todo_instructions = if native_byok_agent {
+            agent_skills::todos::instructions(std::path::Path::new(&self.project_path))
+        } else {
+            agent_skills::todos::instructions_for_cli(std::path::Path::new(&self.project_path))
+        };
+        injected_blocks.insert(0, todo_instructions);
         if let Some(cu_prefix) = computer_use::build_agent_computer_use_prompt_prefix() {
             injected_blocks.insert(0, cu_prefix);
         }
@@ -14771,7 +15377,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     self.current_thread().policy,
                 );
                 let resume_sid = self.current_thread().resume_session_id_for_current_provider();
-                let effort_now = self.effort_level.clone();
+                let effort_now = self.current_thread().effort_preset.clone();
                 // dsh-TUI is a full-screen alternate-screen TUI, not a stream-json CLI: run it
                 // interactively inside the embedded PTY and forward the kernel chosen in the
                 // model/backend picker (`backend:dsh|claude|codex`) or the effort chip.
@@ -14831,11 +15437,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 };
 
                 self.current_thread_mut().mark_working();
-                self.mascot_agent_running = true;
-                self.ai_turn_started_at = Some(std::time::Instant::now());
-                self.ai_active_tool_hint.clear();
-                self.ai_cancel_flag = Default::default();
-                self.ai_cancel_pid = Default::default();
+                self.current_run_mut().begin_turn_at(submitted_at);
                 self.mascot_animator.set_state(AgentActivityState::Thinking);
                 self.sync_current_thread_to_pool();
 
@@ -14860,35 +15462,37 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         perm_cli_val.clone(),
                         disable_claudeai_connectors,
                     );
-                    let reuse_ok = self.persistent_claude_meta.as_ref() == Some(&meta_key)
-                        && self
+                    let reuse_ok = self.current_run().persistent_claude_meta.as_ref() == Some(&meta_key)
+                        && self.current_run()
                             .persistent_claude_worker
                             .as_ref()
                             .map(|w| w.is_alive())
                             .unwrap_or(false);
                     if reuse_ok {
-                        self.ai_active_tool_hint = "Thinking...".into();
-                        if let Some(worker) = &mut self.persistent_claude_worker {
-                            self.persistent_claude_in_chat = in_chat;
-                            self.persistent_claude_target_thread = cur_thread_id.clone();
-                        self.persistent_claude_root.clone_from(&self.project_path);
-                            self.active_worker_slot = 1;
-                            self.ai_cancel_pid
+                        self.current_run_mut().ai_active_tool_hint = "Thinking...".into();
+                        let key = self.run_key();
+                        let run = self.agent_runs.entry(key).or_default();
+                        if let Some(worker) = &mut run.persistent_claude_worker {
+                            run.persistent_claude_in_chat = in_chat;
+                            run.persistent_claude_target_thread = cur_thread_id.clone();
+                        run.persistent_claude_root.clone_from(&self.project_path);
+                            run.active_worker_slot = 1;
+                            run.ai_cancel_pid
                                 .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
                             if worker.send_user_message(&prompt_text).is_ok() {
                                 return;
                             }
                         }
                     } else {
-                        self.ai_active_tool_hint = "Booting Claude Code...".into();
-                        if let Some(mut old) = self.persistent_claude_worker.take() {
+                        self.current_run_mut().ai_active_tool_hint = "Booting Claude Code...".into();
+                        if let Some(mut old) = self.current_run_mut().persistent_claude_worker.take() {
                             old.kill();
                         }
-                        self.persistent_claude_meta = None;
-                        self.persistent_claude_in_chat = in_chat;
-                        self.persistent_claude_target_thread = cur_thread_id.clone();
-                        self.persistent_claude_root.clone_from(&self.project_path);
-                        self.active_worker_slot = 1;
+                        self.current_run_mut().persistent_claude_meta = None;
+                        self.current_run_mut().persistent_claude_in_chat = in_chat;
+                        self.current_run_mut().persistent_claude_target_thread = cur_thread_id.clone();
+                        self.current_run_mut().persistent_claude_root = self.project_path.clone();
+                        self.current_run_mut().active_worker_slot = 1;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
                         let cwd_bg = cwd.clone();
@@ -14901,7 +15505,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let tid_bg = cur_thread_id.clone();
                         let worker_origin = self.project_path.clone();
                         let disabled_mcp_bg = self.settings.disabled_mcp_servers.clone();
-                        let turn = self.ai_cancel_flag.clone();
+                        let turn = self.current_run().ai_cancel_flag.clone();
                         cx.spawn(async move |this, cx| {
                             let cancelled = turn.clone();
                             let spawn_res = bg
@@ -14927,38 +15531,36 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 })
                                 .await;
                             let _ = this.update(cx, |ws, cx| {
-                                if turn.load(std::sync::atomic::Ordering::SeqCst) || !std::sync::Arc::ptr_eq(&turn, &ws.ai_cancel_flag) {
-                                    if let Ok(mut w) = spawn_res {
-                                        w.kill();
-                                    }
-                                    return;
-                                }
+                                let key = RunKey::new(&worker_origin, in_chat, &tid_bg);
+                                let Some(run) = ws.agent_runs.get_mut(&key).filter(|r| r.owns(&turn)) else { return };
                                 match spawn_res {
                                     Ok(worker) => {
-                                        ws.ai_cancel_pid.store(
+                                        run.ai_cancel_pid.store(
                                             worker.pid(),
                                             std::sync::atomic::Ordering::SeqCst,
                                         );
-                                        ws.persistent_claude_worker = Some(worker);
-                                        ws.persistent_claude_meta = Some(meta_key);
-                                        ws.persistent_claude_in_chat = in_chat;
-                                        ws.persistent_claude_target_thread = tid_bg;
-                                        ws.active_worker_slot = 1;
-                                        ws.ai_active_tool_hint = "Thinking...".into();
+                                        run.persistent_claude_worker = Some(worker);
+                                        run.persistent_claude_meta = Some(meta_key);
+                                        run.persistent_claude_in_chat = in_chat;
+                                        run.persistent_claude_target_thread = tid_bg;
+                                        run.active_worker_slot = 1;
+                                        run.ai_active_tool_hint = "Thinking...".into();
                                     }
                                     Err(err) => {
-                                        ws.mascot_agent_running = false;
-                                        ws.active_worker_slot = 0;
-                                        ws.ai_turn_started_at = None;
-                                        ws.ai_active_tool_hint.clear();
+                                        run.finish_turn();
                                         ws.route_stream_event(&worker_origin,
                                             in_chat,
                                             &tid_bg,
                                             AcpStreamEvent::Error {
                                                 code: "claude_spawn_error".into(),
-                                                message: format!("Claude Code boot failed: {err}"),
+                                                message: format!("Claude Code boot failed: {err:#}"),
                                             },
                                         );
+                                        if in_chat || ws.project_path == worker_origin {
+                                            ws.sync_target_thread_to_pool(in_chat, &tid_bg);
+                                        }
+                                        let visible = ws.worker_visible(&worker_origin, in_chat, &tid_bg);
+                                        ws.notify_stream_result(visible, &worker_origin, true, &tid_bg, "Agent failed to start. See the conversation for details.");
                                     }
                                 }
                                 cx.notify();
@@ -14985,15 +15587,15 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         cur_thread_id.clone(),
                         resume_sid_key.clone(),
                     );
-                    let mut reuse_ok = self.persistent_agy_meta.as_ref() == Some(&meta_key)
-                        && self
+                    let mut reuse_ok = self.current_run().persistent_agy_meta.as_ref() == Some(&meta_key)
+                        && self.current_run()
                             .persistent_agy_worker
                             .as_ref()
                             .map(|w| w.is_alive())
                             .unwrap_or(false);
                     if !reuse_ok {
                         // Zero-reboot live model switch ONLY when cwd, perm, thread, and resume_sid all match
-                        let same_env = self
+                        let same_env = self.current_run()
                             .persistent_agy_meta
                             .as_ref()
                             .map(|m| {
@@ -15005,38 +15607,40 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             .unwrap_or(false);
                         if same_env {
                             if let (Some(worker), Some(m_raw)) =
-                                (self.persistent_agy_worker.as_mut(), raw_model.as_deref())
+                                (self.current_run_mut().persistent_agy_worker.as_mut(), raw_model.as_deref())
                             {
                                 if worker.set_model_live(m_raw, &effort_now) {
-                                    self.persistent_agy_meta = Some(meta_key.clone());
+                                    self.current_run_mut().persistent_agy_meta = Some(meta_key.clone());
                                     reuse_ok = true;
                                 }
                             }
                         }
                     }
                     if reuse_ok {
-                        self.ai_active_tool_hint = "Thinking...".into();
-                        if let Some(worker) = &mut self.persistent_agy_worker {
-                            self.persistent_agy_in_chat = in_chat;
-                            self.persistent_agy_target_thread = cur_thread_id.clone();
-                        self.persistent_agy_root.clone_from(&self.project_path);
-                            self.active_worker_slot = 2;
-                            self.ai_cancel_pid
+                        self.current_run_mut().ai_active_tool_hint = "Thinking...".into();
+                        let key = self.run_key();
+                        let run = self.agent_runs.entry(key).or_default();
+                        if let Some(worker) = &mut run.persistent_agy_worker {
+                            run.persistent_agy_in_chat = in_chat;
+                            run.persistent_agy_target_thread = cur_thread_id.clone();
+                        run.persistent_agy_root.clone_from(&self.project_path);
+                            run.active_worker_slot = 2;
+                            run.ai_cancel_pid
                                 .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
                             if worker.send_user_message(&prompt_text).is_ok() {
                                 return;
                             }
                         }
                     } else {
-                        self.ai_active_tool_hint = "Booting Antigravity ACP...".into();
-                        if let Some(mut old) = self.persistent_agy_worker.take() {
+                        self.current_run_mut().ai_active_tool_hint = "Booting Antigravity ACP...".into();
+                        if let Some(mut old) = self.current_run_mut().persistent_agy_worker.take() {
                             old.kill();
                         }
-                        self.persistent_agy_meta = None;
-                        self.persistent_agy_in_chat = in_chat;
-                        self.persistent_agy_target_thread = cur_thread_id.clone();
-                        self.persistent_agy_root.clone_from(&self.project_path);
-                        self.active_worker_slot = 2;
+                        self.current_run_mut().persistent_agy_meta = None;
+                        self.current_run_mut().persistent_agy_in_chat = in_chat;
+                        self.current_run_mut().persistent_agy_target_thread = cur_thread_id.clone();
+                        self.current_run_mut().persistent_agy_root = self.project_path.clone();
+                        self.current_run_mut().active_worker_slot = 2;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
                         let cwd_bg = cwd.clone();
@@ -15047,7 +15651,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let prompt_bg = prompt_text.clone();
                         let tid_bg = cur_thread_id.clone();
                         let worker_origin = self.project_path.clone();
-                        let turn = self.ai_cancel_flag.clone();
+                        let turn = self.current_run().ai_cancel_flag.clone();
                         cx.spawn(async move |this, cx| {
                             let cancelled = turn.clone();
                             let spawn_res = bg
@@ -15067,40 +15671,36 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 })
                                 .await;
                             let _ = this.update(cx, |ws, cx| {
-                                if turn.load(std::sync::atomic::Ordering::SeqCst) || !std::sync::Arc::ptr_eq(&turn, &ws.ai_cancel_flag) {
-                                    if let Ok(mut w) = spawn_res {
-                                        w.kill();
-                                    }
-                                    return;
-                                }
+                                let key = RunKey::new(&worker_origin, in_chat, &tid_bg);
+                                let Some(run) = ws.agent_runs.get_mut(&key).filter(|r| r.owns(&turn)) else { return };
                                 match spawn_res {
                                     Ok(worker) => {
-                                        ws.ai_cancel_pid.store(
+                                        run.ai_cancel_pid.store(
                                             worker.pid(),
                                             std::sync::atomic::Ordering::SeqCst,
                                         );
-                                        ws.persistent_agy_worker = Some(worker);
-                                        ws.persistent_agy_meta = Some(meta_key);
-                                        ws.persistent_agy_in_chat = in_chat;
-                                        ws.persistent_agy_target_thread = tid_bg;
-                                        ws.active_worker_slot = 2;
-                                        ws.ai_active_tool_hint = "Thinking...".into();
+                                        run.persistent_agy_worker = Some(worker);
+                                        run.persistent_agy_meta = Some(meta_key);
+                                        run.persistent_agy_in_chat = in_chat;
+                                        run.persistent_agy_target_thread = tid_bg;
+                                        run.active_worker_slot = 2;
+                                        run.ai_active_tool_hint = "Thinking...".into();
                                     }
                                     Err(err) => {
-                                        ws.mascot_agent_running = false;
-                                        ws.active_worker_slot = 0;
-                                        ws.ai_turn_started_at = None;
-                                        ws.ai_active_tool_hint.clear();
+                                        run.finish_turn();
                                         ws.route_stream_event(&worker_origin,
                                             in_chat,
                                             &tid_bg,
                                             AcpStreamEvent::Error {
                                                 code: "agy_spawn_error".into(),
-                                                message: format!("Antigravity boot failed: {err}"),
+                                                message: format!("Antigravity boot failed: {err:#}"),
                                             },
                                         );
-                                        ws.sync_target_thread_to_pool(in_chat, &tid_bg);
-                                        ws.mascot_animator.set_state(AgentActivityState::ErrorWarning);
+                                        if in_chat || ws.project_path == worker_origin {
+                                            ws.sync_target_thread_to_pool(in_chat, &tid_bg);
+                                        }
+                                        let visible = ws.worker_visible(&worker_origin, in_chat, &tid_bg);
+                                        ws.notify_stream_result(visible, &worker_origin, true, &tid_bg, "Agent failed to start. See the conversation for details.");
                                     }
                                 }
                                 cx.notify();
@@ -15125,8 +15725,10 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         effort_now.clone(),
                         autopilot,
                     );
-                    let mut reuse_ok = self.persistent_protocol_meta.as_ref() == Some(&meta_key)
-                        && self.persistent_protocol_worker.is_some();
+                    // Codex exec starts a process even on resume. Keep that spawn off the UI thread.
+                    let mut reuse_ok = protocol != persistent_agent::PersistentCliProtocol::CodexAppServer
+                        && self.current_run().persistent_protocol_meta.as_ref() == Some(&meta_key)
+                        && self.current_run().persistent_protocol_worker.as_ref().is_some_and(|w| w.is_alive());
                     if !reuse_ok
                         && matches!(
                             protocol,
@@ -15134,7 +15736,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 | persistent_agent::PersistentCliProtocol::OpenCodeSession
                         )
                     {
-                        let same_env = self
+                        let same_env = self.current_run()
                             .persistent_protocol_meta
                             .as_ref()
                             .map(|m| {
@@ -15146,7 +15748,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             })
                             .unwrap_or(false);
                         if same_env {
-                            if let Some(worker) = self.persistent_protocol_worker.as_mut() {
+                            if let Some(worker) = self.current_run_mut().persistent_protocol_worker.as_mut() {
                                 if worker.is_alive() {
                                     let switched = raw_model
                                         .as_deref()
@@ -15154,7 +15756,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         .unwrap_or(true);
                                     if switched {
                                         let _ = worker.set_thinking_level_live(&effort_now);
-                                        self.persistent_protocol_meta = Some(meta_key.clone());
+                                        self.current_run_mut().persistent_protocol_meta = Some(meta_key.clone());
                                         reuse_ok = true;
                                     }
                                 }
@@ -15164,13 +15766,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     // Run ALL cold protocol worker spawns/handshakes off the GPUI UI thread
                     // (Codex, OpenCode ACP, OMP/Pi RPC, Gemini, Cursor) so UI never hangs/crashes!
                     if !reuse_ok {
-                        self.ai_active_tool_hint = format!("Booting {bin_name}...");
-                        self.persistent_protocol_worker = None;
-                        self.persistent_protocol_meta = None;
-                        self.persistent_protocol_in_chat = in_chat;
-                        self.persistent_protocol_target_thread = cur_thread_id.clone();
-                        self.persistent_protocol_root.clone_from(&self.project_path);
-                        self.active_worker_slot = 3;
+                        self.current_run_mut().ai_active_tool_hint = format!("Booting {bin_name}...");
+                        self.current_run_mut().persistent_protocol_worker = None;
+                        self.current_run_mut().persistent_protocol_meta = None;
+                        self.current_run_mut().persistent_protocol_in_chat = in_chat;
+                        self.current_run_mut().persistent_protocol_target_thread = cur_thread_id.clone();
+                        self.current_run_mut().persistent_protocol_root = self.project_path.clone();
+                        self.current_run_mut().active_worker_slot = 3;
                         let bg = cx.background_executor().clone();
                         let bin_bg = bin_path.clone();
                         let bin_lbl = bin_name.clone();
@@ -15179,11 +15781,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         let resume_bg = resume_sid.clone();
                         let eff_bg = effort_now.clone();
                         let conn_bg = active_conn_env.clone();
-                        let prompt_bg = prompt_text.clone();
+                        let prompt_bg = prompt_text;
                         let tid_bg = cur_thread_id.clone();
                         let worker_origin = self.project_path.clone();
                         let disabled_mcp_bg = self.settings.disabled_mcp_servers.clone();
-                        let turn = self.ai_cancel_flag.clone();
+                        let turn = self.current_run().ai_cancel_flag.clone();
                         cx.spawn(async move |this, cx| {
                             let cancelled = turn.clone();
                             let spawn_res = bg
@@ -15201,38 +15803,37 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 })
                                 .await;
                             let _ = this.update(cx, |ws, cx| {
-                                if turn.load(std::sync::atomic::Ordering::SeqCst) || !std::sync::Arc::ptr_eq(&turn, &ws.ai_cancel_flag) {
-                                    return;
-                                }
+                                let key = RunKey::new(&worker_origin, in_chat, &tid_bg);
+                                let Some(run) = ws.agent_runs.get_mut(&key).filter(|r| r.owns(&turn)) else { return };
                                 match spawn_res {
                                     Ok(worker) => {
-                                        ws.ai_cancel_pid.store(
+                                        run.ai_cancel_pid.store(
                                             worker.pid(),
                                             std::sync::atomic::Ordering::SeqCst,
                                         );
-                                        ws.persistent_protocol_worker = Some(worker);
-                                        ws.persistent_protocol_meta = Some(meta_key);
-                                        ws.persistent_protocol_in_chat = in_chat;
-                                        ws.persistent_protocol_target_thread = tid_bg;
-                                        ws.active_worker_slot = 3;
-                                        ws.ai_active_tool_hint = "Thinking...".into();
+                                        run.persistent_protocol_worker = Some(worker);
+                                        run.persistent_protocol_meta = Some(meta_key);
+                                        run.persistent_protocol_in_chat = in_chat;
+                                        run.persistent_protocol_target_thread = tid_bg;
+                                        run.active_worker_slot = 3;
+                                        run.launched();
                                         ws.sync_mobile_relay_snapshot();
                                     }
                                     Err(err) => {
-                                        ws.mascot_agent_running = false;
-                                        ws.active_worker_slot = 0;
-                                        ws.ai_turn_started_at = None;
-                                        ws.ai_active_tool_hint.clear();
+                                        run.finish_turn();
                                         ws.route_stream_event(&worker_origin,
                                             in_chat,
                                             &tid_bg,
                                             AcpStreamEvent::Error {
                                                 code: "protocol_spawn_error".into(),
-                                                message: format!("{bin_lbl} boot failed: {err}"),
+                                                message: format!("{bin_lbl} boot failed: {err:#}"),
                                             },
                                         );
-                                        ws.sync_target_thread_to_pool(in_chat, &tid_bg);
-                                        ws.mascot_animator.set_state(AgentActivityState::ErrorWarning);
+                                        if in_chat || ws.project_path == worker_origin {
+                                            ws.sync_target_thread_to_pool(in_chat, &tid_bg);
+                                        }
+                                        let visible = ws.worker_visible(&worker_origin, in_chat, &tid_bg);
+                                        ws.notify_stream_result(visible, &worker_origin, true, &tid_bg, "Agent failed to start. See the conversation for details.");
                                     }
                                 }
                                 cx.notify();
@@ -15241,30 +15842,32 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                         .detach();
                         return;
                     }
-                    self.ai_active_tool_hint = "Thinking...".into();
                     let disabled_mcp_now = self.settings.disabled_mcp_servers.clone();
-                    if let Some(worker) = &mut self.persistent_protocol_worker {
+                    let key = self.run_key();
+                    let run = self.agent_runs.entry(key).or_default();
+                    if let Some(worker) = &mut run.persistent_protocol_worker {
                         worker.update_options(Some(effort_now.clone()), autopilot);
                         worker.set_disabled_mcp_servers(disabled_mcp_now);
                         if protocol == persistent_agent::PersistentCliProtocol::OmpPiRpc {
                             let _ = worker.set_thinking_level_live(&effort_now);
                         }
-                        self.persistent_protocol_in_chat = in_chat;
-                        self.persistent_protocol_target_thread = cur_thread_id.clone();
-                        self.persistent_protocol_root.clone_from(&self.project_path);
-                        self.active_worker_slot = 3;
+                        run.persistent_protocol_in_chat = in_chat;
+                        run.persistent_protocol_target_thread = cur_thread_id.clone();
+                        run.persistent_protocol_root.clone_from(&self.project_path);
+                        run.active_worker_slot = 3;
                         if worker.send_turn(&prompt_text).is_ok() {
-                            self.ai_cancel_pid
+                            run.ai_cancel_pid
                                 .store(worker.pid(), std::sync::atomic::Ordering::SeqCst);
+                            run.launched();
                             self.sync_mobile_relay_snapshot();
                             return;
                         }
                     }
                 }
-                self.active_worker_slot = 0;
+                self.current_run_mut().active_worker_slot = 0;
 
-                let cancel_pid_ref = self.ai_cancel_pid.clone();
-                let cancel_flag_ref = self.ai_cancel_flag.clone();
+                let cancel_pid_ref = self.current_run().ai_cancel_pid.clone();
+                let cancel_flag_ref = self.current_run().ai_cancel_flag.clone();
                 let turn_cancelled = cancel_flag_ref.clone();
                 let disabled_mcp_fallback = self.settings.disabled_mcp_servers.clone();
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Result<AcpStreamEvent, String>>(1024);
@@ -15366,17 +15969,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     effort_now.to_ascii_lowercase()
                                 ));
                             }
-                            for srv in &disabled_mcp_fallback {
-                                let safe: String = srv
-                                    .trim()
-                                    .chars()
-                                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                                    .collect();
-                                if !safe.is_empty() {
-                                    args.push("-c".into());
-                                    args.push(format!("mcp_servers.{safe}.enabled=false"));
-                                }
-                            }
+                            args.extend(acp_client::sync::codex_disabled_mcp_args(
+                                Path::new(&cwd), &disabled_mcp_fallback,
+                            ));
                             args.push("-".into());
                         }
                         "opencode" => {
@@ -15586,7 +16181,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     buf
                                 })
                             });
-                            let mut emitted_any = false;
+                            let mut cli_turn = persistent_agent::CliTurn::default();
                             if let Some(stdout) = child.stdout.take() {
                                 let reader = BufReader::new(stdout);
                                 for line_res in reader.lines() {
@@ -15601,18 +16196,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     if tr.is_empty() {
                                         continue;
                                     }
-                                    let parsed = acp_client::parse_acp_jsonl_line(tr);
-                                    if !parsed.is_empty() {
-                                        emitted_any = true;
-                                        for ev in parsed {
-                                            let _ = tx.send(Ok(ev));
-                                        }
-                                    } else if !is_stream_json {
-                                        emitted_any = true;
-                                        let _ = tx.send(Ok(AcpStreamEvent::MessageDelta {
+                                    let mut parsed = acp_client::parse_acp_jsonl_line(tr);
+                                    if parsed.is_empty() && !is_stream_json {
+                                        parsed.push(AcpStreamEvent::MessageDelta {
                                             message_id: format!("stream-{bg_bin}"),
                                             text_delta: format!("{line}\n"),
-                                        }));
+                                        });
+                                    }
+                                    for ev in parsed {
+                                        if cli_turn.should_forward(&ev) {
+                                            let _ = tx.send(Ok(ev));
+                                        }
                                     }
                                 }
                             }
@@ -15624,21 +16218,15 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             if cancel_flag_ref.load(std::sync::atomic::Ordering::SeqCst) {
                                 return;
                             }
-                            let ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
-                            if !emitted_any {
-                                if !stderr_buf.trim().is_empty() {
-                                    let _ = tx.send(Err(format!("[{bg_bin}] {}", stderr_buf.trim())));
-                                } else if !ok {
-                                    let _ = tx.send(Err(format!(
-                                        "{bg_bin} exited with {:?}",
-                                        status.ok().and_then(|s| s.code())
-                                    )));
-                                }
+                            let exit = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                            let stderr = stderr_buf.lines()
+                                .filter(|line| !persistent_agent::is_benign_cli_stderr(line))
+                                .take(12).collect::<Vec<_>>().join("\n");
+                            let (detail, completion) = cli_turn.finish(exit, &stderr);
+                            if let Some(message) = detail {
+                                let _ = tx.send(Err(format!("[{bg_bin}] {message}")));
                             }
-                            let _ = tx.send(Ok(AcpStreamEvent::TurnCompleted {
-                                stop_reason: if ok { "end_turn".into() } else { "error".into() },
-                                total_duration_ms: 0,
-                            }));
+                            let _ = tx.send(Ok(completion));
                         }
                         Err(e) => {
                             let _ = tx.send(Err(format!("Failed to start {bg_bin}: {e}")));
@@ -15674,10 +16262,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             for item in batch {
                                 match item {
                                     Ok(ev) => {
-                                        let is_done =
-                                            matches!(ev, AcpStreamEvent::TurnCompleted { .. });
+                                        let is_done = matches!(ev, AcpStreamEvent::TurnCompleted { .. });
+                                        saw_error |= matches!(&ev, AcpStreamEvent::Error { .. })
+                                            || matches!(&ev, AcpStreamEvent::TurnCompleted { stop_reason, .. } if acp_client::turn_stop_failed(stop_reason));
                                         if let AcpStreamEvent::ToolCallStarted { ref title, .. } = ev {
-                                            ws.ai_active_tool_hint = title.chars().take(60).collect();
+                                            if let Some(run) = ws.agent_runs.get_mut(&RunKey::new(&todo_origin_root, in_chat, &cur_thread_id)) {
+                                                run.ai_active_tool_hint = title.chars().take(60).collect();
+                                            }
                                         }
                                         if let AcpStreamEvent::TodoListUpdated { ref items } = ev {
                                             ws.import_agent_todos(&todo_origin_root, &todo_source, items);
@@ -15706,9 +16297,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     }
                                     Err(err_msg) => {
                                         saw_error = true;
-                                        let ev = AcpStreamEvent::MessageDelta {
-                                            message_id: "cli-err".into(),
-                                            text_delta: err_msg,
+                                        let ev = AcpStreamEvent::Error {
+                                            code: "cli-err".into(),
+                                            message: err_msg,
                                         };
                                         ws.route_stream_event(&todo_origin_root, in_chat, &cur_thread_id, ev);
                                     }
@@ -15716,15 +16307,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             let visible = ws.is_chat_pool_active() == in_chat && ws.current_thread().id == cur_thread_id
                                 && (in_chat || ws.project_path == todo_origin_root);
-                            let owns_turn = std::sync::Arc::ptr_eq(&turn_cancelled, &ws.ai_cancel_flag);
+                            let key = RunKey::new(&todo_origin_root, in_chat, &cur_thread_id);
+                            let owns_turn = ws.agent_runs.get(&key).is_some_and(|run| run.owns(&turn_cancelled));
                             if visible && ws.transcript_auto_follow { ws.transcript_scroll_handle.scroll_to_bottom(); }
                             if finished {
-                                if owns_turn {
-                                    ws.mascot_agent_running = false;
-                                    ws.ai_turn_started_at = None;
-                                    ws.ai_active_tool_hint.clear();
-                                }
-                                let mut snippet = "Response completed".to_string();
+                                if let Some(run) = ws.agent_runs.get_mut(&key).filter(|run| run.owns(&turn_cancelled)) { run.finish_turn(); }
+                                let mut snippet = if saw_error { "Agent failed. See the conversation for details." } else { "Response completed" }.to_string();
                                 if visible {
                                     let blocks = &mut ws.current_thread_mut().blocks;
                                     for block in blocks.iter_mut().rev() {
@@ -15769,16 +16357,12 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(&self.project_path));
                 let bg_disabled_mcp = self.settings.disabled_mcp_servers.clone();
-                self.ai_cancel_flag = Default::default();
-                self.ai_cancel_pid = Default::default();
-                let cancel_pid_ref = self.ai_cancel_pid.clone();
-                let cancel_flag_ref = self.ai_cancel_flag.clone();
+                self.current_run_mut().begin_turn();
+                let cancel_pid_ref = self.current_run().ai_cancel_pid.clone();
+                let cancel_flag_ref = self.current_run().ai_cancel_flag.clone();
                 let turn_cancelled = cancel_flag_ref.clone();
 
-                self.active_worker_slot = 0;
                 self.current_thread_mut().mark_working();
-                self.mascot_agent_running = true;
-                self.ai_turn_started_at = Some(std::time::Instant::now());
                 self.mascot_animator.set_state(AgentActivityState::Thinking);
                 self.sync_current_thread_to_pool();
 
@@ -15893,10 +16477,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                             had_error = true;
                                         }
                                         if let AcpStreamEvent::TurnCompleted { ref stop_reason, .. } = ev {
-                                            let r = stop_reason.to_ascii_lowercase();
-                                            if r.contains("error") || r.contains("fail") {
-                                                had_error = true;
-                                            }
+                                            had_error |= acp_client::turn_stop_failed(stop_reason);
                                             finished = true;
                                         }
                                         ws.route_stream_event(&origin_root, in_chat, &target_tid, ev);
@@ -15917,7 +16498,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             let visible = ws.is_chat_pool_active() == in_chat && ws.current_thread().id == target_tid
                                 && (in_chat || ws.project_path == origin_root);
-                            let owns_turn = std::sync::Arc::ptr_eq(&turn_cancelled, &ws.ai_cancel_flag);
+                            let key = RunKey::new(&origin_root, in_chat, &target_tid);
+                            let owns_turn = ws.agent_runs.get(&key).is_some_and(|run| run.owns(&turn_cancelled));
                             if visible && ws.transcript_auto_follow {
                                 ws.transcript_scroll_handle.scroll_to_bottom();
                             }
@@ -15925,10 +16507,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if in_chat || ws.project_path == origin_root {
                                     ws.sync_target_thread_to_pool(in_chat, &target_tid);
                                 }
-                                if owns_turn {
-                                    ws.mascot_agent_running = false;
-                                    ws.ai_turn_started_at = None;
-                                }
+                                if let Some(run) = ws.agent_runs.get_mut(&key).filter(|run| run.owns(&turn_cancelled)) { run.finish_turn(); }
                                 ws.notify_stream_result(visible && owns_turn, &origin_root,
                                     had_error,
                                     &target_tid,
@@ -16120,8 +16699,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     })
                     .collect();
                 self.current_thread_mut().mark_working();
-                self.mascot_agent_running = true;
-                self.ai_turn_started_at = Some(std::time::Instant::now());
+                self.current_run_mut().begin_turn();
                 self.mascot_animator.set_state(AgentActivityState::Thinking);
                 self.sync_current_thread_to_pool();
 
@@ -16222,11 +16800,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     }
                     kept_rev
                 };
-                let bg_effort = self.effort_level.trim().to_ascii_lowercase();
-                self.ai_cancel_flag = Default::default();
-                self.ai_cancel_pid = Default::default();
-                let byok_cancel_pid = self.ai_cancel_pid.clone();
-                let byok_cancel_flag = self.ai_cancel_flag.clone();
+                let bg_effort = self.current_thread().effort_preset.trim().to_ascii_lowercase();
+                let byok_cancel_pid = self.current_run().ai_cancel_pid.clone();
+                let byok_cancel_flag = self.current_run().ai_cancel_flag.clone();
                 let turn_cancelled = byok_cancel_flag.clone();
 
                 std::thread::spawn(move || {
@@ -18181,10 +18757,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         }
                                         let is_done = match &ev {
                                             AcpStreamEvent::TurnCompleted { stop_reason, .. } => {
-                                                let r = stop_reason.to_ascii_lowercase();
-                                                if r.contains("error") || r.contains("fail") {
-                                                    had_error = true;
-                                                }
+                                                had_error |= acp_client::turn_stop_failed(stop_reason);
                                                 true
                                             }
                                             _ => false,
@@ -18226,7 +18799,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             }
                             let visible = ws.is_chat_pool_active() == in_chat && ws.current_thread().id == target_tid
                                 && (in_chat || ws.project_path == origin_root);
-                            let owns_turn = std::sync::Arc::ptr_eq(&turn_cancelled, &ws.ai_cancel_flag);
+                            let key = RunKey::new(&origin_root, in_chat, &target_tid);
+                            let owns_turn = ws.agent_runs.get(&key).is_some_and(|run| run.owns(&turn_cancelled));
                             if visible && ws.transcript_auto_follow {
                                 ws.transcript_scroll_handle.scroll_to_bottom();
                             }
@@ -18234,10 +18808,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 if in_chat || ws.project_path == origin_root {
                                     ws.sync_target_thread_to_pool(in_chat, &target_tid);
                                 }
-                                if owns_turn {
-                                    ws.mascot_agent_running = false;
-                                    ws.ai_turn_started_at = None;
-                                }
+                                if let Some(run) = ws.agent_runs.get_mut(&key).filter(|run| run.owns(&turn_cancelled)) { run.finish_turn(); }
                                 ws.notify_stream_result(visible && owns_turn, &origin_root,
                                     had_error,
                                     &target_tid,
@@ -18256,17 +18827,17 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         }
 
         // Honest fallback telling user which CLI / API key is not configured yet
-        self.active_thread.apply_event(
+        let tid = self.current_thread().id.clone();
+        self.apply_event_to_target(in_chat, &tid,
             AcpStreamEvent::MessageDelta {
-                message_id: format!("m-{}", self.active_thread.blocks.len()),
+                message_id: format!("m-{}", self.current_thread().blocks.len()),
                 text_delta: format!(
                     "Provider `{:?}` CLI is not installed on PATH (or BYOM key not set). Open Settings (Ctrl+,) -> 'AI Agents & ACP' or 'BYOM & Connections' to connect Claude/Codex/Gemini/OpenCode or an API key.\nBuilt-in offline commands ready now: `/status`, `/review`, `/run <cmd>`, `/todo <task>`, `/compact`.",
-                    self.active_thread.provider
+                    self.current_thread().provider
                 ),
             },
-            &mut self.mascot_animator,
         );
-        self.sync_active_thread_to_pool();
+        self.sync_current_thread_to_pool();
         self.start_mascot_waiting_approval();
         self.play_mascot_chime(ChimeEvent::WaitingApproval);
     }
@@ -18329,6 +18900,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             }
             "mascot::StopVoice" => agent_panel::sound::stop_wav(),
             "editor::ToggleLineComment" => self.toggle_active_editor_line_comment(),
+            "editor::ToggleBlockComment" => self.toggle_editor_comment(true),
             "editor::SelectAll" => self.editor_select_all(),
             "editor::SplitRight" => self.toggle_split_editor(),
             "editor::ToggleVimMode" => self.toggle_vim_mode(),
@@ -18409,9 +18981,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
     /// Actually compacts older conversation blocks into a concise summary block while keeping
     /// the latest 4 turns verbatim, then recomputes real token usage from remaining content.
     pub fn compact_current_thread_real(&mut self) {
-        if self.mascot_agent_running {
-            if !self.prompt_queue.iter().any(|p| p.text == "/compact" && p.in_chat == self.is_chat_pool_active() && p.thread_id == self.current_thread().id && p.project_path == self.project_path) {
-                self.prompt_queue.push(QueuedPrompt {
+        if self.current_run().mascot_agent_running {
+            if !self.current_run().prompt_queue.iter().any(|p| p.text == "/compact" && p.in_chat == self.is_chat_pool_active() && p.thread_id == self.current_thread().id && p.project_path == self.project_path) {
+                self.enqueue_prompt(QueuedPrompt {
                     text: "/compact".into(),
                     automatic: true,
                     attachments: Vec::new(),
@@ -18515,25 +19087,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         th.apply_event(ev, &mut self.mascot_animator);
         th.external_session_id = None;
         th.external_session_provider = None;
-        if let Some(mut worker) = self.persistent_claude_worker.take() {
-            worker.kill();
-        }
-        self.persistent_claude_meta = None;
-        if let Some(mut worker) = self.persistent_agy_worker.take() {
-            worker.kill();
-        }
-        self.persistent_agy_meta = None;
-        if let Some(mut worker) = self.persistent_protocol_worker.take() {
-            worker.kill_active_turn();
-        }
-        self.persistent_protocol_meta = None;
+        self.current_run_mut().reset_workers();
         self.sync_current_thread_to_pool();
         self.start_mascot_celebrate();
         self.play_mascot_chime(ChimeEvent::SkillOrCompact);
     }
 
     pub fn maybe_auto_compact_current_thread(&mut self) {
-        if !self.settings.auto_compact_enabled || self.mascot_agent_running {
+        if !self.settings.auto_compact_enabled || self.current_run().mascot_agent_running {
             return;
         }
         let th = self.current_thread();
@@ -18691,7 +19252,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             "view::FocusExtensions" => {
                 self.settings_open = false;
                 self.standalone_page = StandalonePage::Extensions;
-                self.refresh_installed_extensions();
+                self.refresh_extension_catalog();
             }
             "view::FocusSkillsMcp" => {
                 self.mode = WorkspaceMode::Editor;
@@ -18724,7 +19285,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             "workspace::CommandPalette" => self.open_command_palette(">"),
             "workspace::StartAiThread" | "agent::NewThread" | "workspace::NewAiThread" => {
                 self.docks.right_visible = true;
-                self.create_new_ai_thread(None);
+                if self.is_chat_pool_active() { self.create_new_chat_thread(None); }
+                else { self.create_new_ai_thread(None); }
                 self.input_target = InputTarget::AiComposer;
             }
             "workspace::SwitchModeEditor" | "workspace::ModeEditor" => {
@@ -18795,11 +19357,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 self.input_target = InputTarget::NewFileName;
             }
             "workspace::SaveFile" | "editor::Save" => self.save_active_tab(),
-            "workspace::RefreshWorkspace" => {
-                let _ = self.explorer.refresh();
-                self.refresh_git_state();
-                self.refresh_tests_and_tasks();
-            }
+            "workspace::RefreshWorkspace" => self.refresh_workspace_files(),
             "workspace::PasteAiImage" => {
                 self.docks.right_visible = true;
                 let _ = self.paste_clipboard_image_to_ai();
@@ -18819,7 +19377,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             "workspace::OpenExtensions" => {
                 self.settings_open = false;
                 self.standalone_page = StandalonePage::Extensions;
-                self.refresh_installed_extensions();
+                self.refresh_extension_catalog();
                 if self.marketplace_items.is_empty() && !self.ext_loading {
                     self.fetch_marketplace_async(cx);
                 }
@@ -18937,7 +19495,18 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
         let key = ks.key.as_str();
+        if self.performance_key(ev) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
+        if self.pending_delete.is_some() {
+            if key == "escape" { self.pending_delete = None; }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !self.pending_tab_close.is_empty() {
             match key {
                 "escape" => self.pending_tab_close.clear(),
@@ -19243,6 +19812,13 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
                 return;
             }
+        }
+
+        if self.input_target == InputTarget::None && !self.palette.open && !self.confirm_close_modal_open
+            && !alt && self.extension_tree_key(key, ctrl, shift, ev.is_held) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
         // Dev Mode Live Runtime Reload (Ctrl+Shift+F5 — 0ms, zero restart!)
@@ -20025,52 +20601,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
                 "/" => {
                     if self.input_target == InputTarget::Editor {
-                        if let Some(idx) = self.active_tab_idx {
-                            let ext = self
-                                .open_tabs
-                                .get(idx)
-                                .and_then(|t| t.path.extension().and_then(|e| e.to_str()))
-                                .unwrap_or("")
-                                .to_string();
-                            let lc = self.vsix_runtime.line_comment_for_ext(&ext);
-                            let lc_spaced = format!("{lc} ");
-                            if let Some(OpenTab {
-                                kind: OpenDocumentKind::Code(ev_state),
-                                is_dirty,
-                                ..
-                            }) = self.open_tabs.get_mut(idx)
-                            {
-                                let pt = ev_state.active_point();
-                                let line_txt = ev_state.buffer.line_text(pt.row);
-                                let line_start = ev_state.buffer.point_to_byte(editor_core::Point {
-                                    row: pt.row,
-                                    column: 0,
-                                });
-                                let before = ev_state.selections.clone();
-                                let edit = if let Some(pos) = line_txt.find(&lc_spaced) {
-                                    TextEdit {
-                                        range: (line_start + pos)..(line_start + pos + lc_spaced.len()),
-                                        new_text: String::new(),
-                                    }
-                                } else if let Some(pos) = line_txt.find(&lc) {
-                                    TextEdit {
-                                        range: (line_start + pos)..(line_start + pos + lc.len()),
-                                        new_text: String::new(),
-                                    }
-                                } else {
-                                    TextEdit {
-                                        range: line_start..line_start,
-                                        new_text: lc_spaced,
-                                    }
-                                };
-                                let after = vec![Selection::caret(line_start)];
-                                if ev_state.buffer.apply_edits(vec![edit], before, after.clone(), false) {
-                                    ev_state.selections = after;
-                                    *is_dirty = true;
-                                }
-                            }
-                        }
-                        self.notify_mascot_typing();
+                        self.toggle_active_editor_line_comment();
                         cx.notify();
                     }
                     return;
@@ -20188,7 +20719,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 || self.fleet_new_task_open
                 || self.chat_find_open
                 || self.chat_delete_confirm_idx.is_some();
-            if !had_overlay && self.mascot_agent_running {
+            if !had_overlay && self.current_run().mascot_agent_running {
                 self.stop_active_ai_turn();
                 cx.notify();
                 return;
@@ -21189,35 +21720,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
             }
             InputTarget::ThreadHistorySearch => {
-                let q = self.thread_history_query.trim().to_ascii_lowercase();
-                let local_matches: Vec<usize> = self
-                    .ai_threads
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, th)| {
-                        q.is_empty()
-                            || th.title.to_ascii_lowercase().contains(&q)
-                            || th.blocks.iter().any(|b| match b {
-                                TranscriptBlock::UserBubble { text, .. }
-                                | TranscriptBlock::AssistantMarkdown { text, .. } => {
-                                    text.to_ascii_lowercase().contains(&q)
-                                }
-                                _ => false,
-                            })
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                let past_matches: Vec<SyncedPastSession> = self
-                    .synced_past_sessions
-                    .iter()
-                    .filter(|s| {
-                        q.is_empty()
-                            || s.title.to_ascii_lowercase().contains(&q)
-                            || s.cwd.to_string_lossy().to_ascii_lowercase().contains(&q)
-                    })
-                    .take(18)
-                    .cloned()
-                    .collect();
+                let (local_matches, past_matches) = modes_views::history_matches(self);
                 let total = local_matches.len() + past_matches.len();
                 if key == "backspace" {
                     self.thread_history_query.pop();
@@ -21233,14 +21736,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     }
                 } else if key == "enter" {
                     if self.thread_history_selected < local_matches.len() {
-                        let idx = local_matches[self.thread_history_selected];
-                        self.switch_ai_thread(idx);
+                        let idx = local_matches[self.thread_history_selected].0;
+                            if self.is_chat_pool_active() { self.switch_chat_thread(idx); } else { self.switch_ai_thread(idx); }
                         self.thread_history_open = false;
                         self.input_target = InputTarget::AiComposer;
                     } else if let Some(sess) =
                         past_matches.get(self.thread_history_selected - local_matches.len())
                     {
-                        self.resume_past_session(sess.clone());
+                        self.resume_past_session((*sess).clone());
                     }
                 } else if let Some(ch) = typed_str {
                     self.thread_history_query.push_str(ch);
@@ -21477,9 +21980,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         let start = if ctrl { ev_state.word_boundary(sel.head, false) } else {
                                             ev_state.buffer.clamp_char_boundary(sel.head.saturating_sub(1))
                                         };
-                                        let pair = !ctrl && self.settings.auto_close_brackets && before.len() == 1
-                                            && matches!(ev_state.buffer.slice_bytes(start..sel.head + 1).as_str(), "()" | "[]" | "{}" | "\"\"" | "''");
-                                        start..sel.head + usize::from(pair)
+                                        let mut end = sel.head;
+                                        if !ctrl && self.settings.auto_close_brackets && before.len() == 1 {
+                                            let open = ev_state.buffer.slice_bytes(start..sel.head);
+                                            if let Some(close) = self.vsix_runtime.closing_pair_for(tab_path, &open) {
+                                                let limit = sel.head.saturating_add(close.len());
+                                                if limit <= ev_state.buffer.len_bytes() && ev_state.buffer.clamp_char_boundary(limit) == limit
+                                                    && ev_state.buffer.slice_bytes(sel.head..limit) == close { end = limit; }
+                                            }
+                                        }
+                                        start..end
                                     } else {
                                         0..0
                                     };
@@ -21513,7 +22023,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 let mut delta: isize = 0;
                                 for sel in sorted {
                                     let range = sel.range();
-                                    let unit = if self.settings.insert_spaces { " ".repeat(self.settings.tab_size.clamp(1, 8)) } else { "\t".into() };
+                                    let unit = if ev_state.extension_insert_spaces.unwrap_or(self.settings.insert_spaces) { " ".repeat(ev_state.indent_width(self.settings.tab_size)) } else { "\t".into() };
                                     let (new_text, caret) = ev_state.newline_at(range.start, &unit);
                                     let new_pos = (caret as isize + delta).max(0) as usize;
                                     delta += new_text.len() as isize - range.len() as isize;
@@ -21527,20 +22037,18 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 }
                             }
                             "tab" if shift || before.iter().any(|s| !s.is_empty()) => {
-                                ev_state.tab_size = self.settings.tab_size.clamp(1, 8);
-                                let unit = if self.settings.insert_spaces { " ".repeat(ev_state.tab_size) } else { "\t".into() };
+                                ev_state.tab_size = ev_state.tab_width(self.settings.tab_size);
+                                let unit = if ev_state.extension_insert_spaces.unwrap_or(self.settings.insert_spaces) {
+                                    " ".repeat(ev_state.indent_width(self.settings.tab_size))
+                                } else {
+                                    "\t".into()
+                                };
                                 edited = ev_state.indent_selection(&unit, shift);
                                 *is_dirty |= edited;
                             }
                             "tab" => {
                                 let sel = ev_state.selections.first().copied().unwrap_or(Selection::caret(head));
                                 let range = sel.range();
-                                // Level 1 Native VSIX Snippets: expand matching prefix before caret on Tab!
-                                let tab_ext = tab_path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .unwrap_or("")
-                                    .to_string();
                                 let mut expanded_snippet: Option<(std::ops::Range<usize>, String, Selection)> = None;
                                 if sel.is_empty() {
                                     let pt = ev_state.buffer.byte_to_point(head);
@@ -21559,9 +22067,9 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                         .rev()
                                         .collect();
                                     if !word.is_empty() {
-                                        if let Some(template) = self.vsix_runtime.snippet_template(&tab_ext, &word) {
+                                        if let Some(template) = self.vsix_runtime.snippet_template_for_path(tab_path, &word) {
                                             let w_start = head.saturating_sub(word.len());
-                                            let (body,selection)=expand_editor_snippet(template,tab_path,w_start,before_caret,self.settings.tab_size,self.settings.insert_spaces);
+                                            let (body,selection)=expand_editor_snippet(template,tab_path,w_start,before_caret,ev_state.indent_width(self.settings.tab_size),ev_state.extension_insert_spaces.unwrap_or(self.settings.insert_spaces));
                                             expanded_snippet = Some((w_start..head, body,selection));
                                         }
                                     }
@@ -21569,8 +22077,8 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                 let (edit_range, insert_txt, selection) = if let Some(expansion) = expanded_snippet {
                                     expansion
                                 } else {
-                                    let indent = if self.settings.insert_spaces {
-                                        " ".repeat(self.settings.tab_size.clamp(1, 8))
+                                    let indent = if ev_state.extension_insert_spaces.unwrap_or(self.settings.insert_spaces) {
+                                        " ".repeat(ev_state.indent_width(self.settings.tab_size))
                                     } else {
                                         "\t".to_string()
                                     };
@@ -21595,28 +22103,24 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                             _ => {
                                 if let Some(ch) = typed_str {
                                     if self.settings.auto_close_brackets && ev_state.selections.len() == 1
-                                        && ev_state.selections[0].is_empty() && matches!(ch, ")" | "]" | "}" | "\"" | "'")
-                                        && ev_state.buffer.slice_bytes(head..head + 1) == ch
+                                        && ev_state.selections[0].is_empty() && self.vsix_runtime.is_closing_pair(tab_path, ch)
+                                        && head + ch.len() <= ev_state.buffer.len_bytes()
+                                        && ev_state.buffer.clamp_char_boundary(head + ch.len()) == head + ch.len()
+                                        && ev_state.buffer.slice_bytes(head..head + ch.len()) == ch
                                     {
-                                        ev_state.selections = vec![Selection::caret(head + 1)];
+                                        ev_state.selections = vec![Selection::caret(head + ch.len())];
                                         self.ensure_editor_cursor_visible();
                                         self.sync_status_from_active_tab();
                                         cx.notify();
                                         return;
                                     }
-                                    let closing = if self.settings.auto_close_brackets && ev_state.selections.len() <= 1
-                                        && ev_state.should_auto_close(head, ch) {
-                                        match ch {
-                                            "(" => Some(")"),
-                                            "[" => Some("]"),
-                                            "{" => Some("}"),
-                                            "\"" => Some("\""),
-                                            "'" => Some("'"),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    };
+                                    let closing = if self.settings.auto_close_brackets && ev_state.selections.len() <= 1 {
+                                        self.vsix_runtime.closing_pair_for(tab_path, ch).filter(|_| {
+                                            let allowed = self.vsix_runtime.config_for_path(tab_path)
+                                                .and_then(|cfg| cfg.auto_close_before.as_deref());
+                                            ev_state.should_auto_close_before(head, ch, allowed)
+                                        })
+                                    } else { None };
                                     let inserted = if let Some(cl) = closing {
                                         let selected = before.first().map(|s| ev_state.buffer.slice_bytes(s.range())).unwrap_or_default();
                                         format!("{ch}{selected}{cl}")
@@ -22014,7 +22518,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                     return row;
                 }
                 if self.left_slide.progress > 0.0 {
-                    let sidebar = sidebar_views::render_left_sidebar(self, cx);
+                    let sidebar = self.render_extension_side(false,cx).unwrap_or_else(||sidebar_views::render_left_sidebar(self, cx));
                     row = row
                         .child(apply_liquid_glass(
                             sidebar,
@@ -22091,7 +22595,7 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 row = row.child(center);
 
                 if self.right_slide.progress > 0.0 {
-                    let ai = modes_views::render_right_ai_panel_interactive(self, cx);
+                    let ai = self.render_extension_side(true,cx).unwrap_or_else(||modes_views::render_right_ai_panel_interactive(self, cx));
                     row = row
                         .child(
                             // Real mouse-draggable vertical divider for Right AI Panel
@@ -22138,16 +22642,21 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
 
 impl Render for NakrothRootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_extension_dialog(cx);
         if self.standalone_page != StandalonePage::Extensions && self.standalone_ext_detail.is_some() {
             self.release_extension_media();
+        }
+        if !self.settings.minimap_enabled || self.open_tabs.is_empty() {
+            self.release_minimap(0);
+            self.release_minimap(1);
+        } else if self.split_tab_idx.is_none() {
+            self.release_minimap(1);
         }
         for image in self.retired_previews.drain(..) { cx.drop_image(image, Some(window)); }
         #[cfg(windows)]
         if !self.embedded_panels.is_empty() {
-            let active = self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx));
-            let hidden = self.embedded_panel_obscured();
             for (id, panel) in &self.embedded_panels {
-                if hidden || !matches!(active.map(|t| &t.kind), Some(OpenDocumentKind::ExtensionWebview { panel_id, .. }) if panel_id == id) {
+                if !self.extension_panel_visible(id) {
                     panel.hide();
                 }
             }
@@ -22185,10 +22694,13 @@ impl Render for NakrothRootWindow {
                 self.docks.bottom_height = max_bottom;
             }
         }
+        self.check_due_extension_updates(cx);
         self.follow_editor_changes(window);
         self.window_is_focused = window.is_window_active();
         if !self.window_is_focused {
+            #[cfg(not(windows))]
             self.title_bar_press.set(None);
+            self.minimap_drag = None;
             self.editor_mouse_selecting = false;
             self.terminal_sel_dragging = false;
             self.drag_tab_idx = None;
@@ -22198,6 +22710,7 @@ impl Render for NakrothRootWindow {
             self.v114.thread_history_drag = None;
             self.v114.update_modal_drag = None;
             self.terminal_drag = None;
+            self.performance.hud_drag = None;
             if self.active_resize.take().is_some() { self.persist_docks(); }
         }
         self.backdrop.window_focused = self.window_is_focused;
@@ -22253,7 +22766,7 @@ impl Render for NakrothRootWindow {
                 self.status.fps_label = format!("{live_fps} FPS");
             }
         }
-        let ui_font = self.settings.ui_font_family.clone();
+        let ui_font = v112_features::resolved_ui_font(&self.settings.ui_font_family);
         let ui_font_sz = (self.settings.ui_font_size * self.ui_zoom.scale).clamp(10.0, 26.0);
         let mut root = v_flex()
             .relative()
@@ -22273,6 +22786,18 @@ impl Render for NakrothRootWindow {
                 let cur_x: f32 = ev.position.x.into();
                 let cur_y: f32 = ev.position.y.into();
                 let left_held = ev.pressed_button == Some(MouseButton::Left);
+                if this.drag_fps_hud(cur_x, cur_y, left_held) {
+                    cx.notify();
+                    return;
+                }
+                if let Some((tab, right, grab)) = this.minimap_drag {
+                    if left_held && this.active_tab_idx == Some(tab) {
+                        this.scroll_minimap(tab, right, cur_y, Some(grab));
+                        cx.notify();
+                        return;
+                    }
+                    this.minimap_drag = None;
+                }
                 if let Some((split, grab)) = this.terminal_drag {
                     if left_held {
                         this.drag_terminal_scrollbar(split, cur_y, grab);
@@ -22377,7 +22902,8 @@ impl Render for NakrothRootWindow {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
-                    let mut changed = false;
+                    let mut changed = this.minimap_drag.take().is_some();
+                    changed |= this.performance.hud_drag.take().is_some();
                     if this.editor_mouse_selecting {
                         this.editor_mouse_selecting = false;
                         changed = true;
@@ -22609,7 +23135,7 @@ impl Render for NakrothRootWindow {
         if self.review_note_target.is_some() {
             root = root.child(v113_features::render_review_note_modal(self, cx));
         }
-        if let Some(conflict) = self.disk_conflict_prompt.clone() {
+        if let Some(conflict) = self.disk_conflicts.first().cloned() {
             root = root.child(v113_features::render_disk_conflict_modal(self, &conflict, cx));
         }
         if self.confirm_close_modal_open || !self.pending_tab_close.is_empty() {
@@ -22630,47 +23156,11 @@ impl Render for NakrothRootWindow {
         if let Some(ctx_menu) = self.active_context_menu.clone() {
             root = root.child(context_menus::render_context_menu_overlay(self, &ctx_menu, cx));
         }
-        if self.frame_hud.visible {
-            let fps = self.frame_hud.avg_fps();
-            let p95 = self.frame_hud.p95_ms();
-            let mut spark = ui::h_flex().gap(px(1.5)).items_end().h(px(18.0));
-            for &ms in self.frame_hud.samples_ms.iter().rev().take(28).rev() {
-                let bh = ((ms / 20.0) * 18.0).clamp(2.0, 18.0);
-                spark = spark.child(
-                    div()
-                        .w(px(3.0))
-                        .h(px(bh))
-                        .bg(if ms > 16.6 { t.accent_danger } else { t.accent_emerald }),
-                );
-            }
-            root = root.child(
-                v_flex()
-                    .absolute()
-                    .right(px(14.0))
-                    .top(px(46.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .gap(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(t.bg_popover)
-                    .border_1()
-                    .border_color(palette.primary)
-                    .occlude()
-                    .child(
-                        div()
-                            .font_family(resolved_mono_font("JetBrains Mono"))
-                            .text_size(px(10.5))
-                            .text_color(t.text_primary)
-                            .child(format!(
-                                "HUD {:.0} FPS · p95 {:.1}ms · {} · Zoom {:.0}%",
-                                fps,
-                                p95,
-                                self.status.ram_label,
-                                self.ui_zoom.scale * 100.0
-                            )),
-                    )
-                    .child(spark),
-            );
+        if let Some(target) = &self.pending_delete {
+            root = root.child(context_menus::render_delete_confirmation(self, target, cx));
+        }
+        if self.frame_hud.visible && !self.confirm_close_modal_open && self.pending_delete.is_none() && self.pending_tab_close.is_empty() {
+            root = root.child(self.render_fps_hud(cx));
         }
         if let Some(tip) = update_ui::render_topbar_update_tooltip(self) {
             root = root.child(tip);
@@ -22911,7 +23401,7 @@ impl Render for NakrothRootWindow {
                 d.animated_frames
                     .iter()
                     .find(|(p, _)| p == &lb.path)
-                    .map(|(_, frames)| frames[d.anim_tick % frames.len()].clone())
+                    .map(|(_, frames)| frames[agent_panel::idle::preview_index(frames,d.anim_tick)].clone())
             });
             let gallery_len = self.standalone_ext_detail.as_ref().map(|d| d.readme.media_images.len()).unwrap_or(0);
             let url_open = lb.raw_url.clone();
@@ -23140,6 +23630,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nk24_parallel_thread_turns_are_independent() {
+        let mut runs = std::collections::HashMap::new();
+        for (root, chat, id) in [("a", false, "1"), ("b", false, "1"), ("a", true, "1"), ("a", true, "2")] {
+            let mut run = super::AgentRuntime::default();
+            run.begin_turn();
+            runs.insert(super::RunKey::new(root, chat, id), run);
+        }
+        assert_eq!(runs.len(), 4);
+        let target = super::RunKey::new("a", true, "1");
+        let first = runs[&target].ai_cancel_flag.clone();
+        let approval = runs[&target].approval_id("1");
+        assert_ne!(approval, runs[&super::RunKey::new("a", true, "2")].approval_id("1"));
+        runs.get_mut(&target).unwrap().prompt_queue.push(super::QueuedPrompt {
+            text: "next".into(), in_chat: true, automatic: false, project_path: "a".into(), thread_id: "1".into(),
+            attachments: vec![super::ContextAttachment { label: "diff".into(), kind: super::ContextAttachmentKind::GitDiff }],
+        });
+        runs.get_mut(&target).unwrap().cancel();
+        assert!(first.load(std::sync::atomic::Ordering::SeqCst));
+        for (key, run) in &runs {
+            assert_eq!(run.mascot_agent_running, *key != target);
+            assert_eq!(run.ai_turn_started_at.is_some(), *key != target);
+            assert_eq!(run.prompt_queue.is_empty(), *key != target);
+            assert!(run.retained());
+            assert_eq!(run.ai_cancel_flag.load(std::sync::atomic::Ordering::SeqCst), *key == target);
+        }
+        runs.get_mut(&target).unwrap().begin_turn();
+        assert!(!runs[&target].owns(&first));
+        assert_ne!(approval, runs[&target].approval_id("1"));
+        let run = runs.get_mut(&target).unwrap();
+        run.finish_turn();
+        assert_eq!(run.prompt_queue.pop().unwrap().attachments[0].label, "diff");
+        assert!(!run.retained());
+    }
+
+    #[test]
+    fn nk27_restore_repairs_duplicate_ids_without_renaming_valid_threads() {
+        let mut threads = ["chat-3", "chat-3", "", "chat-7"].map(|id| super::AgentThread::new(id, "title", "chat"));
+        super::agent_runtime::normalize_thread_ids(&mut threads, "chat");
+        let ids = threads.each_ref().map(|thread| thread.id.clone());
+        assert_eq!(ids[0], "chat-3");
+        assert_eq!(ids[3], "chat-7");
+        assert_ne!(ids[1], ids[0]);
+        assert_ne!(ids[1], ids[2]);
+        assert!(!ids[2].is_empty());
+        super::agent_runtime::normalize_thread_ids(&mut threads, "chat");
+        assert_eq!(threads.map(|thread| thread.id), ids);
     }
 
     #[test]
@@ -23407,6 +23946,15 @@ mod tests {
             let p = ProjectColorPalette::from_kind(*c);
             assert!(p.primary.a > 0.9);
         }
+    }
+
+    #[test]
+    fn nk02_split_focus_keeps_the_primary_webview_displayed() {
+        use super::displayed_editor_tab_idx;
+        assert_eq!(displayed_editor_tab_idx(Some(1), Some(0), Some(1)), Some(0));
+        assert_eq!(displayed_editor_tab_idx(Some(1), Some(0), None), Some(1));
+        assert_eq!(displayed_editor_tab_idx(Some(1), None, Some(1)), Some(1));
+        assert_eq!(displayed_editor_tab_idx(None, Some(0), Some(1)), None);
     }
 
     #[test]

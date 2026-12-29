@@ -15,6 +15,20 @@ pub(super) fn dispatch(
     };
     let text = |i: usize| get(i).as_str().unwrap_or_default().to_owned();
     let reply = match (proxy, method) {
+        ("MainThreadCommands", "$executeCommand") if text(0).starts_with("_zed.") => {
+            let root = session.files.root();
+            let result = session.zed_extensions.request(&text(0), &get(1)[0],
+                session.trust.allows_tasks(root), root, || session.files.configuration(&Value::Null));
+            match result {
+                Ok(value) => Reply::Json(value),
+                Err(err) => {
+                    session.send(rpc::encode(&Message::ReplyErr { req, error: Some(json!({
+                        "$isError":true, "name":"Error", "message":err.to_string(), "stack":""
+                    })) }))?;
+                    return Ok(true);
+                }
+            }
+        }
         ("MainThreadCommands", "$fireCommandActivationEvent") => Reply::Empty,
         ("MainThreadExtensionService", "$setPerformanceMarks" | "$acquireExtensionLock") => {
             Reply::Json(json!(true))
@@ -26,51 +40,36 @@ pub(super) fn dispatch(
             });
             Reply::Empty
         }
-        (
-            "MainThreadLanguages",
-            "$setLanguageStatus" | "$removeLanguageStatus" | "$changeLanguage",
-        ) => Reply::Empty,
-        ("MainThreadLanguages", "$computeFullSyntaxHighlighting") => {
-            let uri = get(0);
-            let language = text(1);
-            let file = editor::file_path(&uri).unwrap_or_default();
-            let text = std::fs::read_to_string(&file).unwrap_or_default();
-            let mut tokens = Vec::new();
-            for (row, line) in text.lines().enumerate() {
-                for (col, part) in line.char_indices() {
-                    let kind = if part.is_ascii_digit() {
-                        3
-                    } else if part.is_alphabetic() {
-                        6
-                    } else {
-                        0
-                    };
-                    if kind != 0 {
-                        tokens.push(json!([col as u64 + 1, 1, kind, language]));
-                    }
-                }
-                tokens.push(json!([
-                    row as u64 + 1,
-                    line.chars().count() as u64 + 1,
-                    0,
-                    language
-                ]));
-                tokens.push(json!([row as u64 + 2, 1, 0, language]));
+        ("MainThreadLanguages", "$setLanguageStatus" | "$removeLanguageStatus") => {
+            if let Some(handle) = get(0).as_u64() {
+                let value = if method == "$setLanguageStatus" { get(1) } else { Value::Null };
+                session.emit(Event::LanguageStatus { handle, value });
             }
-            Reply::Json(json!({ "tokens": tokens, "containsSemanticTokens": false }))
+            Reply::Empty
         }
-        (
-            "MainThreadWorkspace",
-            "$requestWorkspaceTrust" | "$isResourceTrusted" | "$resolveDecoding",
-        ) => Reply::Json(json!(true)),
-        ("MainThreadWorkspace", "$updateWorkspaceFolders" | "$save" | "$saveAll") => {
-            if matches!(method, "$save" | "$saveAll") {
-                session.emit(Event::OpenFile {
-                    path: String::new(),
-                });
-            }
-            Reply::Json(json!(matches!(method, "$save" | "$saveAll")))
+        ("MainThreadWorkspace", "$resolveDecoding" | "$resolveEncoding" | "$validateDetectedEncoding") => {
+            let options = get(if method == "$validateDetectedEncoding" { 2 } else { 1 });
+            let explicit = options["encoding"].as_str().filter(|s| !s.is_empty());
+            let files = &session.workbench.file_settings;
+            let detected = get(1);
+            let name = explicit.or_else(|| detected.as_str())
+                .or_else(|| files["encoding"].as_str()).unwrap_or("utf8");
+            let normalized = name.to_ascii_lowercase();
+            let encoding = match normalized.as_str() {
+                "utf-8" | "utf8bom" => "utf8",
+                "utf-16le" | "utf16" => "utf16le",
+                "utf-16be" => "utf16be",
+                other => other,
+            };
+            Reply::Json(match method {
+                "$resolveEncoding" => json!({"encoding":encoding, "addBOM":normalized == "utf8bom" || matches!(encoding,"utf16le" | "utf16be")}),
+                "$resolveDecoding" => json!({"preferredEncoding":encoding,
+                    "guessEncoding":explicit.is_none() && files["autoGuessEncoding"] == true,
+                    "candidateGuessEncodings":files["candidateGuessEncodings"].as_array().cloned().unwrap_or_default()}),
+                _ => json!(encoding),
+            })
         }
+        ("MainThreadWorkspace", "$updateWorkspaceFolders") => Reply::Json(json!(false)),
         ("MainThreadWorkspace", "$getWorkspaceFolderLocations") => {
             let folder = workspace(&session.files.root());
             Reply::Json(json!([folder]))
@@ -85,13 +84,6 @@ pub(super) fn dispatch(
             })
         }
         ("MainThreadUriOpeners", "$registerUriOpener" | "$unregisterUriOpener") => Reply::Empty,
-        ("MainThreadProgress", "$startProgress") => {
-            Reply::Json(json!(get(1)["id"].as_u64().unwrap_or(0)))
-        }
-        ("MainThreadProgress", "$progressReport" | "$progressEnd") => Reply::Empty,
-        ("MainThreadDialogs", "$showOpenDialog" | "$showSaveDialog") => {
-            Reply::Empty
-        }
         ("MainThreadConsole", "$logExtensionHostMessage") => {
             let msg = get(0);
             session.emit(Event::Log {

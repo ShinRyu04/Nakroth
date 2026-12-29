@@ -3,6 +3,9 @@
 // Storage and disk methods follow main_thread_storage.rs and main_thread_files.rs.
 use super::*;
 use sha2::{Digest, Sha256};
+mod preferences;
+#[cfg(windows)]
+pub(crate) use preferences::extension_secret;
 use std::fs;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -22,6 +25,8 @@ struct Scope {
     allowed: Vec<PathBuf>,
     state: PathBuf,
     project: String,
+    #[cfg(windows)]
+    extensions: std::collections::HashSet<String>,
 }
 pub(super) struct Services {
     scope: Arc<Scope>,
@@ -119,8 +124,9 @@ impl Services {
                 .ok()
             })
             .unwrap_or_default();
+        let (user,project)=self.preference_model(project);
         let empty = model(Map::new());
-        json!({"defaults":model(defaults),"policy":empty,"application":empty,"userLocal":empty,"userRemote":empty,"workspace":model(project),"folders":[],"layout":empty,"configurationScopes":[]})
+        json!({"defaults":model(defaults),"policy":empty,"application":empty,"userLocal":user,"userRemote":empty,"workspace":project,"folders":[],"layout":empty,"configurationScopes":[]})
     }
 }
 
@@ -149,7 +155,9 @@ impl Services {
         extensions: &[(String, PathBuf, PathBuf)],
     ) -> Result<Self> {
         let (send, replies) = mpsc::channel();
-        let mut allowed = vec![root.canonicalize()?, state.canonicalize()?];
+        // Windows tempfile persistence needs extended paths for deeply nested storage.
+        let state = state.canonicalize()?;
+        let mut allowed = vec![root.canonicalize()?, state.clone()];
         allowed.extend(
             extensions
                 .iter()
@@ -167,6 +175,8 @@ impl Services {
                 allowed,
                 state,
                 project: workspace_id(root),
+                #[cfg(windows)]
+                extensions: extensions.iter().map(|e|e.0.to_ascii_lowercase()).collect(),
             }),
             send,
             replies,
@@ -187,6 +197,33 @@ impl Services {
             .replace("\r\n", "\n"))
     }
 
+    pub(super) fn queue_document_diff(&mut self, req: u32, job: Option<document_diff::Comparison>) -> Result<()> {
+        let Some(job) = job else {
+            self.send.send(respond(req, Err(anyhow!("Diff requires two open documents up to 4 MiB each"))))?;
+            return Ok(());
+        };
+        self.queue_text_job(req, move || job.run())
+    }
+
+    pub(super) fn queue_text_job(&mut self, req: u32, job: impl FnOnce() -> Result<Reply> + Send + 'static) -> Result<()> {
+        if self.searches.len() >= 4 {
+            self.send.send(respond(req, Err(anyhow!("Too many concurrent extension operations"))))?;
+            return Ok(());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.searches.insert(req, cancel.clone());
+        let send = self.send.clone();
+        let wake = self.wake.clone();
+        let started = std::thread::Builder::new().name("nakroth-extension-text".into()).spawn(move || {
+            let result = if cancel.load(Ordering::Acquire) { Err(anyhow!("Canceled")) } else { job() };
+            let result = if cancel.load(Ordering::Acquire) { Err(anyhow!("Canceled")) } else { result };
+            let _ = send.send(respond(req, result));
+            if let Some(wake) = wake { wake(); }
+        });
+        if let Err(error) = started { self.send.send(respond(req, Err(error.into())))?; }
+        Ok(())
+    }
+
     pub fn cancel(&mut self, req: u32) {
         if let Some(flag) = self.searches.get(&req) {
             flag.store(true, Ordering::Release);
@@ -205,6 +242,13 @@ impl Services {
             _ => &Value::Null,
         };
         let reply = match (proxy, method) {
+            ("MainThreadLocalization", "$fetchBundleContents") => {
+                let resource=get(0);
+                editor::file_path(resource).map(PathBuf::from).filter(|p| p.file_name().and_then(|n|n.to_str()).is_some_and(|file|file.starts_with("bundle.l10n.") && file.ends_with(".json")))
+                    .and_then(|path|path.canonicalize().ok()).filter(|p|self.scope.allowed.iter().skip(2).any(|root|p.starts_with(root)))
+                    .ok_or_else(||anyhow!("Invalid extension bundle"))
+                    .and_then(|path|{ensure!(fs::metadata(&path)?.len()<=4*1024*1024,"Translation bundle too large");Ok(Reply::Json(Value::String(fs::read_to_string(path)?)))})
+            }
             ("MainThreadPower", _) => {
                 let args = [get(0).clone()];
                 power::request(&mut self.blockers, method, &args).map(Reply::Json).map_err(|e| anyhow!(e))

@@ -69,7 +69,7 @@ class Uri {
     if (this.scheme === 'file') {
       return 'file:///' + this.fsPath.replace(/\\/g, '/').replace(/^\/+/, '');
     }
-    return `${this.scheme}://${this.authority}${this.path}${this.query ? '?' + this.query : ''}`;
+    return `${this.scheme}:${this.authority ? '//' + this.authority : ''}${this.path}${this.query ? '?' + this.query : ''}${this.fragment ? '#' + this.fragment : ''}`;
   }
   with(c) {
     return new Uri(
@@ -94,6 +94,8 @@ class Uri {
       } catch (_) {}
     }
     if (str.startsWith('file://')) return Uri.file(str.replace(/^file:\/\/\/?/, ''));
+    const custom = /^([a-zA-Z][\w+.-]*):(?:\/\/([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/.exec(str);
+    if (custom && custom[1].length > 1) return new Uri(custom[1], custom[2], custom[3], custom[4], custom[5]);
     return new Uri('file', '', str, '', '');
   }
   static joinPath(base, ...segs) { return Uri.file(path.join(base.fsPath || base.path || '', ...segs)); }
@@ -146,13 +148,13 @@ class WorkspaceEdit {
   replace(uri, range, newText) { this._push(uri, TextEdit.replace(range, newText)); }
   insert(uri, pos, newText) { this._push(uri, TextEdit.insert(pos, newText)); }
   delete(uri, range) { this._push(uri, TextEdit.delete(range)); }
-  set(uri, edits) { this._edits.set(uri.fsPath || String(uri), edits); }
+  set(uri, edits) { this._edits.set(uri.toString(), [uri, edits]); }
   _push(uri, edit) {
-    const k = uri.fsPath || String(uri);
-    if (!this._edits.has(k)) this._edits.set(k, []);
-    this._edits.get(k).push(edit);
+    const key = uri.toString();
+    if (!this._edits.has(key)) this.set(uri, []);
+    this._edits.get(key)[1].push(edit);
   }
-  entries() { return Array.from(this._edits.entries()).map(([k, v]) => [Uri.file(k), v]); }
+  entries() { return Array.from(this._edits.values()); }
 }
 
 const DiagnosticSeverity = { Error: 0, Warning: 1, Information: 2, Hint: 3 };
@@ -216,10 +218,24 @@ class MarkdownString {
 }
 class Hover { constructor(contents, range) { this.contents = contents; this.range = range; } }
 class ThemeColor { constructor(id) { this.id = id; } }
+class FileDecoration {
+  constructor(badge, tooltip, color) { Object.assign(this, {badge, tooltip, color}); }
+}
 class ThemeIcon { constructor(id, color) { this.id = id; this.color = color; } }
 class SnippetString { constructor(value = '') { this.value = value; } }
 class Location { constructor(uri, rangeOrPos) { this.uri = uri; this.range = rangeOrPos; } }
 class RelativePattern { constructor(base, pattern) { this.base = base; this.pattern = pattern; } }
+class DataTransferItem {
+  constructor(value) { this.value = value; }
+  async asString() { return typeof this.value === 'string' ? this.value : JSON.stringify(this.value); }
+  asFile() { return undefined; }
+}
+class DataTransfer extends Map {
+  get(type) { return super.get(type.toLowerCase()); }
+  set(type,item) { return super.set(type.toLowerCase(),item); }
+  has(type) { return super.has(type.toLowerCase()); }
+  delete(type) { return super.delete(type.toLowerCase()); }
+}
 class TreeItem {
   constructor(label, collapsibleState = 0) {
     this.label = label;
@@ -269,10 +285,21 @@ const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 };
 const UIKind = { Desktop: 1, Web: 2 };
 const ExtensionMode = { Production: 1, Development: 2, Test: 3 };
 class CancellationTokenSource {
-  constructor() { this.token = { isCancellationRequested: false, onCancellationRequested: new EventEmitter().event }; }
-  cancel() { this.token.isCancellationRequested = true; }
-  dispose() {}
+  constructor() {
+    this.emitter = new EventEmitter();
+    this.token = { isCancellationRequested: false, onCancellationRequested: this.emitter.event };
+  }
+  cancel() {
+    if (this.token.isCancellationRequested) return;
+    this.token.isCancellationRequested = true;
+    this.emitter.fire(undefined);
+    this.emitter.dispose();
+  }
+  dispose() { this.emitter.dispose(); }
 }
+
+const progressTasks = new Map();
+let progressSequence = 0;
 
 let workspaceRoot = process.cwd();
 let stateRoot = path.join(__dirname, 'state');
@@ -280,6 +307,7 @@ const docs = new Map();
 const registeredCommands = new Map();
 const formatProviders = [];
 const formatRequests = new WeakMap();
+const pendingWorkspaceEdits = new Map();
 const completionProviders = [];
 const hoverProviders = [];
 const inlineCompletionProviders = [];
@@ -297,11 +325,192 @@ const contextKeys = new Map();
 const configDefaults = {};
 let persistedConfig = {};
 let activeEditor = undefined;
+let nextDecorationId = 0;
+const decorationKeys = new Set();
+const knownLanguages = new Set(['plaintext']);
+let languageStatusSequence = 0;
+const languageStatusIds = new Set();
+let languageConfigId = 0;
+const fileProviders = new Map();
+async function provideFileDecorations({handle, sequence, paths}) {
+  const entry = fileProviders.get(handle);
+  if (!entry) return;
+  entry.pending?.cancel();
+  const source = entry.pending = new CancellationTokenSource();
+  const data = {};
+  try {
+    await Promise.all(paths.slice(0,128).map(async (path, index) => {
+      try {
+        const value = await extensionOwner.run(entry.owner, () => entry.provider.provideFileDecoration(Uri.file(path), source.token));
+        if (value) data[index] = [!!value.propagate, value.tooltip, value.badge, value.color];
+      } catch { /* A failed label must not discard the rest of the batch. */ }
+    }));
+    if (entry.pending === source && !source.token.isCancellationRequested && fileProviders.get(handle) === entry) {
+      send({type:'file_decoration',action:'result',handle,sequence,data});
+    }
+  } finally {
+    if (entry.pending === source) entry.pending = undefined;
+    source.dispose();
+  }
+}
 
 // 2-way RPC pending promises for showQuickPick & showInputBox
 let nextRpcId = 1;
 const pendingQuickPicks = new Map();
 const pendingInputBoxes = new Map();
+class TabInputText { constructor(uri) { this.uri = uri; } }
+class TabInputWebview { constructor(viewType) { this.viewType = viewType; } }
+const tabChanges = new EventEmitter(), groupChanges = new EventEmitter();
+const tabCloseRequests = new Map(), tabIds = new WeakMap();
+const groupStates = new Map();
+function newGroup(dto) {
+  const state = {dto, rows:[]};
+  state.api = Object.freeze({
+    get isActive() { return state.dto.isActive; },
+    get viewColumn() { return state.dto.viewColumn + 1; },
+    get tabs() { return Object.freeze(state.rows.map(row => row.tab)); },
+    get activeTab() { return state.rows.find(row => row.dto.isActive)?.tab; }
+  });
+  groupStates.set(dto.groupId, state);
+  return state;
+}
+newGroup({groupId:0, viewColumn:0, isActive:true});
+const editorTabGroups = {
+  get all() { return Object.freeze(Array.from(groupStates.values(), state => state.api)); },
+  get activeTabGroup() { return this.all.find(group => group.isActive); },
+  onDidChangeTabs:tabChanges.event, onDidChangeTabGroups:groupChanges.event,
+  async close(target, preserveFocus) {
+    const list = Array.isArray(target) ? target : [target];
+    if (!list.length) return true;
+    const groups = Array.from(groupStates.values());
+    const group = groups.some(state => state.api === list[0]);
+    const ids = list.map(t => group ? groups.find(state => state.api === t)?.dto.groupId : tabIds.get(t));
+    if (ids.some(id => id == null)) return false;
+    const request = crypto.randomUUID();
+    return new Promise(resolve => {
+      tabCloseRequests.set(request, resolve);
+      send({type:'close_tabs',request,group,ids,preserveFocus});
+    });
+  }
+};
+function acceptTabOperations(operations, groups) {
+  if (groups) {
+    const changes = {opened:[],closed:[],changed:[]};
+    const tabs = {opened:[],closed:[],changed:[]};
+    for (const [id, state] of groupStates) {
+      if (groups.some(g => g.groupId === id)) continue;
+      groupStates.delete(id);
+      changes.closed.push(state.api);
+      for (const row of state.rows) { tabIds.delete(row.tab); tabs.closed.push(row.tab); }
+    }
+    for (const dto of groups) {
+      let state = groupStates.get(dto.groupId);
+      if (!state) { state = newGroup(dto); changes.opened.push(state.api); }
+      else { state.dto = dto; changes.changed.push(state.api); }
+      const previous = new Map(state.rows.map(row => [row.dto.id, row]));
+      state.rows = dto.tabs.map(tab => {
+        const row = previous.get(tab.id);
+        if (!row) return newTab(state, tab, tabs);
+        previous.delete(tab.id);
+        if (row.dto.label !== tab.label || row.dto.isDirty !== tab.isDirty || row.dto.isActive !== tab.isActive ||
+            row.dto.isPinned !== tab.isPinned || row.dto.isPreview !== tab.isPreview) tabs.changed.push(row.tab);
+        row.dto = tab;
+        return row;
+      });
+      for (const row of previous.values()) { tabIds.delete(row.tab); tabs.closed.push(row.tab); }
+    }
+    groupChanges.fire(changes);
+    if (tabs.opened.length || tabs.closed.length || tabs.changed.length) tabChanges.fire(tabs);
+  }
+  for (const {kind,index,oldIndex,groupId,tabDto:dto} of operations) {
+    const state = groupStates.get(groupId);
+    if (!state) continue;
+    const tabRows = state.rows;
+    const change = {opened:[],closed:[],changed:[]};
+    if (kind === 0) {
+      tabRows.splice(index,0,newTab(state, dto, change));
+    } else if (kind === 1) {
+      const [row] = tabRows.splice(index,1);
+      if (!row) continue;
+      tabIds.delete(row.tab);
+      change.closed.push(row.tab);
+    } else {
+      if (kind === 3) tabRows.splice(index,0,...tabRows.splice(oldIndex,1));
+      const row = tabRows[index];
+      if (!row || row.dto.id !== dto.id) continue;
+      row.dto = dto;
+      change.changed.push(row.tab);
+    }
+    if (dto.isActive && kind !== 1) for (const row of tabRows) {
+      if (row.dto.id !== dto.id) row.dto.isActive = false;
+    }
+    tabChanges.fire(change);
+  }
+}
+function newTab(state, dto, change) {
+      const resource = dto.input.uri;
+      const input = dto.input.kind === 1 ? new TabInputText(resource.scheme === 'file'
+        ? Uri.file(resource.path.replace(/^\/(?=[A-Za-z]:\/)/, ''))
+        : new Uri(resource.scheme,resource.authority,resource.path,resource.query,resource.fragment)) :
+        dto.input.kind === 7 ? new TabInputWebview(dto.input.viewType) : undefined;
+      const row = {dto};
+      row.tab = Object.freeze({group:state.api,input,
+        get label(){return row.dto.label},get isActive(){return row.dto.isActive},get isDirty(){return row.dto.isDirty},
+        get isPinned(){return row.dto.isPinned},get isPreview(){return row.dto.isPreview}
+      });
+      tabIds.set(row.tab,dto.id);
+      change.opened.push(row.tab);
+      return row;
+}
+let syntaxColors = [];
+const syntaxChanged = new EventEmitter();
+const pendingSyntax = new Map();
+async function computeFullSyntaxHighlighting(source, languageId) {
+  if (typeof source !== 'string' || typeof languageId !== 'string') throw new TypeError('Expected source text and language ID');
+  const request = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    pendingSyntax.set(request, result => result ? resolve(result) : reject(new Error('Syntax highlighting failed')));
+    send({type:'syntax_highlight', request, source, languageId, colors:syntaxColors});
+  });
+}
+const pendingDiffs = new Map();
+function getTextDiff(original, modified, options = {}, token) {
+  const request = crypto.randomUUID();
+  const promise = new Promise((resolve, reject) => {
+    const cancel = () => {
+      pendingDiffs.delete(request);
+      const error = new Error('Canceled'); error.name = 'Canceled'; reject(error);
+    };
+    if (token?.isCancellationRequested) return cancel();
+    const subscription = token?.onCancellationRequested(cancel);
+    pendingDiffs.set(request, reply => {
+      subscription?.dispose();
+      if (!reply.result) return reject(new Error('Document comparison failed'));
+      resolve(reply.result);
+    });
+    send({type:'document_diff',request,original:original.getText(),modified:modified.getText(),options});
+  });
+  const range = r => new Range(r.startLineNumber - 1,r.startColumn - 1,r.endLineNumber - 1,r.endColumn - 1);
+  const map = change => ({originalRange:range(change.originalRange),modifiedRange:range(change.modifiedRange),
+    innerChanges:change.innerChanges?.map(map)});
+  return {
+    changes: {async *[Symbol.asyncIterator]() {for (const change of (await promise).changes) yield map(change)}},
+    complete: promise.then(result => ({identical:result.identical,mayBeIncomplete:result.quitEarly,
+      moves:result.moves.map(m=>({...map(m),changes:m.changes.map(map)}))})),
+  };
+}
+const pendingDialogs = new Map();
+function requestDialog(save, options = {}) {
+  const request = crypto.randomUUID();
+  const defaultPath = options.defaultUri?.scheme === 'file' ? options.defaultUri.fsPath : undefined;
+  return new Promise(resolve => {
+    pendingDialogs.set(request, paths => {
+      const selected = (paths || []).map(path => Uri.file(path));
+      resolve(save ? selected[0] : selected.length ? selected : undefined);
+    });
+    send({type:'file_dialog', request, save, options:{...options,defaultPath}});
+  });
+}
 
 function configFilePath() {
   try { fs.mkdirSync(stateRoot, { recursive: true }); } catch (_) {}
@@ -341,14 +550,112 @@ const onDidSaveDoc = new EventEmitter();
 const onDidCloseDoc = new EventEmitter();
 const onDidChangeConfig = new EventEmitter();
 const onDidChangeWorkspaceFolders = new EventEmitter();
+const workspaceTrustGranted = new EventEmitter();
+let trustedRoot, trustPending;
+function canonicalFolder(folder) {
+  try { return fs.realpathSync.native(folder); } catch { return undefined; }
+}
+function isResourceTrusted(resource) {
+  if (!trustedRoot || resource?.scheme !== 'file' || resource.authority || !path.isAbsolute(resource.fsPath || '')) return false;
+  const target = canonicalFolder(resource.fsPath);
+  if (!target) return false;
+  const relative = path.relative(trustedRoot, target);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+async function requestWorkspaceTrust() {
+  const root = canonicalFolder(workspaceRoot);
+  if (!root) return false;
+  if (trustedRoot === root) return true;
+  if (trustPending) return trustPending;
+  const pending = vscodeShim.window.showQuickPick(['Keep restricted', 'Trust this folder'], {
+    title:'Trust this workspace for this session?', placeHolder:root
+  }).then(choice => {
+    if (trustPending !== pending || choice !== 'Trust this folder' || root !== canonicalFolder(workspaceRoot)) return false;
+    trustedRoot = root;
+    workspaceTrustGranted.fire();
+    return true;
+  });
+  trustPending = pending;
+  try { return await pending; } finally { if (trustPending === pending) trustPending = undefined; }
+}
 const documentContentProviders = new Map();
+const virtualDocuments = new Map();
+function virtualDocumentEvent(document, reveal) {
+  send({type:'virtual_document',path:document.fileName,resource:document.uri,text:document.getText(),reveal});
+}
+async function readVirtual(entry, uri) {
+  const key = uri.toString();
+  const previous = entry.pending.get(key);
+  previous?.cancel();
+  const source = new CancellationTokenSource();
+  entry.pending.set(key, source);
+  try {
+    const value = await extensionOwner.run(entry.owner, () => entry.provider.provideTextDocumentContent(uri, source.token));
+    if (source.token.isCancellationRequested || entry.pending.get(key) !== source || documentContentProviders.get(uri.scheme) !== entry) return;
+    if (typeof value !== 'string' || Buffer.byteLength(value) > 4*1024*1024) throw Error('Virtual document unavailable');
+    return value.replace(/\r\n/g,'\n');
+  } finally {
+    if (entry.pending.get(key) === source) entry.pending.delete(key);
+    source.dispose();
+  }
+}
 const onDidChangeActiveEditor = new EventEmitter();
+const visibleEditorsChanged = new EventEmitter();
+const editorSelectionsChanged = new EventEmitter();
+const editorOptionsChanged = new EventEmitter();
+const documentOptions = new WeakMap();
+function bindEditorOptions(editor, document) {
+  let state = documentOptions.get(document);
+  if (!state) {
+    const defaults = {tabSize:4,indentSize:4,originalIndentSize:'tabSize',insertSpaces:true,cursorStyle:1,lineNumbers:1};
+    state = {defaults, values:{...defaults}};
+    documentOptions.set(document,state);
+  }
+  const update = patch => {
+    if (docs.get(document.fileName) !== document || !patch) return;
+    const next = {...state.values};
+    for (const [key,min,max] of [['tabSize',1,8],['indentSize',1,8],['cursorStyle',1,6],['lineNumbers',0,3]]) {
+      const raw = patch[key];
+      const n = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+      if (Number.isInteger(n) && n >= min && n <= max) next[key === 'indentSize' ? 'originalIndentSize' : key] = n;
+    }
+    if (patch.indentSize === 'tabSize') next.originalIndentSize = 'tabSize';
+    if (patch.tabSize === 'auto') next.tabSize = state.defaults.tabSize;
+    if (patch.insertSpaces === 'auto') next.insertSpaces = state.defaults.insertSpaces;
+    else if (typeof patch.insertSpaces === 'boolean') next.insertSpaces = patch.insertSpaces;
+    next.indentSize = next.originalIndentSize === 'tabSize' ? next.tabSize : next.originalIndentSize;
+    if (Object.keys(next).every(k => state.values[k] === next[k])) return;
+    state.values = next;
+    const overrides = Object.fromEntries(Object.entries(next).filter(([key, value]) =>
+      key !== 'indentSize' && value !== state.defaults[key]));
+    send({type:'editor_options',path:document.fileName,options:overrides});
+    editorOptionsChanged.fire({textEditor:editor,options:{...next}});
+  };
+  const options = {};
+  for (const key of ['tabSize','indentSize','insertSpaces','cursorStyle','lineNumbers']) {
+    Object.defineProperty(options,key,{enumerable:true,get:()=>state.values[key],set:value=>update({[key]:value})});
+  }
+  Object.defineProperty(editor,'options',{get:()=>options,set:update});
+}
 const onDidChangeColorTheme = new EventEmitter();
 
 function makeTextDocument(filePath, languageId, text) {
   let content = text || '';
-  let lines;
-  const getLines = () => lines ??= content.split(/\r?\n/);
+  let lines, starts;
+  const getLines = () => {
+    if (!lines) {
+      starts = [0];
+      lines = [];
+      const breaks = /\r\n|\r|\n/g;
+      let m;
+      while ((m = breaks.exec(content))) {
+        lines.push(content.slice(starts[lines.length], m.index));
+        starts.push(breaks.lastIndex);
+      }
+      lines.push(content.slice(starts[lines.length]));
+    }
+    return lines;
+  };
   return {
     uri: Uri.file(filePath),
     fileName: filePath,
@@ -356,22 +663,11 @@ function makeTextDocument(filePath, languageId, text) {
     version: 1,
     isDirty: false,
     isUntitled: false,
-    eol: 1,
+    get eol() { return content.includes('\r\n') ? 2 : 1; },
     get lineCount() { return getLines().length; },
     getText(range) {
       if (!range) return content;
-      const lines = getLines();
-      if (range.start.line === range.end.line) {
-        return (lines[range.start.line] || '').slice(range.start.character, range.end.character);
-      }
-      const out = [];
-      for (let r = range.start.line; r <= range.end.line && r < lines.length; r++) {
-        let ln = lines[r];
-        if (r === range.start.line) ln = ln.slice(range.start.character);
-        else if (r === range.end.line) ln = ln.slice(0, range.end.character);
-        out.push(ln);
-      }
-      return out.join('\n');
+      return content.slice(this.offsetAt(range.start), this.offsetAt(range.end));
     },
     lineAt(lineOrPos) {
       const idx = typeof lineOrPos === 'number' ? lineOrPos : lineOrPos.line;
@@ -379,19 +675,21 @@ function makeTextDocument(filePath, languageId, text) {
       return { lineNumber: idx, text: ln, range: new Range(idx, 0, idx, ln.length), isEmptyOrWhitespace: !ln.trim() };
     },
     positionAt(offset) {
-      let rem = offset;
       const lines = getLines();
-      for (let r = 0; r < lines.length; r++) {
-        if (rem <= lines[r].length) return new Position(r, rem);
-        rem -= lines[r].length + 1;
+      offset = Math.max(0, Math.min(content.length, Math.floor(offset)));
+      let lo = 0, hi = starts.length;
+      while (lo + 1 < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (starts[mid] <= offset) lo = mid;
+        else hi = mid;
       }
-      return new Position(Math.max(0, lines.length - 1), 0);
+      return new Position(lo, Math.min(lines[lo].length, offset - starts[lo]));
     },
     offsetAt(pos) {
-      let off = 0;
       const lines = getLines();
-      for (let r = 0; r < pos.line && r < lines.length; r++) off += lines[r].length + 1;
-      return off + pos.character;
+      if (pos.line < 0) return 0;
+      if (pos.line >= lines.length) return content.length;
+      return starts[pos.line] + Math.max(0, Math.min(lines[pos.line].length, pos.character));
     },
     getWordRangeAtPosition(pos, regex) {
       if (!pos) return undefined;
@@ -570,25 +868,36 @@ function makeWebviewPanel(panelId, viewType, title, owner = extensionOwner.getSt
   const onMsg = new EventEmitter();
   const onDispose = new EventEmitter();
   const onVis = new EventEmitter();
-  let htmlVal = '';
+  let htmlVal = '', description, badge, options = {};
+  const update = (field, value) => {
+    if (webviewPanels.get(panelId) === panel) send({type:'webview_meta', panel_id:panelId, field, value:value ?? null});
+  };
   const panel = {
     viewType,
-    title,
+    get title() { return title; },
+    set title(value) { title = String(value ?? ''); update('title', title); },
+    get description() { return description; },
+    set description(value) { description = value; update('description', value); },
+    get badge() { return badge; },
+    set badge(value) { badge = value; update('badge', value); },
     visible: true,
     active: true,
     onDidDispose: onDispose.event,
     onDidChangeViewState: onVis.event,
     onDidChangeVisibility: onVis.event,
-    show() { send({ type: 'webview_reveal', panel_id: panelId }); },
+    show() { panel.reveal(); },
     webview: {
-      options: { enableScripts: true, localResourceRoots: [] },
+      get options() { return options; },
+      set options(value) { options = value || {}; update('options', options); },
       get html() { return htmlVal; },
       set html(v) {
+        if (webviewPanels.get(panelId) !== panel) return;
         htmlVal = String(v || '');
         send({ type: 'webview_html', panel_id: panelId, title: panel.title, html: htmlVal });
       },
       onDidReceiveMessage: onMsg.event,
       postMessage(msg) {
+        if (webviewPanels.get(panelId) !== panel) return Promise.resolve(false);
         send({ type: 'webview_post_message', panel_id: panelId, payload: msg });
         return Promise.resolve(true);
       },
@@ -599,7 +908,7 @@ function makeWebviewPanel(panelId, viewType, title, owner = extensionOwner.getSt
       },
       cspSource: "'self'",
     },
-    reveal() { send({ type: 'webview_reveal', panel_id: panelId }); },
+    reveal() { if (webviewPanels.get(panelId) === panel) send({ type: 'webview_reveal', panel_id: panelId }); },
     dispose() {
       if (webviewPanels.get(panelId) !== panel) return;
       webviewPanels.delete(panelId);
@@ -608,7 +917,12 @@ function makeWebviewPanel(panelId, viewType, title, owner = extensionOwner.getSt
       onDispose.dispose(); onVis.dispose(); onMsg.dispose();
       send({type:'webview_dispose', panel_id:panelId});
     },
-    _emitMsg(msg) { onMsg.fire(msg); },
+    _setVisible(visible) {
+      if (webviewPanels.get(panelId) !== panel || panel.visible === visible) return;
+      panel.visible = panel.active = visible;
+      onVis.fire({ webviewPanel: panel });
+    },
+    _emitMsg(msg) { if (webviewPanels.get(panelId) === panel) onMsg.fire(msg); },
   };
   webviewPanels.set(panelId, panel);
   send({ type: 'webview_open', panel_id: panelId, view_type: viewType, title, owner });
@@ -616,38 +930,33 @@ function makeWebviewPanel(panelId, viewType, title, owner = extensionOwner.getSt
 }
 
 async function openRegisteredWebviewView(viewId, fallbackTitle) {
-  let prov = webviewViewProviders.get(viewId);
-  let targetId = viewId;
-  if (!prov) {
-    const low = String(viewId || '').toLowerCase();
-    for (const [k, v] of webviewViewProviders.entries()) {
-      if (k.toLowerCase().includes(low) || low.includes(k.toLowerCase())) {
-        prov = v;
-        targetId = k;
-        break;
-      }
-    }
-  }
-  if (!prov && webviewViewProviders.size === 1) {
-    const first = webviewViewProviders.entries().next().value;
-    targetId = first[0];
-    prov = first[1];
-  }
+  const prov = webviewViewProviders.get(viewId);
+  const targetId = viewId;
   if (prov && typeof prov.resolveWebviewView === 'function') {
-    const pid = 'view-' + targetId;
-    const existing = webviewPanels.get(pid);
+    const existing = prov.current;
     if (existing) {
       existing.reveal();
       return true;
     }
+    const pid = 'view-' + crypto.randomUUID();
     const panel = makeWebviewPanel(pid, targetId, fallbackTitle || targetId, prov.owner);
+    const source = new CancellationTokenSource();
+    prov.current = panel;
+    panel.onDidDispose(() => {
+      if (prov.current === panel) prov.current = undefined;
+      source.cancel();
+      source.dispose();
+    });
     try {
-      await prov.resolveWebviewView(panel, {}, new CancellationTokenSource().token);
-      return true;
+      await extensionOwner.run(prov.owner, () => prov.resolveWebviewView(panel, {}, source.token));
+      return prov.current === panel;
     } catch (e) {
-      send({ type: 'log', level: 'error', message: `resolveWebviewView(${targetId}): ${e && e.stack || e}` });
+      if (prov.current !== panel) return false;
+      send({type:'webview_failed', view_id:targetId, panel_id:pid, message:'The extension could not initialize this view.'});
+      return false;
     }
   }
+  send({type:'webview_failed',view_id:viewId,message:'The extension did not register this view.'});
   return false;
 }
 
@@ -684,18 +993,344 @@ async function walkWorkspaceFiles(root, include, exclude, limit, token) {
   return out;
 }
 
+const secretReplies = new Map();
+function extensionSecrets(handle) {
+  const changed = new EventEmitter();
+  function request(method, key, value) {
+    if (typeof key !== 'string' || (method === '$setPassword' && typeof value !== 'string')) {
+      return Promise.reject(new TypeError('Expected a string key and value'));
+    }
+    const request_id = crypto.randomUUID();
+    return new Promise((resolve,reject) => {
+      secretReplies.set(request_id, response => {
+        if (!response.ok) { reject(Error('Extension secret storage unavailable')); return; }
+        if (method === '$setPassword' || method === '$deletePassword') changed.fire({key});
+        resolve(response.value ?? undefined);
+      });
+      send({type:'secret_request',request_id,handle,method,key,value});
+    });
+  }
+  return {
+    get: key => request('$getPassword',key),
+    store: (key,value) => request('$setPassword',key,value),
+    delete: key => request('$deletePassword',key),
+    keys: () => request('$getKeys',''),
+    onDidChange: changed.event,
+  };
+}
+
+const authProviders = new Map();
+const authChanges = new EventEmitter();
+const authText = value => typeof value === 'string' && !!value.trim();
+const authAccount = account => authText(account?.id) && authText(account.label);
+async function authProvider(id) {
+  if (!authProviders.has(id)) await activateFor('onAuthenticationRequest:' + id);
+  return authProviders.get(id);
+}
+async function authOperation(entry, run) {
+  let cancel;
+  const cancelled = new Promise(resolve => { cancel = resolve; });
+  const revoked = new Set();
+  entry.pending.set(cancel, revoked);
+  try {
+    return await Promise.race([cancelled, run(revoked)]);
+  } catch {
+    throw Error('Authentication provider could not complete this request');
+  } finally {
+    entry.pending.delete(cancel);
+  }
+}
+const authentication = {
+  onDidChangeSessions(listener, thisArgs, disposables) {
+    const owner = extensionOwner.getStore();
+    const subscription = authChanges.event(e => extensionOwner.run(owner, () => listener.call(thisArgs,e)));
+    disposables?.push(subscription);
+    return subscription;
+  },
+  registerAuthenticationProvider(id, label, provider) {
+    if (!authText(id) || authProviders.has(id)) throw Error('Missing or duplicate authentication provider');
+    const entry = {provider, owner:extensionOwner.getStore(), grants:new Map(), pending:new Map()};
+    const listener = provider.onDidChangeSessions?.(event => {
+      if (authProviders.get(id) !== entry) return;
+      if (event?.removed?.length) {
+        for (const revoked of entry.pending.values()) {
+          for (const removed of event.removed) revoked.add(removed?.id);
+        }
+        for (const [key, grant] of entry.grants) {
+          if (event.removed.some(s => s?.id === grant.session)) entry.grants.delete(key);
+        }
+      }
+      authChanges.fire({provider:{id,label}});
+    });
+    authProviders.set(id,entry);
+    return new Disposable(() => {
+      if (authProviders.get(id) !== entry) return;
+      authProviders.delete(id);
+      entry.grants.clear();
+      for (const cancel of entry.pending.keys()) cancel();
+      listener?.dispose();
+    });
+  },
+  async getAccounts(id) {
+    const entry = await authProvider(id);
+    if (!entry) return [];
+    const sessions = await authOperation(entry, () => extensionOwner.run(entry.owner, () => entry.provider.getSessions(undefined,{})));
+    if (authProviders.get(id) !== entry || !Array.isArray(sessions)) return [];
+    const accounts = new Map();
+    for (const s of sessions) {
+      const account = s?.account;
+      if (authAccount(account)) accounts.set(account.id,{id:account.id,label:account.label});
+    }
+    return [...accounts.values()];
+  },
+  async getSession(id, scopes, options = {}) {
+    const caller = extensionOwner.getStore();
+    if (!caller || !authText(id) || !Array.isArray(scopes) || !scopes.every(authText) ||
+        (options.account != null && !authAccount(options.account))) return;
+    const interactive = v => v === true || (v && typeof v === 'object' && !Array.isArray(v));
+    const force = interactive(options.forceNewSession), create = force || interactive(options.createIfNone);
+    if ((force && interactive(options.createIfNone)) || (options.silent && create)) {
+      throw Error('Conflicting authentication options');
+    }
+    scopes = [...new Set(scopes)];
+    options = {...options, account:options.account && {...options.account}};
+    const key = JSON.stringify([caller, scopes.slice().sort(), options.authorizationServer]);
+    const entry = await authProvider(id);
+    if (!entry) return;
+    return authOperation(entry, async revoked => {
+      const active = () => authProviders.get(id) === entry;
+      const valid = s => authText(s?.accessToken) && authText(s.id) && !revoked.has(s.id) && authAccount(s.account) &&
+        (!options.account || options.account.id === s.account.id) && Array.isArray(s.scopes) &&
+        s.scopes.every(k => scopes.includes(k)) && scopes.every(k => s.scopes.includes(k));
+      const fetchSessions = async account => {
+        const list = await extensionOwner.run(entry.owner, () =>
+          entry.provider.getSessions(scopes.slice(),{...options,account:account && {...account}}));
+        return active() && Array.isArray(list) ? list.filter(valid) : [];
+      };
+      if (options.clearSessionPreference) entry.grants.delete(key);
+      const grant = entry.grants.get(key);
+      if (!force && grant && (!options.account || options.account.id === grant.account.id)) {
+        const sessions = await fetchSessions(grant.account);
+        if (!active() || entry.grants.get(key) !== grant) return;
+        const current = sessions.find(s => s.id === grant.session && s.account.id === grant.account.id);
+        if (current) return current;
+        entry.grants.delete(key);
+      }
+      if (options.silent) return;
+      const allow = create ? 'Allow account access and sign in if needed' : 'Allow access to an existing session';
+      const answer = await authPick(['Deny',allow], {
+        title:caller + ' requests access to ' + id, placeHolder:'Requested permissions: ' + scopes.join(', ')
+      });
+      if (answer !== allow || !active()) return;
+      let session;
+      if (!force) {
+        const sessions = await fetchSessions(options.account);
+        if (!active()) return;
+        const accounts = new Map(sessions.map(s => [s.account.id,s.account.label]));
+        if (accounts.size === 1) session = sessions[0];
+        if (accounts.size > 1) {
+          const choices = [...accounts].map(([description,label]) => ({label,description}));
+          const picked = await authPick(['Cancel', ...choices], {title:'Choose a ' + id + ' account'});
+          if (!active() || !choices.includes(picked)) return;
+          const current = await fetchSessions({id:picked.description,label:picked.label});
+          session = current.find(s => s.account.id === picked.description);
+          if (!session) return;
+        }
+      }
+      if (!session && create && active() && !revoked.size) {
+        session = await extensionOwner.run(entry.owner, () => entry.provider.createSession(scopes.slice(),
+          {...options,account:options.account && {...options.account}}));
+      }
+      if (!active() || !valid(session)) return;
+      const {id:accountId,label} = session.account;
+      entry.grants.set(key,{account:{id:accountId,label},session:session.id});
+      return session;
+    });
+  },
+};
+
+class Task {
+  constructor(definition, scope, name, source, execution, problemMatchers = []) {
+    Object.assign(this,{definition,scope,name,source,execution,problemMatchers,isBackground:false});
+  }
+}
+class ProcessExecution {
+  constructor(process, args = [], options) {
+    this.process = process;
+    this.args = Array.isArray(args) ? args : [];
+    this.options = Array.isArray(args) ? options : args;
+  }
+}
+class ShellExecution {
+  constructor(command, args, options) {
+    if (Array.isArray(args)) Object.assign(this,{command,args,options});
+    else Object.assign(this,{commandLine:command,options:args});
+  }
+}
+const taskProviders = new Set();
+const taskRuns = new Map();
+const terminalOpened = new EventEmitter(), terminalClosed = new EventEmitter(), terminalChanged = new EventEmitter();
+const terminalSessions = new Map();
+let nextTerminal = 0, activeTerminal;
+function terminalStatus({id, stage, data}) {
+  const session = terminalSessions.get(id);
+  if (stage === 'active') {
+    if (activeTerminal !== session?.api) terminalChanged.fire(activeTerminal = session?.api);
+    return;
+  }
+  if (!session) return;
+  const {api, pty, emit, disposables} = session;
+  if (stage === 'closed') {
+    terminalSessions.delete(id);
+    disposeAll(disposables);
+    session.resolve(undefined);
+    api.exitStatus = {code:data.code ?? undefined, reason:data.reason};
+    if (activeTerminal === api) terminalChanged.fire(activeTerminal = undefined);
+    if (session.started && data.reason !== 2) { try { pty?.close(); } catch (_) {} }
+    terminalClosed.fire(api);
+    return;
+  }
+  try {
+    if (stage === 'started' || stage === 'resize') {
+      api.dimensions = {columns:data.columns,rows:data.rows};
+      if (stage === 'resize') { pty?.setDimensions?.(api.dimensions); return; }
+      session.started = true;
+      session.resolve(data.pid ?? undefined);
+      terminalOpened.fire(api);
+      if (pty) {
+        disposables.push(pty.onDidWrite(text => emit('data',{text})));
+        if (pty.onDidClose) disposables.push(pty.onDidClose(code => emit('exit',{code})));
+        if (pty.onDidChangeName) disposables.push(pty.onDidChangeName(title => emit('title',{title})));
+        pty.open(api.dimensions);
+      }
+    } else if (stage === 'input') pty?.handleInput?.(data);
+    else if (stage === 'title') api.name = data;
+  } catch (_) { emit('dispose'); }
+}
+const taskStarted = new EventEmitter(), taskEnded = new EventEmitter();
+const processStarted = new EventEmitter(), processEnded = new EventEmitter();
+function taskStatus(msg) {
+  const run = taskRuns.get(msg.id);
+  if (!run) return;
+  const execution = run.execution;
+  if (msg.stage === 'approved' && !run.approved) {
+    run.approved = true;
+    send({type:vscodeShim.workspace.isTrusted && run.root === workspaceRoot ? 'task_start' : 'task_stop', id:msg.id});
+  } else if (msg.stage === 'started' && !run.started) {
+    run.started = true;
+    run.resolve(execution);
+    taskStarted.fire({execution});
+    processStarted.fire({execution,processId:msg.pid});
+  } else if (msg.stage === 'finished' || msg.stage === 'rejected') {
+    taskRuns.delete(msg.id);
+    if (!run.started) run.reject(new Error(msg.error || 'Task did not start'));
+    else {
+      processEnded.fire({execution,exitCode:msg.code ?? undefined});
+      taskEnded.fire({execution});
+    }
+  }
+}
+const tasks = {
+  get taskExecutions() { return [...taskRuns.values()].filter(run=>run.started).map(run=>run.execution); },
+  onDidStartTask:taskStarted.event, onDidEndTask:taskEnded.event,
+  onDidStartTaskProcess:processStarted.event, onDidEndTaskProcess:processEnded.event,
+  async executeTask(task) {
+    if (!vscodeShim.workspace.isTrusted) throw new Error('Workspace trust required');
+    if (taskRuns.size) throw new Error('A task is already pending or running');
+    if (!(task?.execution instanceof ShellExecution || task?.execution instanceof ProcessExecution)) throw new Error('Expected a shell or process task');
+    if (task.scope?.uri && !isResourceTrusted(task.scope.uri)) throw new Error('Task is outside this workspace');
+    const id = crypto.randomUUID();
+    const execution = {task,terminate(){if(taskRuns.has(id))send({type:'task_stop',id});}};
+    const payload = {type:'task_run', id, root:workspaceRoot, task:{name:task.name,execution:task.execution,
+      source:{extensionId:extensionOwner.getStore(),label:task.source}}};
+    JSON.stringify(payload);
+    return new Promise((resolve,reject)=>{
+      taskRuns.set(id,{execution,resolve,reject,root:workspaceRoot});
+      send(payload);
+    });
+  },
+  registerTaskProvider(type, provider) {
+    const entry = {type,provider,owner:extensionOwner.getStore()};
+    taskProviders.add(entry);
+    return new Disposable(() => taskProviders.delete(entry));
+  },
+  async fetchTasks(filter = {}) {
+    const configured = await readTaskDefinitions();
+    const kinds = new Set(configured.map(task => task.type || 'shell'));
+    if (filter.type) kinds.add(filter.type);
+    for (const kind of kinds) {
+      if (filter.type && kind !== filter.type) continue;
+      if (![...taskProviders].some(entry => entry.type === kind)) await activateFor('onTaskType:' + kind);
+    }
+    const folder = vscodeShim.workspace.workspaceFolders[0];
+    const result = [];
+    for (const task of configured) {
+      const type = task.type || 'shell';
+      if (filter.type && type !== filter.type || !['process','shell'].includes(type) || !task.command) continue;
+      const Execution = type === 'shell' ? ShellExecution : ProcessExecution;
+      result.push(new Task({type},folder,task.label || task.command,'Workspace',new Execution(task.command,task.args || [],task.options),task.problemMatcher));
+    }
+    for (const entry of [...taskProviders]) {
+      if (filter.type && filter.type !== entry.type) continue;
+      const source = new CancellationTokenSource();
+      try {
+        const listed = await extensionOwner.run(entry.owner, () => entry.provider.provideTasks(source.token));
+        if (!taskProviders.has(entry)) continue;
+        const found = (listed || []).filter(task => task?.definition?.type === entry.type);
+        for (const raw of configured.filter(task => task.type === entry.type)) {
+          const definition = {...raw};
+          for (const key of ['label','detail','group','problemMatcher','presentation','options','runOptions','dependsOn','dependsOrder','isBackground','windows','linux','osx','hide']) delete definition[key];
+          const existing = found.find(task => Object.keys(definition).every(key => JSON.stringify(task.definition[key]) === JSON.stringify(definition[key])));
+          if (existing) { if (raw.label) existing.name = raw.label; continue; }
+          if (!entry.provider.resolveTask || !taskProviders.has(entry)) continue;
+          const unresolved = new Task(definition,folder,raw.label || raw.script || entry.type,'Workspace');
+          const resolved = await extensionOwner.run(entry.owner, () => entry.provider.resolveTask(unresolved,source.token));
+          if (resolved?.definition === definition) found.push(resolved);
+        }
+        if (taskProviders.has(entry)) result.push(...found.slice(0,2048));
+      } catch { send({type:'log',level:'warn',message:'Could not list tasks for ' + entry.type}); }
+      finally { source.dispose(); }
+    }
+    return result;
+  },
+};
+async function readTaskDefinitions() {
+  try {
+    const folder = await fs.promises.realpath(workspaceRoot);
+    const file = await fs.promises.realpath(path.join(folder,'.vscode','tasks.json'));
+    const rel = path.relative(folder,file);
+    if (rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || (await fs.promises.stat(file)).size > 4194304) return [];
+    const raw = (await fs.promises.readFile(file,'utf8')).replace(/^\uFEFF/,'');
+    const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
+    // Keep comment markers and trailing-comma patterns inside quoted arguments intact.
+    const clean = raw.replace(/"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+      token => token.startsWith('"') ? token : ' ')
+      .replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g, token => token === ',' ? '' : token);
+    const entries = JSON.parse(clean).tasks;
+    return Array.isArray(entries) ? entries.slice(0,512).filter(task => task && typeof task === 'object').map(task => ({...task,...task[platform]})) : [];
+  } catch { return []; }
+}
 const vscodeShim = {
+  tasks, Task, ProcessExecution, ShellExecution, TaskScope:{Global:1,Workspace:2},
+  authentication, TabInputText, TabInputWebview,
   version: '1.96.0',
   Uri, Position, Range, Selection, TextEdit, WorkspaceEdit,
   Diagnostic, DiagnosticSeverity, CompletionItem, CompletionItemKind, CompletionList,
   CompletionTriggerKind, InlineCompletionItem, InlineCompletionList, InlineCompletionTriggerKind,
-  MarkdownString, Hover, ThemeColor, ThemeIcon, EventEmitter, Disposable,
+  MarkdownString, Hover, ThemeColor, ThemeIcon, FileDecoration, EventEmitter, Disposable,
   SnippetString, Location, RelativePattern, TreeItem, TreeItemCollapsibleState,
+  DataTransfer, DataTransferItem,
+  TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
   CodeAction, CodeActionKind, SignatureHelp, SignatureInformation, ParameterInformation,
   DocumentSymbol, SymbolInformation, SymbolKind, ColorThemeKind, FileType, ProgressLocation, UIKind, ExtensionMode,
   CancellationTokenSource,
+  DecorationRangeBehavior: { OpenOpen: 0, ClosedClosed: 1, OpenClosed: 2, ClosedOpen: 3 },
+  OverviewRulerLane: { Left: 1, Center: 2, Right: 4, Full: 7 },
   StatusBarAlignment: { Left: 1, Right: 2 },
   ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3 },
+  TextEditorLineNumbersStyle: { Off:0, On:1, Relative:2, Interval:3 },
+  TextEditorCursorStyle: { Line:1, Block:2, Underline:3, LineThin:4, BlockOutline:5, UnderlineThin:6 },
+  TextEditorRevealType: { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 },
   ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   EndOfLine: { LF: 1, CRLF: 2 },
   l10n: {
@@ -745,6 +1380,7 @@ const vscodeShim = {
       // Built-in VS Code Workbench Command Bridge!
       if (id === 'setContext') {
         contextKeys.set(String(args[0] || ''), args[1]);
+        send({ type: 'context_key', key: String(args[0] || ''), value: args[1] });
         return undefined;
       }
       if (id === 'workbench.action.openSettings') {
@@ -752,8 +1388,7 @@ const vscodeShim = {
         return undefined;
       }
       if (id && (id.startsWith('workbench.view.extension.') || id.endsWith('.focus'))) {
-        const viewKey = id.replace(/^workbench\.view\.extension\./, '').replace(/\.focus$/, '');
-        await openRegisteredWebviewView(viewKey, viewKey);
+        send({ type: 'focus_view', command: id });
         return undefined;
       }
       if (id === 'vscode.openWith' && args[0] && args[1]) {
@@ -775,6 +1410,7 @@ const vscodeShim = {
     async getCommands(_filterInternal) { return Array.from(registeredCommands.keys()); },
   },
   workspace: {
+    getTextDiff,
     get workspaceFolders() { return [{ uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 }]; },
     get rootPath() { return workspaceRoot; },
     get name() { return path.basename(workspaceRoot); },
@@ -785,6 +1421,11 @@ const vscodeShim = {
     onDidCloseTextDocument: onDidCloseDoc.event,
     onDidChangeConfiguration: onDidChangeConfig.event,
     onDidChangeWorkspaceFolders: onDidChangeWorkspaceFolders.event,
+    get isTrusted() { return !!trustedRoot && trustedRoot === canonicalFolder(workspaceRoot); },
+    onDidGrantWorkspaceTrust: workspaceTrustGranted.event,
+    requestWorkspaceTrust,
+    isResourceTrusted: async resource => isResourceTrusted(resource),
+    requestResourceTrust: async options => isResourceTrusted(options?.uri),
     getConfiguration(section) {
       const prefix = section ? section + '.' : '';
       return {
@@ -822,20 +1463,55 @@ const vscodeShim = {
       };
     },
     registerTextDocumentContentProvider(scheme, provider) {
-      documentContentProviders.set(scheme, provider);
-      return new Disposable(() => documentContentProviders.delete(scheme));
+      if (!scheme || ['file','http','https','untitled','nakroth'].includes(scheme) || documentContentProviders.has(scheme)) throw Error('Unavailable document scheme');
+      const entry = {provider, owner:extensionOwner.getStore(), pending:new Map(), loading:new Map()};
+      const listener = provider.onDidChange?.(async uri => {
+        if (uri?.scheme !== scheme || documentContentProviders.get(scheme) !== entry) return;
+        const record = virtualDocuments.get(uri.toString());
+        if (!record || record.entry !== entry) return;
+        const text = await readVirtual(entry,uri);
+        if (text === undefined || virtualDocuments.get(uri.toString()) !== record || record.document.getText() === text) return;
+        const d = record.document, old = d.getText();
+        const range = new Range(new Position(0,0),d.positionAt(old.length));
+        d._setText(text);
+        onDidChangeDoc.fire({document:d,contentChanges:[{range,rangeOffset:0,rangeLength:old.length,text}]});
+        if (record.shown) virtualDocumentEvent(d,false);
+      });
+      documentContentProviders.set(scheme,entry);
+      return new Disposable(() => {
+        if (documentContentProviders.get(scheme) !== entry) return;
+        documentContentProviders.delete(scheme);
+        for (const source of entry.pending.values()) source.cancel();
+        for (const [key, record] of virtualDocuments) if (record.entry === entry) {
+          virtualDocuments.delete(key);
+          if (!record.shown) { docs.delete(record.document.fileName); onDidCloseDoc.fire(record.document); }
+        }
+        listener?.dispose();
+      });
     },
     async openTextDocument(uriOrPath) {
       const uri = typeof uriOrPath === 'string' ? Uri.parse(uriOrPath) : uriOrPath;
       if (uri && documentContentProviders.has(uri.scheme)) {
         const key = uri.toString();
-        if (docs.has(key)) return docs.get(key);
-        const content = await documentContentProviders.get(uri.scheme).provideTextDocumentContent(uri, new CancellationTokenSource().token);
-        const document = makeTextDocument(key, 'plaintext', String(content || ''));
-        document.uri = uri;
-        docs.set(key, document);
-        return document;
+        const entry = documentContentProviders.get(uri.scheme);
+        if (virtualDocuments.has(key)) return virtualDocuments.get(key).document;
+        if (entry.loading.has(key)) return entry.loading.get(key);
+        const load = readVirtual(entry,uri).then(content => {
+          if (content === undefined || documentContentProviders.get(uri.scheme) !== entry) throw Error('Virtual document provider disposed');
+          const path = 'nakroth://virtual/' + crypto.randomUUID();
+          const document = makeTextDocument(path, 'plaintext', content);
+          document.uri = uri;
+          document.isReadonly = true;
+          document.save = async () => false;
+          virtualDocuments.set(key,{entry,document,shown:false});
+          docs.set(path, document);
+          onDidOpenDoc.fire(document);
+          return document;
+        }).finally(() => entry.loading.delete(key));
+        entry.loading.set(key,load);
+        return load;
       }
+      if (uri?.scheme && uri.scheme !== 'file') throw Error('No document content provider for ' + uri.scheme);
       const p = typeof uriOrPath === 'string' ? uriOrPath : (uriOrPath.fsPath || uriOrPath.path);
       if (docs.has(p)) return docs.get(p);
       const txt = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
@@ -846,6 +1522,7 @@ const vscodeShim = {
     async applyEdit(we) {
       const out = [];
       for (const [uri, edits] of we.entries()) {
+        if (uri.scheme !== 'file' || uri.fsPath?.startsWith('nakroth://virtual/')) return false;
         for (const e of edits) {
           out.push({
             path: uri.fsPath,
@@ -857,8 +1534,12 @@ const vscodeShim = {
           });
         }
       }
-      if (out.length) send({ type: 'apply_edits', edits: out, format_id: formatRequests.get(we) });
-      return true;
+      if (!out.length) return false;
+      const request_id = nextRpcId++;
+      return new Promise(resolve => {
+        pendingWorkspaceEdits.set(request_id, resolve);
+        send({ type:'apply_edits', edits:out, request_id });
+      });
     },
     createFileSystemWatcher(pattern, ignoreCreateEvents = false, ignoreChangeEvents = false, ignoreDeleteEvents = false) {
       const events = {create:new EventEmitter(), change:new EventEmitter(), delete:new EventEmitter()};
@@ -885,13 +1566,35 @@ const vscodeShim = {
     },
   },
   window: {
+    tabGroups: editorTabGroups,
+    showOpenDialog(options) { return requestDialog(false, options); },
+    showSaveDialog(options) { return requestDialog(true, options); },
+    registerFileDecorationProvider(provider) {
+      const handle = ++nextDecorationId;
+      const entry = {provider, owner:extensionOwner.getStore()};
+      const listener = provider.onDidChangeFileDecorations?.(change => {
+        if (fileProviders.get(handle) !== entry) return;
+        entry.pending?.cancel();
+        const uris = Array.isArray(change) ? change : [change];
+        const data = uris.length > 2048 ? null : uris.filter(uri => uri?.scheme === 'file').map(uri => uri.fsPath);
+        send({type:'file_decoration',action:'invalidate',handle,data});
+      });
+      fileProviders.set(handle,entry);
+      send({type:'file_decoration',action:'register',handle});
+      return new Disposable(() => {
+        if (!fileProviders.delete(handle)) return;
+        entry.pending?.cancel(); listener?.dispose();
+        send({type:'file_decoration',action:'remove',handle});
+      });
+    },
     get activeTextEditor() { return activeEditor; },
     get visibleTextEditors() { return activeEditor ? [activeEditor] : []; },
     activeColorTheme: { kind: ColorThemeKind.Dark },
     onDidChangeActiveColorTheme: onDidChangeColorTheme.event,
     onDidChangeActiveTextEditor: onDidChangeActiveEditor.event,
-    onDidChangeVisibleTextEditors: new EventEmitter().event,
-    onDidChangeTextEditorSelection: new EventEmitter().event,
+    onDidChangeVisibleTextEditors: visibleEditorsChanged.event,
+    onDidChangeTextEditorSelection: editorSelectionsChanged.event,
+    onDidChangeTextEditorOptions: editorOptionsChanged.event,
     showInformationMessage(msg, ...items) {
       send({ type: 'notification', level: 'info', message: String(msg) });
       const btns = items.filter(x => typeof x === 'string' || (x && typeof x.title === 'string'));
@@ -982,59 +1685,459 @@ const vscodeShim = {
         replace() {}, clear() {}, show() {}, hide() {}, dispose() {},
       };
     },
-    createStatusBarItem(_align, _prio) {
-      const id = 'sb-' + Math.random().toString(36).slice(2, 8);
-      const item = {
-        text: '', tooltip: '', command: '',
-        show() {
-          const cmd = typeof this.command === 'string' ? this.command : (this.command && this.command.command ? this.command.command : '');
-          send({ type: 'status_bar', id, text: this.text, tooltip: String(this.tooltip || ''), command: cmd });
-        },
-        hide() { send({ type: 'status_bar', id, text: '', tooltip: '', command: '' }); },
-        dispose() { send({ type: 'status_bar', id, text: '', tooltip: '', command: '' }); },
+    createStatusBarItem(idOrAlignment, alignmentOrPriority, priority) {
+      const owner = extensionOwner.getStore() || '';
+      const named = typeof idOrAlignment === 'string';
+      const id = named ? owner + ':' + idOrAlignment : 'sb-' + crypto.randomUUID();
+      const rank = (named ? priority : alignmentOrPriority) || 0;
+      let visible = false, disposed = false;
+      const alignment = (named ? alignmentOrPriority : idOrAlignment) ?? 1;
+      const fields = { text: '', tooltip: '', command: '', color: undefined, backgroundColor: undefined, name: undefined };
+      const publish = () => {
+        if (!visible || disposed) return;
+        const c = fields.command;
+        send({ type: 'status_bar', id, owner, priority: rank, text: fields.text, left: alignment === 1,
+          color: fields.color?.id ?? fields.color, background: fields.backgroundColor?.id,
+          tooltip: String(fields.tooltip?.value ?? fields.tooltip ?? ''),
+          command: typeof c === 'string' ? c : (c?.command || ''), args: c?.arguments || [] });
       };
+      const item = {
+        id: named ? idOrAlignment : id, priority: rank, alignment,
+        show() { visible = true; publish(); },
+        hide() { if (visible && !disposed) send({ type: 'status_bar', id, text: '' }); visible = false; },
+        dispose() { this.hide(); disposed = true; },
+      };
+      for (const key of Object.keys(fields)) Object.defineProperty(item, key, {
+        get() { return fields[key]; }, set(value) { fields[key] = value; publish(); }
+      });
       return item;
     },
     createWebviewPanel(viewType, title, _col, _opts) {
-      const pid = 'wv-' + Math.random().toString(36).slice(2, 9);
-      return makeWebviewPanel(pid, viewType, title);
+      const panel = makeWebviewPanel('wv-' + crypto.randomUUID(), viewType, title);
+      panel.webview.options = _opts;
+      return panel;
     },
     registerWebviewViewProvider(viewId, provider) {
-      webviewViewProviders.set(viewId, { owner: extensionOwner.getStore(), resolveWebviewView: provider.resolveWebviewView.bind(provider) });
+      if (webviewViewProviders.has(viewId)) throw Error('View already registered: ' + viewId);
+      const registration = { owner: extensionOwner.getStore(), resolveWebviewView: provider.resolveWebviewView.bind(provider) };
+      webviewViewProviders.set(viewId, registration);
       send({ type: 'webview_provider_registered', view_id: viewId });
-      return new Disposable(() => webviewViewProviders.delete(viewId));
+      return new Disposable(() => {
+        if (webviewViewProviders.get(viewId) !== registration) return;
+        webviewViewProviders.delete(viewId);
+        registration.current?.dispose();
+        send({ type: 'webview_provider_removed', view_id: viewId });
+      });
     },
     registerCustomEditorProvider(viewType, provider) {
       customEditorProviders.set(viewType, provider);
       return new Disposable(() => customEditorProviders.delete(viewType));
     },
     registerTreeDataProvider(viewId, provider) {
-      treeDataProviders.set(viewId, provider);
-      return new Disposable(() => treeDataProviders.delete(viewId));
+      return vscodeShim.window.createTreeView(viewId, {treeDataProvider:provider});
     },
     createTreeView(viewId, opts) {
-      if (opts && opts.treeDataProvider) treeDataProviders.set(viewId, opts.treeDataProvider);
-      return { onDidExpandElement: new EventEmitter().event, onDidCollapseElement: new EventEmitter().event, onDidChangeSelection: new EventEmitter().event, onDidChangeVisibility: new EventEmitter().event, reveal: async () => {}, dispose() {} };
-    },
-    createTerminal(optsOrName) {
-      const name = typeof optsOrName === 'string' ? optsOrName : (optsOrName && optsOrName.name ? optsOrName.name : 'Extension');
-      return {
-        name,
-        show() {},
-        hide() {},
-        sendText(text) { send({ type: 'terminal_command', name, text: String(text || '') }); },
-        dispose() {},
+      if (treeDataProviders.has(viewId)) throw Error('Tree already registered: ' + viewId);
+      const provider = opts.treeDataProvider, elements = new Map(), requests = new Map();
+      const branches = new Map(), items = new Map(), resolutions = new Map();
+      let selectedIds = [], focused;
+      const cancelResolutions = () => {
+        for (const value of resolutions.values()) value?.cancel();
+        resolutions.clear();
       };
+      const forget = root => {
+        const pending = [root];
+        while (pending.length) {
+          const id = pending.pop();
+          for (const child of branches.get(id) || []) pending.push(child);
+          branches.delete(id);
+          requests.delete(id);
+          resolutions.get(id)?.cancel();
+          resolutions.delete(id);
+          elements.delete(id);
+          items.delete(id);
+        }
+      };
+      const itemHandle = (item, parent, counts) => {
+        if (item.id != null) {
+          if (!String(item.id)) throw Error('Invalid empty tree item id');
+          return '1/' + item.id;
+        }
+        const label = item.label?.label ?? item.label;
+        const name = String(label?.value || label || item.resourceUri?.path?.split('/').pop() || '').replaceAll('/', '//');
+        const index = counts.get(name) || 0;
+        counts.set(name,index + 1);
+        return `${parent ?? '0'}/${index}:${name}`;
+      };
+      const syncSelection = () => {
+        if (!elements.has(focused)) focused = undefined;
+        selectedIds = selectedIds.filter(id => elements.has(id));
+        const next = selectedIds.map(id => elements.get(id));
+        if (next.length !== tree.selection.length || next.some((item,i) => tree.selection[i] !== item)) {
+          tree.selection = next;
+          selection.fire({selection:next.slice()});
+        }
+      };
+      const toCommand = command => command && {id:command.command,arguments:command.arguments};
+      const dnd = opts.dragAndDropController, owner = extensionOwner.getStore();
+      const operations = new Set();
+      const expand = new EventEmitter(), collapse = new EventEmitter(), selection = new EventEmitter(), visibility = new EventEmitter();
+      const check = new EventEmitter();
+      const emit = (data, parent) => send({type:'tree', view:viewId, parent, data});
+      const active = () => treeDataProviders.get(viewId) === tree;
+      let change;
+      const tree = { onDidExpandElement:expand.event, onDidCollapseElement:collapse.event,
+        onDidChangeSelection:selection.event, onDidChangeVisibility:visibility.event, visible:false, selection:[],
+        onDidChangeCheckboxState:check.event,
+        focusedItem() { return elements.get(focused); },
+        resolveItem(handle) {
+          if (!active() || !elements.has(handle)) throw Error('Tree item is no longer available');
+          return elements.get(handle);
+        },
+        async reveal(element, options = {}) {
+          if (!active()) return;
+          if (element == null) { emit({event:'$reveal',options}); return; }
+          if (typeof provider.getParent !== 'function') throw Error('Tree reveal requires getParent');
+          const chain = [];
+          for (let node=element; node!=null; node=await provider.getParent(node)) {
+            if (!active()) return;
+            if (chain.includes(node)) throw Error('Invalid tree parent chain');
+            chain.push(node);
+          }
+          const parentChain = [];
+          let parent, handle;
+          for (const child of chain.reverse()) {
+            if (!active()) return;
+            const item = await provider.getTreeItem(child);
+            if (!item) throw Error('Tree item is no longer available');
+            const counts = new Map();
+            if (item.id == null) {
+              const siblings = await provider.getChildren(parent);
+              for (const sibling of siblings || []) {
+                if (sibling === child) break;
+                const other = await provider.getTreeItem(sibling);
+                if (other) itemHandle(other,handle,counts);
+              }
+              if (!siblings?.includes(child)) counts.clear();
+            }
+            handle = itemHandle(item,handle,counts);
+            parentChain.push({handle});
+            parent = child;
+          }
+          const item = parentChain.pop();
+          if (active()) emit({event:'$reveal',payload:{item,parentChain},options});
+        },
+        dispose() {
+          if (!active()) return;
+          treeDataProviders.delete(viewId);
+          for (const source of operations) source.cancel();
+          operations.clear();
+          cancelResolutions();
+          requests.clear(); elements.clear(); branches.clear(); items.clear();
+          selectedIds=[]; focused=undefined; tree.selection=[]; tree.visible=false;
+          for (const event of [expand, collapse, selection, visibility, check]) event.dispose();
+          change?.dispose();
+          emit({event:'$disposeTree'});
+        },
+        async drop(source, handles, key, files) {
+          if (!active() || !dnd?.handleDrop || !(source || files?.length) || key != null && !elements.has(key)) return;
+          const token = new CancellationTokenSource(), data = new DataTransfer();
+          const target = elements.get(key);
+          operations.add(token);
+          try {
+            if (files?.length) {
+              const uris = files.map(file => Uri.file(file));
+              data.set('text/uri-list', new DataTransferItem(files.map(file => require('url').pathToFileURL(file).href).join('\r\n')));
+              for (const [i,uri] of uris.entries()) {
+                const file = files[i], name = path.basename(file);
+                const item = new DataTransferItem('');
+                item.asFile = () => ({name,uri,data:async () => {
+                  if (!operations.has(token) || token.token.isCancellationRequested) throw Error('Drop expired');
+                  const stat = await fs.promises.stat(file);
+                  if (!stat.isFile() || stat.size > 64*1024*1024) throw Error('Unsupported drop file');
+                  return fs.promises.readFile(file);
+                }});
+                data.set(i ? 'files/' + i : 'files',item);
+              }
+            } else await source.drag(handles, data, token);
+            if (token.token.isCancellationRequested || !active() || elements.get(key) !== target) return;
+            const accepts = dnd.dropMimeTypes || [];
+            for (const type of data.keys()) if (!accepts.some(t => t.toLowerCase() === type || t === '*/*' || t.endsWith('/*') && type.startsWith(t.toLowerCase().slice(0,-1)) || files && t === 'files' && type.startsWith('files/'))) data.delete(type);
+            if (data.size) await extensionOwner.run(owner, () => dnd.handleDrop(target, data, token.token));
+          } finally { operations.delete(token); token.dispose(); }
+        },
+        async drag(handles, data, source) {
+          if (!active() || !dnd || !Array.isArray(handles)) return;
+          const selected = handles.filter(id => elements.has(id));
+          if (!selected.length) return;
+          data.set('application/vnd.code.tree.' + viewId, new DataTransferItem(JSON.stringify({id:viewId,itemHandles:selected})));
+          operations.add(source);
+          try {
+            if (dnd.handleDrag) await extensionOwner.run(owner, () => dnd.handleDrag(selected.map(id=>elements.get(id)), data, source.token));
+          } finally { operations.delete(source); }
+        },
+        async handle(action, key, handles) {
+          if (!active()) return;
+          const el=elements.get(key);
+          if (action==='hide' || action==='open') {
+            requests.clear(); cancelResolutions();
+            for (const op of operations) op.cancel();
+            const visible=action==='open';
+            if (tree.visible!==visible) {tree.visible=visible;visibility.fire({visible});}
+            if (!visible || !active()) return;
+            key=undefined;
+          } else if (action==='select') {
+            if (key != null && !elements.has(key)) return;
+            focused = key ?? undefined;
+            selectedIds = Array.isArray(handles) ? [...new Set(handles)] : [key];
+            if (!opts.canSelectMany) selectedIds = selectedIds.slice(0,1);
+            syncSelection();
+            return;
+          } else if (!elements.has(key)) return;
+          else if (action==='cancelResolve') {
+            const source = resolutions.get(key);
+            resolutions.delete(key);
+            source?.cancel();
+            return;
+          } else if (action==='resolve') {
+            if (typeof provider.resolveTreeItem !== 'function' || resolutions.has(key)) return;
+            const source = new CancellationTokenSource();
+            resolutions.set(key,source);
+            const item = items.get(key);
+            try {
+              const resolved = await extensionOwner.run(owner, () => provider.resolveTreeItem(item,el,source.token)) ?? item;
+              if (active() && resolutions.get(key) === source && !source.token.isCancellationRequested) {
+                emit({event:'$resolved',payload:{handle:key,tooltip:resolved.tooltip,command:toCommand(resolved.command)}},key);
+              }
+            } catch (error) {
+              if (active() && resolutions.get(key) === source) {
+                resolutions.delete(key);
+                emit({event:'$resolveFailed'},key);
+              }
+            } finally {
+              if (resolutions.get(key) === source) resolutions.set(key,undefined);
+              source.dispose();
+            }
+            return;
+          } else if (action==='check' || action==='uncheck') {
+            const state = action==='check' ? 1 : 0;
+            const item = await provider.getTreeItem(el);
+            if (!active() || elements.get(key)!==el || item?.checkboxState == null) return;
+            if (typeof item.checkboxState === 'object') item.checkboxState = {...item.checkboxState,state};
+            else item.checkboxState = state;
+            check.fire({items:[[el,state]]});
+            return;
+          }
+          else if (action==='collapse') {requests.delete(key);collapse.fire({element:el});return;}
+          else if (action==='expand') expand.fire({element:el});
+          else return;
+          const token = Symbol();
+          requests.set(key,token);
+          const current = () => active() && requests.get(key)===token;
+          try {
+            const children = await provider.getChildren(action==='open' ? undefined : el);
+            const rows=[], batch=new Map(), counts=new Map();
+            for (const child of children || []) {
+              if (!current()) return;
+              const item=await provider.getTreeItem(child);
+              if (!item) continue;
+              const handle=itemHandle(item,key,counts);
+              if (!handle || handle === key || batch.has(handle) || (elements.has(handle) && !branches.get(key)?.has(handle))) {
+                throw Error('Duplicate or invalid tree item id: ' + handle);
+              }
+              batch.set(handle,{child,item});
+              const checkbox = item.checkboxState == null ? undefined : {
+                isChecked:(item.checkboxState.state ?? item.checkboxState) === 1,
+                tooltip:item.checkboxState.tooltip, accessibilityInformation:item.checkboxState.accessibilityInformation
+              };
+              rows.push({handle,checkbox,accessibilityInformation:item.accessibilityInformation,contextValue:item.contextValue,label:item.label,description:item.description,collapsibleState:item.collapsibleState,
+                  resourceUri:item.resourceUri,tooltip:item.tooltip,command:toCommand(item.command)});
+            }
+            if (!current()) return;
+            for (const handle of batch.keys()) {
+              if (elements.has(handle) && !branches.get(key)?.has(handle)) throw Error('Duplicate tree item id: ' + handle);
+            }
+            for (const previous of branches.get(key) || []) {
+              if (!batch.has(previous)) forget(previous);
+            }
+            branches.set(key,new Set(batch.keys()));
+            for (const [handle,{child,item}] of batch) {
+              resolutions.get(handle)?.cancel();
+              resolutions.delete(handle);
+              if (!item.collapsibleState) {
+                for (const id of branches.get(handle) || []) forget(id);
+                branches.delete(handle);
+                requests.delete(handle);
+              }
+              elements.set(handle,child);
+              items.set(handle,item);
+            }
+            syncSelection();
+            if (!current()) return;
+            emit(rows,key);
+          } catch (error) {
+            if (current()) emit({error:String(error)},key);
+          } finally {
+            if (current()) requests.delete(key);
+          }
+        }
+      };
+      for (const [key, event] of [['title','$setTitle'],['description','$setDescription'],['badge','$setBadge'],['message','$setMessage']]) {
+        let value;
+        Object.defineProperty(tree,key,{get:()=>value,set(payload){
+          if (active()) { value=payload; emit({event,payload,options:key==='title'?tree.description:undefined}); }
+        }});
+      }
+      treeDataProviders.set(viewId,tree);
+      emit({event:'$options',options:{canResolve:typeof provider.resolveTreeItem==='function',canSelectMany:!!opts.canSelectMany,showCollapseAll:!!opts.showCollapseAll,
+        hasHandleDrag:!!dnd?.handleDrag,hasHandleDrop:!!dnd?.handleDrop,dragMimeTypes:dnd?.dragMimeTypes || [],dropMimeTypes:dnd?.dropMimeTypes || []}});
+      change = provider.onDidChangeTreeData?.(() => {
+        if (!active()) return;
+        requests.clear(); cancelResolutions();
+        for (const op of operations) op.cancel();
+        emit({event:'$refresh'});
+      });
+      return tree;
     },
-    showTextDocument: async (docOrUri) => {
+    get terminals() { return [...terminalSessions.values()].map(s => s.api); },
+    get activeTerminal() { return activeTerminal; },
+    onDidOpenTerminal:terminalOpened.event,
+    onDidCloseTerminal:terminalClosed.event,
+    onDidChangeActiveTerminal:terminalChanged.event,
+    createTerminal(optsOrName, shellPath, shellArgs) {
+      if (!vscodeShim.workspace.isTrusted) throw Error('Workspace trust required');
+      if (terminalSessions.size >= 32) throw Error('Extension terminal limit reached');
+      const opts = typeof optsOrName === 'object' && optsOrName ? optsOrName : {name:optsOrName,shellPath,shellArgs};
+      const id = ++nextTerminal, root = workspaceRoot;
+      let resolve, disposed = false;
+      function emit(action, payload = {}) {
+        if (disposed || !terminalSessions.has(id) || root !== workspaceRoot) return;
+        if ((action === 'create' || action === 'send') && !vscodeShim.workspace.isTrusted) throw Error('Workspace trust required');
+        send({type:'terminal',id,root,action,...payload});
+        if (action === 'dispose' || action === 'exit') disposed = true;
+      }
+      const api = {
+        name:opts.name || 'Extension', creationOptions:opts, processId:new Promise(r => resolve = r),
+        show(preserveFocus) { emit('show',{preserve:!!preserveFocus}); },
+        hide() { emit('hide'); },
+        sendText(text, shouldExecute = true) { emit('send',{text:String(text),enter:!!shouldExecute}); },
+        dispose() { emit('dispose'); },
+      };
+      terminalSessions.set(id,{api, resolve, emit, pty:opts.pty, disposables:[]});
+      emit('create',{config:{name:api.name, shellPath:opts.shellPath, shellArgs:opts.shellArgs, cwd:opts.cwd?.fsPath ?? opts.cwd,
+        env:opts.env, strictEnv:opts.strictEnv, isExtensionCustomPtyTerminal:!!opts.pty}});
+      return api;
+    },
+    showTextDocument: async (docOrUri, options) => {
+      const resource = docOrUri?.uri || docOrUri;
+      if (resource?.scheme && resource.scheme !== 'file') {
+        const document = await vscodeShim.workspace.openTextDocument(resource);
+        const record = virtualDocuments.get(resource.toString());
+        if (!record || record.document !== document) throw Error('Virtual document unavailable');
+        record.shown = true;
+        virtualDocumentEvent(document,true);
+        const range = options?.selection;
+        const selections = range ? [[range.start.line,range.start.character,range.end.line,range.end.character]] : undefined;
+        if (selections) send({type:'editor_selection',path:document.fileName,selections});
+        focusDocument(document,selections);
+        return activeEditor;
+      }
       const p = docOrUri && (docOrUri.fileName || (docOrUri.uri && docOrUri.uri.fsPath) || docOrUri.fsPath);
-      if (p) send({ type: 'open_file', path: p });
+      if (p) {
+        send({ type: 'open_file', path: p });
+        const range = options?.selection;
+        const selections = range ? [[range.start.line,range.start.character,range.end.line,range.end.character]] : undefined;
+        if (selections) send({type:'editor_selection',path:p,selections});
+        const document = docs.get(p) || await vscodeShim.workspace.openTextDocument(docOrUri.uri || docOrUri);
+        if (selections || activeEditor?.document !== document) focusDocument(document, selections);
+      }
       return activeEditor;
     },
-    createTextEditorDecorationType() { return { dispose() {} }; },
-    withProgress(_opts, task) { return task({ report() {} }, new CancellationTokenSource().token); },
+    createTextEditorDecorationType(options = {}) {
+      const key = `decoration-${++nextDecorationId}`;
+      decorationKeys.add(key);
+      send({type:'editor_decoration', action:'register', key, options});
+      return {key, dispose() {
+        if (decorationKeys.delete(key)) send({type:'editor_decoration', action:'remove', key});
+      }};
+    },
+    async withProgress(opts, task) {
+      const handle = ++progressSequence;
+      const title = String(opts?.title || 'Extension');
+      const source = new CancellationTokenSource();
+      const cancellable = !!opts?.cancellable;
+      let percent = 0;
+      let active = true;
+      if (cancellable) progressTasks.set(handle, source);
+      const report = (step = {}) => {
+        if (!active || source.token.isCancellationRequested) return;
+        if (Number.isFinite(step.increment)) percent = Math.max(0, Math.min(100, percent + step.increment));
+        const text = [title, percent ? Math.round(percent) + '%' : '', step.message].filter(Boolean).join(' ');
+        send({type:'progress', handle, text, cancellable});
+      };
+      report();
+      try { return await task({report}, source.token); }
+      finally {
+        active = false;
+        progressTasks.delete(handle);
+        source.dispose();
+        send({type:'progress', handle, text:'', cancellable:false});
+      }
+    },
   },
+  LanguageStatusSeverity: { Information:0, Warning:1, Error:2 },
   languages: {
+    computeFullSyntaxHighlighting,
+    onDidChangeSyntaxHighlighting: syntaxChanged.event,
+    createLanguageStatusItem(id, selector) {
+      const owner = extensionOwner.getStore() || 'local';
+      const fullId = owner + ':' + id;
+      if (languageStatusIds.has(fullId)) throw Error('Duplicate language status item');
+      languageStatusIds.add(fullId);
+      const handle = ++languageStatusSequence;
+      let disposed = false;
+      const data = {name:owner,selector,severity:0,text:'',detail:'',busy:false,command:undefined,accessibilityInformation:undefined};
+      const item = {id,dispose() {
+        if (disposed) return;
+        disposed = true;
+        languageStatusIds.delete(fullId);
+        send({type:'language_status',handle,value:null});
+      }};
+      for (const field of Object.keys(data)) Object.defineProperty(item,field,{
+        get:()=>data[field],set(value){
+          if (disposed || data[field] === value) return;
+          data[field] = value;
+          const command = data.command && {id:data.command.command,arguments:data.command.arguments || []};
+          send({type:'language_status',handle,value:{id:fullId,name:data.name,selector:data.selector,
+            label:data.text,detail:data.detail,severity:data.severity+1,busy:data.busy,command}});
+        }
+      });
+      return item;
+    },
+    async getLanguages() { return [...knownLanguages].sort(); },
+    setLanguageConfiguration(language, config) {
+      if (!language || !config) throw Error('Missing language or configuration');
+      const handle = ++languageConfigId;
+      send({type:'language_config',handle,language,config});
+      let disposed = false;
+      return new Disposable(() => {
+        if (disposed) return;
+        disposed = true;
+        send({type:'language_config',handle});
+      });
+    },
+    async setTextDocumentLanguage(document, language) {
+      if (!document || docs.get(document.fileName) !== document || !knownLanguages.has(language)) {
+        throw Error('Unknown document or language');
+      }
+      if (document.languageId === language) return document;
+      onDidCloseDoc.fire(document);
+      document.languageId = language;
+      send({type:'document_language',path:document.fileName,language});
+      onDidOpenDoc.fire(document);
+      void activateFor('onLanguage', 'onLanguage:' + language);
+      return document;
+    },
     createDiagnosticCollection(name) {
       const store = new Map();
       const emit = () => {
@@ -1142,6 +2245,7 @@ const vscodeShim = {
   },
 };
 
+const authPick = vscodeShim.window.showQuickPick;
 const origLoad = Module._load;
 Module._load = function(request, parent, isMain) {
   if (request === 'vscode') return vscodeShim;
@@ -1284,6 +2388,7 @@ async function activateExtension(ext, ancestors) {
     const globalDir = path.join(stateRoot, 'gl-' + ext.id.replace(/[^a-z0-9._-]/gi, '_'));
     fs.mkdirSync(storageDir, {recursive:true});
     fs.mkdirSync(globalDir, {recursive:true});
+    const activationStart = performance.now();
     const esm = ext.main_js.endsWith('.mjs') || (pkg.type === 'module' && !ext.main_js.endsWith('.cjs'));
     if (esm && !esmHooks) throw Error('ES modules require Node.js 22.15+ or 24+');
     const mod = esm ? await import(require('node:url').pathToFileURL(ext.main_js).href) : require(ext.main_js);
@@ -1303,18 +2408,13 @@ async function activateExtension(ext, ancestors) {
         asAbsolutePath: (rel) => path.join(ext.install_dir, rel),
         workspaceState: makePersistentMemento(path.join(storageDir, 'workspace-state.json')),
         globalState: makePersistentMemento(path.join(globalDir, 'global-state.json')),
-        secrets: {
-          get: async (k) => makePersistentMemento(path.join(globalDir, 'secrets.json')).get(k),
-          store: async (k, v) => makePersistentMemento(path.join(globalDir, 'secrets.json')).update(k, v),
-          delete: async (k) => makePersistentMemento(path.join(globalDir, 'secrets.json')).update(k, undefined),
-          onDidChange: new EventEmitter().event,
-        },
+        secrets: extensionSecrets(ext.secret_handle),
       };
       extRecord.exports = await extensionOwner.run(ext.id, () => mod.activate(ctx));
     }
     activeExtensions.push({ mod, record: extRecord, subscriptions });
     extRecord.isActive = true;
-    send({ type: 'activated', id: ext.id, ok: true });
+    send({ type: 'activated', id: ext.id, ok: true, activation_ms: Math.round(performance.now() - activationStart) });
     return extRecord.exports;
   } catch (e) {
     disposeAll(subscriptions);
@@ -1328,8 +2428,21 @@ function focusDocument(d, selections) {
   if (changed) {
     activeEditor = {
       document: d,
+      show(column) {
+        if (docs.get(d.fileName) !== d) return;
+        send({type:'editor_visibility',path:d.fileName,show:true,column:column > 0 ? column - 1 : column});
+      },
+      hide() {
+        if (docs.get(d.fileName) === d) send({type:'editor_visibility',path:d.fileName,show:false});
+      },
+      revealRange(range, mode = 0) {
+        if (docs.get(d.fileName) !== d || !range?.start || !range?.end) return;
+        const span = [range.start.line, range.start.character, range.end.line, range.end.character];
+        if (!span.every(n => Number.isSafeInteger(n) && n >= 0)) return;
+        send({type:'editor_reveal',path:d.fileName,span,mode:[0,1,2,3].includes(mode) ? mode : 0});
+      },
       edit: async cb => {
-        if (docs.get(d.fileName) !== d) return false;
+        if (d.isReadonly || docs.get(d.fileName) !== d) return false;
         const we = new WorkspaceEdit();
         let valid = true;
         const check = () => { if (!valid) throw Error('Edit builder expired'); };
@@ -1342,12 +2455,25 @@ function focusDocument(d, selections) {
         } finally { valid = false; }
         return vscodeShim.workspace.applyEdit(we);
       },
-      setDecorations() {},
+      setDecorations(type, entries) {
+        if (docs.get(d.fileName) !== d || !decorationKeys.has(type?.key) || !Array.isArray(entries)) return;
+        const ranges = entries.slice(0, 16384).map(entry => {
+          const {start, end} = entry.range || entry;
+          return {range: {startLineNumber: start.line + 1, startColumn: start.character + 1,
+            endLineNumber: end.line + 1, endColumn: end.character + 1}, renderOptions: entry.renderOptions, hoverMessage:entry.hoverMessage};
+        });
+        send({type:'editor_decoration', action:'set', key:type.key, path:d.fileName, ranges});
+      },
     };
+    bindEditorOptions(activeEditor,d);
   }
   activeEditor.selections = selections?.length ? selections.map(s => new Selection(...s)) : [new Selection(0, 0, 0, 0)];
   activeEditor.selection = activeEditor.selections[0];
-  if (changed) onDidChangeActiveEditor.fire(activeEditor);
+  if (changed) {
+    onDidChangeActiveEditor.fire(activeEditor);
+    visibleEditorsChanged.fire([activeEditor]);
+  }
+  if (selections?.length) editorSelectionsChanged.fire({textEditor:activeEditor,selections:activeEditor.selections});
 }
 
 let activation = Promise.resolve();
@@ -1360,7 +2486,7 @@ rl.on('line', line => {
   let req;
   try { req = JSON.parse(line); } catch (_) { return; }
   const report = e => send({type:'log', level:'error', message:String(e)});
-  if (['init', 'input_box_response', 'quick_pick_response', 'shutdown', 'webview_message'].includes(req.type)) {
+  if (['init', 'input_box_response', 'quick_pick_response', 'shutdown', 'webview_message', 'cancel_progress', 'secret_response', 'dialog_response', 'tab_operations', 'tab_close_response', 'edits_applied', 'terminal_status', 'task_status', 'syntax_response', 'document_diff_response'].includes(req.type)) {
     handleRequest(req).catch(report);
   } else if (['open_document', 'change_document', 'save_document', 'close_document', 'focus_document', 'workspace_changed', 'workspace_files'].includes(req.type)) {
     documentQueue = documentQueue.then(() => handleRequest(req)).catch(report);
@@ -1369,12 +2495,16 @@ rl.on('line', line => {
   }
 });
 async function handleRequest(req) {
-  if (!['init', 'input_box_response', 'quick_pick_response', 'shutdown', 'webview_message'].includes(req.type)) {
+  if (!['init', 'input_box_response', 'quick_pick_response', 'shutdown', 'webview_message', 'cancel_progress', 'secret_response', 'dialog_response', 'tab_operations', 'tab_close_response', 'edits_applied', 'terminal_status', 'task_status', 'syntax_response', 'document_diff_response'].includes(req.type)) {
     await activation;
     if (req.language_id) await activateFor('onLanguage', 'onLanguage:' + req.language_id);
     if (req.type === 'open_webview_view') await activateFor('onView:' + req.view_id);
   }
   if (req.type === 'init') {
+    syntaxColors = req.syntax || [];
+    for (const id of req.language_ids || []) knownLanguages.add(id);
+    vscodeShim.env.language=req.locale || 'en';
+    vscodeShim.window.activeColorTheme.kind=req.light ? ColorThemeKind.Light : ColorThemeKind.Dark;
     workspaceRoot = req.workspace_root || workspaceRoot;
     if (req.state_root) stateRoot = req.state_root;
     loadPersistedConfig();
@@ -1388,8 +2518,52 @@ async function handleRequest(req) {
       send({ type: 'ready' });
       await activateFor('onStartupFinished');
     })();
+  } else if (req.type === 'terminal_status') {
+    terminalStatus(req);
+  } else if (req.type === 'task_status') {
+    taskStatus(req);
+  } else if (req.type === 'syntax_response') {
+    const reply = pendingSyntax.get(req.request);
+    pendingSyntax.delete(req.request);
+    reply?.(req.result);
+  } else if (req.type === 'document_diff_response') {
+    const reply = pendingDiffs.get(req.request);
+    pendingDiffs.delete(req.request);
+    reply?.(req);
+  } else if (req.type === 'tab_operations') {
+    acceptTabOperations(req.operations, req.groups);
+  } else if (req.type === 'edits_applied') {
+    const reply = pendingWorkspaceEdits.get(req.request_id);
+    pendingWorkspaceEdits.delete(req.request_id);
+    reply?.(req.ok === true);
+  } else if (req.type === 'tab_close_response') {
+    const reply = tabCloseRequests.get(req.request_id);
+    tabCloseRequests.delete(req.request_id);
+    reply?.(req.ok === true);
+  } else if (req.type === 'dialog_response') {
+    const reply = pendingDialogs.get(req.request_id);
+    pendingDialogs.delete(req.request_id);
+    reply?.(req.paths);
+  } else if (req.type === 'secret_response') {
+    const reply = secretReplies.get(req.request_id);
+    secretReplies.delete(req.request_id);
+    reply?.(req);
+  } else if (req.type === 'cancel_progress') {
+    progressTasks.get(req.handle)?.cancel();
+  } else if (req.type === 'theme') {
+    vscodeShim.window.activeColorTheme.kind=req.light ? ColorThemeKind.Light : ColorThemeKind.Dark;
+    if (req.syntax && JSON.stringify(syntaxColors) !== JSON.stringify(req.syntax)) {
+      syntaxColors = req.syntax;
+      syntaxChanged.fire();
+    }
+    onDidChangeColorTheme.fire(vscodeShim.window.activeColorTheme);
+  } else if (req.type === 'file_decorations') {
+    await provideFileDecorations(req);
   } else if (req.type === 'workspace_files') {
     for (const [file, kind] of req.changes) for (const listener of fileWatchers) listener(file, kind);
+  } else if (req.type === 'request_workspace_trust') {
+    if (vscodeShim.workspace.isTrusted) send({type:'notification',level:'info',message:'This workspace is trusted for this session.'});
+    else await requestWorkspaceTrust();
   } else if (req.type === 'workspace_changed') {
     const nextRoot = req.workspace_root;
     if (nextRoot && nextRoot !== workspaceRoot) {
@@ -1399,6 +2573,7 @@ async function handleRequest(req) {
         return;
       }
       const removed = { uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 };
+      trustPending = trustedRoot = undefined;
       workspaceRoot = nextRoot;
       const added = { uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 };
       onDidChangeWorkspaceFolders.fire({ added: [added], removed: [removed] });
@@ -1417,22 +2592,32 @@ async function handleRequest(req) {
       cb(req.value);
     }
   } else if (req.type === 'open_document') {
+    if (req.path?.startsWith('nakroth://virtual/')) return;
     const d = makeTextDocument(req.path, req.language_id, req.text);
+    d.isDirty = req.dirty === true;
+    if (req.editor_options) documentOptions.set(d,{defaults:req.editor_options,values:{...req.editor_options}});
     docs.set(req.path, d);
     onDidOpenDoc.fire(d);
     focusDocument(d);
   } else if (req.type === 'focus_document') {
     const d = docs.get(req.path);
     if (d) focusDocument(d, req.selections);
-    else if (activeEditor) { activeEditor = undefined; onDidChangeActiveEditor.fire(undefined); }
+    else if (activeEditor) { activeEditor = undefined; onDidChangeActiveEditor.fire(undefined); visibleEditorsChanged.fire([]); }
   } else if (req.type === 'close_document') {
     const d = docs.get(req.path);
     if (!d) return;
+    if (d.isReadonly && virtualDocuments.get(d.uri.toString())?.document === d) {
+      const key = d.uri.toString();
+      virtualDocuments.get(key).entry.pending.get(key)?.cancel();
+      virtualDocuments.delete(key);
+    }
     docs.delete(req.path);
-    if (activeEditor?.document === d) { activeEditor = undefined; onDidChangeActiveEditor.fire(undefined); }
+    send({type:'editor_decoration', action:'close', path:req.path});
+    if (activeEditor?.document === d) { activeEditor = undefined; onDidChangeActiveEditor.fire(undefined); visibleEditorsChanged.fire([]); }
     d.isClosed = true;
     onDidCloseDoc.fire(d);
   } else if (req.type === 'change_document') {
+    if (req.path?.startsWith('nakroth://virtual/')) return;
     const d = docs.get(req.path) || makeTextDocument(req.path, req.language_id, req.text);
     const previous = d.getText();
     if (previous === req.text && docs.has(req.path)) return;
@@ -1446,7 +2631,14 @@ async function handleRequest(req) {
     if (d) { d.isDirty = false; onDidSaveDoc.fire(d); }
   } else if (req.type === 'execute_command') {
     try {
-      await vscodeShim.commands.executeCommand(req.command, ...(req.args || []));
+      const convert = value => {
+        if (typeof value?.$treeViewId !== 'string' || (!value.$focusedTreeItem && typeof value.$treeItemHandle !== 'string')) return value;
+        const tree = treeDataProviders.get(value.$treeViewId);
+        if (!tree) throw Error('Tree view is no longer available');
+        return value.$focusedTreeItem ? tree.focusedItem() : tree.resolveItem(value.$treeItemHandle);
+      };
+      const args = (req.args || []).map(value => Array.isArray(value) ? value.map(convert) : convert(value));
+      await vscodeShim.commands.executeCommand(req.command, ...args);
     } catch (e) {
       send({ type: 'notification', level: 'error', message: `Command ${req.command}: ${e && e.message || e}` });
     }
@@ -1457,15 +2649,15 @@ async function handleRequest(req) {
       for (const fp of formatProviders) {
         if (!matchDocumentSelector(fp.selector, d)) continue;
         try {
-          const edits = await fp.provider.provideDocumentFormattingEdits(d, { tabSize: req.tab_size || 2, insertSpaces: true }, new CancellationTokenSource().token);
+          const edits = await fp.provider.provideDocumentFormattingEdits(d, { tabSize: req.tab_size || 2, insertSpaces: req.insert_spaces !== false }, new CancellationTokenSource().token);
           if (docs.get(req.path) !== d || d.version !== version) return;
           if (Array.isArray(edits) && edits.length) {
             const changes = edits.filter(e => e.range && typeof e.newText === 'string' && d.getText(e.range) !== e.newText);
             if (!changes.length) break;
-            const we = new WorkspaceEdit();
-            we.set(d.uri, changes);
-            formatRequests.set(we, req.format_id);
-            await vscodeShim.workspace.applyEdit(we);
+            send({type:'apply_edits', format_id:req.format_id, edits:changes.map(e => ({
+              path:d.fileName, start_line:e.range.start.line, start_char:e.range.start.character,
+              end_line:e.range.end.line, end_char:e.range.end.character, new_text:e.newText
+            }))});
             break;
           }
         } catch (_) {}
@@ -1733,8 +2925,18 @@ async function handleRequest(req) {
       character: pos.character,
       text: bestText,
     });
+  } else if (req.type === 'tree') {
+    try {
+      if (req.action==='open') await activateFor('onView:'+req.view);
+      const tree=treeDataProviders.get(req.view);
+      if (!tree) throw Error('No tree provider registered');
+      if (req.action === 'drop') await tree.drop(treeDataProviders.get(req.source),req.handles,req.handle,req.files);
+      else await tree.handle(req.action, req.handle, req.handles);
+    } catch(err) { send({type:'tree',view:req.view,parent:req.handle,data:{error:String(err)}}); }
   } else if (req.type === 'open_webview_view') {
     await openRegisteredWebviewView(req.view_id, req.title);
+  } else if (req.type === 'webview_visibility') {
+    webviewPanels.get(req.panel_id)?._setVisible(req.visible === true);
   } else if (req.type === 'close_webview') {
     webviewPanels.get(req.panel_id)?.dispose();
   } else if (req.type === 'webview_message') {
@@ -1815,10 +3017,29 @@ pub struct HostDocumentSymbol {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum TerminalAction {
+    Create { config: Value },
+    Show { preserve: bool },
+    Hide,
+    Send { text: String, enter: bool },
+    Dispose,
+    Data { text: String },
+    Title { title: String },
+    Exit { code: Option<i32> },
+}
+
 #[derive(Debug, Clone)]
 pub enum NodeHostEvent {
     Ready,
-    Activated { id: String, ok: bool, error: Option<String> },
+    DebugAdapter { id: String, root: PathBuf, config: Value, events: std::sync::Arc<std::sync::Mutex<Option<Receiver<crate::debugger::DapEvent>>>> },
+    TaskRun { id: String, root: PathBuf, task: Value },
+    TaskStart { id: String },
+    TaskStop { id: String },
+    TaskOutput { id: String, text: String },
+    TaskComplete { id: String, code: Option<i32> },
+    Activated { id: String, ok: bool, error: Option<String>, activation_ms: Option<u64> },
     CommandRegistered { command: String },
     CompletionProviderRegistered { triggers: Vec<String> },
     CompletionsResult {
@@ -1865,7 +3086,20 @@ pub enum NodeHostEvent {
         symbols: Vec<HostDocumentSymbol>,
     },
     Notification { level: String, message: String },
-    StatusBar { id: String, text: String, tooltip: String, command: String },
+    StatusBar { id: String, text: String, tooltip: String, command: String, args: Vec<Value>, owner: String, priority: i64, left: bool, color: String, background: String },
+    FocusView { command: String },
+    SaveDocuments { req:u32, path:Option<String> },
+    ContextKey { key: String, value: Value },
+    Tree { view:String, parent:Option<String>, data:Value },
+    Progress { handle:u64, text:String, cancellable:bool },
+    VirtualDocument { path: String, resource: Value, text: String, reveal: bool },
+    CloseTabs { request: String, group: bool, ids: Value },
+    FileDialog { request: String, save: bool, options: Value },
+    LanguageStatus { handle:u64, value:Value },
+    LanguageConfiguration { handle: u64, language: String, config: Value },
+    DocumentLanguage { path: PathBuf, language: String },
+    FileDecoration { handle: u64, action: String, sequence: u64, data: Value },
+    EditorDecoration(crate::decorations::DecorationChange),
     Diagnostics { source: String, items: Vec<HostDiagnostic> },
     ApplyEdits { edits: Vec<HostTextEdit>, format_id: Option<u64> },
     WorkspaceEdits {request_id:u32, edits:Vec<HostTextEdit>},
@@ -1873,6 +3107,9 @@ pub enum NodeHostEvent {
     WebviewDisposed { panel_id: String },
     WebviewHtml { panel_id: String, title: String, html: String },
     WebviewReveal { panel_id: String },
+    WebviewMeta { panel_id: String, field: String, value: Value },
+    WebviewFailed { view_id: String, panel_id: Option<String>, message: String },
+    WebviewProviderRemoved { view_id:String },
     WebviewPostMessage { panel_id: String, payload: Value },
     WebviewProviderRegistered { view_id: String },
     QuickPickRequest {
@@ -1892,8 +3129,11 @@ pub enum NodeHostEvent {
     OpenExternal { uri: String },
     ClipboardWrite { text: String },
     ExtensionOutput { channel: String, line: String, clear: bool, reveal: bool },
-    TerminalCommand { name: String, text: String },
+    Terminal { root: PathBuf, id: u32, action: TerminalAction },
     TerminalEnvironment { root: std::path::PathBuf, collections: crate::environment_collection::EnvironmentCollections },
+    EditorOptions { path: PathBuf, options: Value },
+    RevealRange { path: PathBuf, span: [usize; 4], mode: u8 },
+    EditorVisibility { path: PathBuf, show: bool, column: Option<i64> },
     FocusDocument { path: Option<PathBuf>, selections: Vec<[usize; 4]> },
     Log { level: String, message: String },
 }
@@ -1937,6 +3177,7 @@ pub struct NodeExtensionHost {
     outgoing: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<HostRequest>>>,
     wake: mpsc::SyncSender<()>,
     rx: Receiver<NodeHostEvent>,
+    pub decorations: crate::decorations::Decorations,
 }
 
 impl NodeExtensionHost {
@@ -1954,6 +3195,29 @@ impl NodeExtensionHost {
     }
 
     pub fn spawn_runtime(cache_dir:&Path,workspace_root:&Path,extensions:&[(String,PathBuf,PathBuf)],use_vscode:bool)->anyhow::Result<Self>{
+        Self::spawn_localized(cache_dir, workspace_root, extensions, use_vscode, "en", false)
+    }
+
+    pub fn spawn_localized(cache_dir:&Path,workspace_root:&Path,extensions:&[(String,PathBuf,PathBuf)],use_vscode:bool,locale:&'static str, light:bool)->anyhow::Result<Self>{
+        Self::spawn_with_languages(cache_dir, workspace_root, extensions, use_vscode, locale, light,
+            crate::runtime::VsixLanguageRuntime::default().language_ids())
+    }
+
+    pub fn spawn_with_languages(cache_dir:&Path,workspace_root:&Path,extensions:&[(String,PathBuf,PathBuf)],use_vscode:bool,locale:&'static str, light:bool, language_ids:Vec<String>)->anyhow::Result<Self>{
+        let theme = theme_core::NakrothTheme { is_light: light, ..Default::default() };
+        Self::spawn_with_theme(cache_dir, workspace_root, extensions, use_vscode, locale, &theme, language_ids)
+    }
+
+    pub fn spawn_with_theme(cache_dir:&Path, workspace_root:&Path, extensions:&[(String,PathBuf,PathBuf)],
+        use_vscode:bool, locale:&'static str, theme:&theme_core::NakrothTheme, language_ids:Vec<String>) -> anyhow::Result<Self> {
+        Self::spawn_with_catalog(cache_dir, workspace_root, extensions, use_vscode, locale, theme, language_ids, Default::default())
+    }
+
+    pub fn spawn_with_catalog(cache_dir:&Path, workspace_root:&Path, extensions:&[(String,PathBuf,PathBuf)],
+        use_vscode:bool, locale:&'static str, theme:&theme_core::NakrothTheme, mut language_ids:Vec<String>,
+        zed_extensions:crate::zed::Catalog) -> anyhow::Result<Self> {
+        let light = theme.is_light;
+        let syntax_colors = crate::syntax::palette(theme);
         if use_vscode && std::env::var_os("NAKROTH_LEGACY_EXTENSION_HOST").is_none() {
             let (events, rx) = mpsc::sync_channel(512);
             let (send, commands) = mpsc::sync_channel(8);
@@ -1962,7 +3226,7 @@ impl NodeExtensionHost {
             let root=workspace_root.to_owned();
             let installed=extensions.to_vec();
             std::thread::Builder::new().name("nakroth-host-start".to_owned()).spawn(move || {
-                match crate::upstream_host::spawn(&cache,&root,&installed,commands,events.clone()) {
+                match crate::upstream_host::spawn_localized(&cache,&root,&installed,commands,events.clone(),locale,light,language_ids,syntax_colors,zed_extensions) {
                     Ok(child)=>if let Err(mpsc::SendError(mut child))=started.send(child){let _=child.kill();let _=child.wait();},
                     Err(error)=>{let _=events.send(NodeHostEvent::Log{level:"error".into(),message:format!("Extension host start failed: {error}")});}
                 }
@@ -1979,7 +3243,7 @@ impl NodeExtensionHost {
                     }
                 }
             });
-            return Ok(Self {child:None, starting:Some(starting), outgoing, wake, rx});
+            return Ok(Self {child:None, starting:Some(starting), outgoing, wake, rx, decorations: Default::default()});
         }
         let host_dir = cache_dir.join("ext-host");
         std::fs::create_dir_all(&host_dir)?;
@@ -2008,6 +3272,33 @@ impl NodeExtensionHost {
             .take()
             .ok_or_else(|| anyhow::anyhow!("Node host missing stdout"))?;
 
+        let (wake, signals) = mpsc::sync_channel(1);
+        let outgoing = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<HostRequest>::new()));
+        let handles: Vec<_> = extensions.iter().map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        #[cfg(windows)]
+        let allowed: std::collections::HashMap<_, _> = handles.iter().cloned()
+            .zip(extensions.iter().map(|ext| ext.0.clone())).collect();
+        #[cfg(windows)]
+        let secret_root = cache_dir.join("vscode-host");
+        let responses = std::sync::Arc::clone(&outgoing);
+        let signal = wake.clone();
+        let (diff_tx, diff_rx) = mpsc::sync_channel::<Value>(4);
+        let diff_responses = responses.clone();
+        let diff_signal = signal.clone();
+        std::thread::Builder::new().name("nakroth-legacy-text".into()).spawn(move || {
+            for input in diff_rx {
+                let (kind, result) = if input["type"] == "syntax_highlight" {
+                    ("syntax_response", input["source"].as_str().and_then(|source| {
+                        crate::syntax::highlight(source, input["languageId"].as_str()?, &input["colors"]).ok()
+                    }))
+                } else {
+                    ("document_diff_response", crate::upstream_host::legacy_diff(&input).ok())
+                };
+                let message = json!({"type":kind, "request":input["request"], "result":result});
+                diff_responses.lock().unwrap_or_else(|e| e.into_inner()).push_back(HostRequest { message, snapshot:None });
+                if let Err(mpsc::TrySendError::Disconnected(())) = diff_signal.try_send(()) { break; }
+            }
+        })?;
         let (tx, rx) = mpsc::sync_channel(512);
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -2017,8 +3308,36 @@ impl NodeExtensionHost {
                 };
                 let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                 let ev = match kind {
+                    "document_diff" | "syntax_highlight" => {
+                        if let Err(error) = diff_tx.try_send(v) {
+                            let input = match error { mpsc::TrySendError::Full(v) | mpsc::TrySendError::Disconnected(v) => v };
+                            let kind = if input["type"] == "syntax_highlight" { "syntax_response" } else { "document_diff_response" };
+                            let message = json!({"type":kind, "request":input["request"], "result":null});
+                            responses.lock().unwrap_or_else(|e| e.into_inner()).push_back(HostRequest { message, snapshot:None });
+                            let _ = signal.try_send(());
+                        }
+                        continue;
+                    }
+                    "secret_request" => {
+                        #[cfg(windows)]
+                        let result = (|| -> Option<Value> {
+                            let id = allowed.get(v["handle"].as_str()?)?;
+                            std::fs::create_dir_all(&secret_root).ok()?;
+                            crate::upstream_host::extension_secret(&secret_root.canonicalize().ok()?,
+                                v["method"].as_str()?, id, v["key"].as_str()?, &v["value"]).ok()
+                        })();
+                        #[cfg(not(windows))]
+                        let result: Option<Value> = None;
+                        let message = json!({"type":"secret_response", "request_id":v["request_id"],
+                            "ok":result.is_some(), "value":result});
+                        responses.lock().unwrap_or_else(|e| e.into_inner())
+                            .push_back(HostRequest { message, snapshot: None });
+                        if let Err(mpsc::TrySendError::Disconnected(())) = signal.try_send(()) { break; }
+                        continue;
+                    }
                     "ready" => NodeHostEvent::Ready,
                     "activated" => NodeHostEvent::Activated {
+                        activation_ms: v["activation_ms"].as_u64(),
                         id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         ok: v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
                         error: v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string()),
@@ -2094,16 +3413,57 @@ impl NodeExtensionHost {
                             symbols,
                         }
                     }
+                    "progress" => NodeHostEvent::Progress {
+                        handle:v["handle"].as_u64().unwrap_or_default(),
+                        text:v["text"].as_str().unwrap_or_default().chars().take(512).collect(),
+                        cancellable:v["cancellable"]==true,
+                    },
                     "notification" => NodeHostEvent::Notification {
                         level: v.get("level").and_then(|x| x.as_str()).unwrap_or("info").to_string(),
                         message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
+                    "tree" => NodeHostEvent::Tree { view:v["view"].as_str().unwrap_or_default().into(),parent:v["parent"].as_str().map(str::to_owned),data:v["data"].clone() },
+                    "focus_view" => NodeHostEvent::FocusView { command: v["command"].as_str().unwrap_or_default().to_owned() },
+                    "context_key" => NodeHostEvent::ContextKey { key: v["key"].as_str().unwrap_or_default().to_owned(), value: v["value"].clone() },
                     "status_bar" => NodeHostEvent::StatusBar {
+                        left: v["left"] == true,
+                        color: v["color"].as_str().unwrap_or_default().to_owned(),
+                        background: v["background"].as_str().unwrap_or_default().to_owned(),
+                        owner: v["owner"].as_str().unwrap_or_default().to_owned(),
+                        args: v["args"].as_array().cloned().unwrap_or_default(),
+                        priority: v["priority"].as_f64().unwrap_or_default() as i64,
                         id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         tooltip: v.get("tooltip").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         command: v.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
+                    "virtual_document" => NodeHostEvent::VirtualDocument {
+                        path:v["path"].as_str().unwrap_or_default().into(), resource:v["resource"].clone(),
+                        text:v["text"].as_str().unwrap_or_default().into(), reveal:v["reveal"] == true,
+                    },
+                    "close_tabs" => NodeHostEvent::CloseTabs {
+                        request:v["request"].as_str().unwrap_or_default().into(), group:v["group"] == true, ids:v["ids"].clone(),
+                    },
+                    "file_dialog" => NodeHostEvent::FileDialog {
+                        request: v["request"].as_str().unwrap_or_default().into(), save: v["save"] == true, options:v["options"].clone(),
+                    },
+                    "language_status" => NodeHostEvent::LanguageStatus {
+                        handle:v["handle"].as_u64().unwrap_or_default(), value:v["value"].clone(),
+                    },
+                    "language_config" => NodeHostEvent::LanguageConfiguration {
+                        handle: v["handle"].as_u64().unwrap_or_default(), language: v["language"].as_str().unwrap_or_default().into(), config:v["config"].clone(),
+                    },
+                    "document_language" => NodeHostEvent::DocumentLanguage {
+                        path: PathBuf::from(v["path"].as_str().unwrap_or_default()), language:v["language"].as_str().unwrap_or_default().into(),
+                    },
+                    "file_decoration" => NodeHostEvent::FileDecoration {
+                        handle: v["handle"].as_u64().unwrap_or_default(), action: v["action"].as_str().unwrap_or_default().into(),
+                        sequence: v["sequence"].as_u64().unwrap_or_default(), data: v["data"].clone(),
+                    },
+                    "editor_decoration" => {
+                        let Some(change) = crate::decorations::DecorationChange::legacy(&v) else { continue };
+                        NodeHostEvent::EditorDecoration(change)
+                    }
                     "diagnostics" => {
                         let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("ext").to_string();
                         let items: Vec<HostDiagnostic> = v
@@ -2117,7 +3477,11 @@ impl NodeExtensionHost {
                             .get("edits")
                             .and_then(|x| serde_json::from_value(x.clone()).ok())
                             .unwrap_or_default();
-                        NodeHostEvent::ApplyEdits { edits, format_id: v["format_id"].as_u64() }
+                        if let Some(id) = v["request_id"].as_u64().and_then(|id| u32::try_from(id).ok()) {
+                            NodeHostEvent::WorkspaceEdits { request_id:id, edits }
+                        } else {
+                            NodeHostEvent::ApplyEdits { edits, format_id: v["format_id"].as_u64() }
+                        }
                     }
                     "webview_dispose" => NodeHostEvent::WebviewDisposed {
                         panel_id: v["panel_id"].as_str().unwrap_or_default().to_string(),
@@ -2133,6 +3497,16 @@ impl NodeExtensionHost {
                         title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Extension").to_string(),
                         html: v.get("html").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
+                    "webview_failed" => NodeHostEvent::WebviewFailed {
+                        view_id:v["view_id"].as_str().unwrap_or_default().into(),
+                        panel_id:v["panel_id"].as_str().map(str::to_owned),
+                        message:v["message"].as_str().unwrap_or("Could not open extension view").into(),
+                    },
+                    "webview_meta" => NodeHostEvent::WebviewMeta {
+                        panel_id: v["panel_id"].as_str().unwrap_or_default().into(),
+                        field: v["field"].as_str().unwrap_or_default().into(),
+                        value: v["value"].clone(),
+                    },
                     "webview_reveal" => NodeHostEvent::WebviewReveal {
                         panel_id: v.get("panel_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
@@ -2140,6 +3514,7 @@ impl NodeExtensionHost {
                         panel_id: v.get("panel_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         payload: v.get("payload").cloned().unwrap_or(Value::Null),
                     },
+                    "webview_provider_removed" => NodeHostEvent::WebviewProviderRemoved {view_id:v["view_id"].as_str().unwrap_or_default().into()},
                     "webview_provider_registered" => NodeHostEvent::WebviewProviderRegistered {
                         view_id: v.get("view_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
@@ -2164,6 +3539,22 @@ impl NodeExtensionHost {
                     "open_settings" => NodeHostEvent::OpenSettings {
                         query: v.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
+                    "editor_options" => NodeHostEvent::EditorOptions {
+                        path: PathBuf::from(v["path"].as_str().unwrap_or_default()), options:v["options"].clone(),
+                    },
+                    "editor_visibility" => NodeHostEvent::EditorVisibility {
+                        path: PathBuf::from(v["path"].as_str().unwrap_or_default()),
+                        show: v["show"] == true, column: v["column"].as_i64(),
+                    },
+                    "editor_reveal" => {
+                        let Ok(span) = serde_json::from_value::<[usize; 4]>(v["span"].clone()) else { continue };
+                        NodeHostEvent::RevealRange { path:PathBuf::from(v["path"].as_str().unwrap_or_default()), span,
+                            mode:v["mode"].as_u64().filter(|&m| m <= 3).unwrap_or_default() as u8 }
+                    }
+                    "editor_selection" => NodeHostEvent::FocusDocument {
+                        path: v["path"].as_str().map(PathBuf::from),
+                        selections: serde_json::from_value(v["selections"].clone()).unwrap_or_default(),
+                    },
                     "open_file" => NodeHostEvent::OpenFile {
                         path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
@@ -2173,10 +3564,19 @@ impl NodeExtensionHost {
                     "clipboard_write" => NodeHostEvent::ClipboardWrite {
                         text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     },
-                    "terminal_command" => NodeHostEvent::TerminalCommand {
-                        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("Extension").to_string(),
-                        text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    },
+                    "task_run" | "task_start" | "task_stop" => {
+                        let Some(id) = v["id"].as_str().filter(|s| uuid::Uuid::parse_str(s).is_ok()).map(str::to_owned) else { continue };
+                        match kind {
+                            "task_run" => NodeHostEvent::TaskRun { id, root: v["root"].as_str().unwrap_or_default().into(), task:v["task"].clone() },
+                            "task_start" => NodeHostEvent::TaskStart { id },
+                            _ => NodeHostEvent::TaskStop { id },
+                        }
+                    }
+                    "terminal" => {
+                        let Some(id) = v["id"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|id| (1..=i32::MAX as u32).contains(id)) else { continue };
+                        let Ok(action) = serde_json::from_value(v.clone()) else { continue };
+                        NodeHostEvent::Terminal { root:v["root"].as_str().unwrap_or_default().into(), id, action }
+                    }
                     "log" => NodeHostEvent::Log {
                         level: v.get("level").and_then(|x| x.as_str()).unwrap_or("info").to_string(),
                         message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -2189,8 +3589,6 @@ impl NodeExtensionHost {
             }
         });
 
-        let (wake, signals) = mpsc::sync_channel(1);
-        let outgoing = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<HostRequest>::new()));
         let requests = std::sync::Arc::clone(&outgoing);
         std::thread::spawn(move || {
             let mut stdin = std::io::BufWriter::new(stdin);
@@ -2203,15 +3601,19 @@ impl NodeExtensionHost {
                 }
             }
         });
-        let host = Self { child: Some(child), starting:None, outgoing, wake, rx };
+        let host = Self { child: Some(child), starting:None, outgoing, wake, rx, decorations: Default::default() };
 
         let ext_payload: Vec<Value> = extensions
             .iter()
-            .map(|(id, dir, main_js)| {
+            .zip(handles)
+            .map(|((id, dir, main_js), secret_handle)| {
                 let manifest = std::fs::read(dir.join("package.json")).ok()
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).unwrap_or_default();
+                language_ids.extend(manifest["contributes"]["languages"].as_array().into_iter().flatten()
+                    .filter_map(|l| l["id"].as_str().map(str::to_owned)));
                 json!({
                     "id": id,
+                    "secret_handle": secret_handle,
                     "events": crate::activation_events::read_activation_events(id, &manifest),
                     "install_dir": dir.to_string_lossy(),
                     "main_js": main_js.to_string_lossy(),
@@ -2223,9 +3625,28 @@ impl NodeExtensionHost {
             "type": "init",
             "workspace_root": workspace_root.to_string_lossy(),
             "state_root": state_root.to_string_lossy(),
+            "locale":locale,"light":light,"language_ids":language_ids,"syntax":syntax_colors,
             "extensions": ext_payload,
         }));
         Ok(host)
+    }
+
+    pub fn debug_client(&self, id: String, events: std::sync::Arc<std::sync::Mutex<Option<Receiver<crate::debugger::DapEvent>>>>, config: Value) -> anyhow::Result<crate::debugger::DapStdioClient> {
+        let rx = events.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or_else(|| anyhow::anyhow!("Debug adapter is already in use"))?;
+        let outgoing = self.outgoing.clone();
+        let wake = self.wake.clone();
+        let mut client = crate::debugger::DapStdioClient::hosted(rx, move |message| {
+            let mut pending = outgoing.lock().unwrap_or_else(|e| e.into_inner());
+            HostRequest { message: json!({"type":"debug_message","id":id,"message":message}), snapshot:None }.enqueue(&mut pending);
+            anyhow::ensure!(!matches!(wake.try_send(()), Err(mpsc::TrySendError::Disconnected(()))), "Debug adapter disconnected");
+            Ok(())
+        });
+        client.begin_launch(config)?;
+        Ok(client)
+    }
+
+    pub fn decline_debug(&self, id: &str) {
+        self.send_json(json!({"type":"debug_declined","id":id}));
     }
 
     fn send_json(&self, v: Value) {
@@ -2254,6 +3675,10 @@ impl NodeExtensionHost {
         }
     }
 
+    pub fn request_file_decorations(&self, handle: u64, sequence: u64, paths: &[PathBuf]) {
+        self.send_json(json!({"type":"file_decorations", "handle":handle, "sequence":sequence, "paths":paths}));
+    }
+
     pub fn notify_workspace_files(&self, changes: &[(PathBuf, &'static str)]) {
         self.send_json(json!({"type":"workspace_files", "changes":changes}));
     }
@@ -2266,8 +3691,18 @@ impl NodeExtensionHost {
     }
 
     pub fn notify_open_document(&self, path: &Path, language_id: &str, text: &str) {
+        self.open_document_with_options(path, language_id, text, Value::Null);
+    }
+
+    pub fn open_document_with_options(&self, path: &Path, language_id: &str, text: &str, options: Value) {
+        self.restore_document(path, language_id, text, options, false);
+    }
+
+    pub fn restore_document(&self, path: &Path, language_id: &str, text: &str, options: Value, dirty: bool) {
         self.send_json(json!({
             "type": "open_document",
+            "dirty": dirty,
+            "editor_options": options,
             "path": path.to_string_lossy(),
             "language_id": language_id,
             "text": text,
@@ -2310,11 +3745,16 @@ impl NodeExtensionHost {
     }
 
     pub fn format_document(&self, path: &Path, tab_size: usize, format_id: u64) {
+        self.format_with_options(path, tab_size, true, format_id);
+    }
+
+    pub fn format_with_options(&self, path: &Path, tab_size: usize, insert_spaces: bool, format_id: u64) {
         self.send_json(json!({
             "type": "format_document",
             "format_id": format_id,
             "path": path.to_string_lossy(),
             "tab_size": tab_size,
+            "insert_spaces": insert_spaces,
         }));
     }
 
@@ -2480,6 +3920,64 @@ impl NodeExtensionHost {
         }));
     }
 
+    pub fn save_result(&self,req:u32,ok:bool){self.send_json(json!({"type":"save_result","request_id":req,"ok":ok}));}
+
+    pub fn drop_tree_files(&self, files: &[std::path::PathBuf], view: &str, target: Option<&str>) {
+        self.send_json(json!({"type":"tree","action":"drop","view":view,"files":files,"handle":target}));
+    }
+
+    pub fn drop_tree_items(&self, source: &str, handles: &[String], view: &str, target: Option<&str>) {
+        self.send_json(json!({"type":"tree","action":"drop","view":view,"source":source,"handles":handles,"handle":target}));
+    }
+
+    pub fn select_tree_items(&self, view: &str, focus: &str, handles: &[String]) {
+        self.sync_tree_selection(view, Some(focus), handles);
+    }
+
+    pub fn sync_tree_selection(&self, view: &str, focus: Option<&str>, handles: &[String]) {
+        self.send_json(json!({"type":"tree", "view":view, "action":"select", "handle":focus, "handles":handles}));
+    }
+
+    pub fn request_tree(&self, view:&str, action:&str, handle:Option<&str>) {
+        self.send_json(json!({"type":"tree","view":view,"action":action,"handle":handle}));
+    }
+
+    pub fn set_theme(&self, theme: &theme_core::NakrothTheme) {
+        self.send_json(json!({"type":"theme","light":theme.is_light,"syntax":crate::syntax::palette(theme)}));
+    }
+
+    pub fn send_tab_groups(&self, groups: Value) {
+        self.send_json(json!({"type":"tab_operations", "operations":[], "groups":groups}));
+    }
+
+    pub fn send_tab_operations(&self, operations: Vec<Value>) {
+        self.send_json(json!({"type":"tab_operations", "operations":operations}));
+    }
+
+    pub fn respond_tab_close(&self, request: &str, ok: bool) {
+        self.send_json(json!({"type":"tab_close_response", "request_id":request, "ok":ok}));
+    }
+
+    pub fn respond_file_dialog(&self, request: &str, paths: &[PathBuf]) {
+        self.send_json(json!({"type":"dialog_response", "request_id":request, "paths":paths}));
+    }
+
+    pub fn terminal_status(&self, id: u32, stage: &str, data: Value) {
+        self.send_json(json!({"type":"terminal_status","id":id,"stage":stage,"data":data}));
+    }
+
+    pub fn task_status(&self, id: &str, stage: &str, pid: Option<u32>, code: Option<i32>, error: Option<&str>) {
+        self.send_json(json!({"type":"task_status","id":id,"stage":stage,"pid":pid,"code":code,"error":error}));
+    }
+
+    pub fn request_workspace_trust(&self) {
+        self.send_json(json!({"type":"request_workspace_trust"}));
+    }
+
+    pub fn cancel_progress(&self, handle:u64) {
+        self.send_json(json!({"type":"cancel_progress","handle":handle}));
+    }
+
     pub fn respond_quick_pick(&self, request_id: &str, selected_index: Option<usize>) {
         self.send_json(json!({
             "type": "quick_pick_response",
@@ -2502,6 +4000,10 @@ impl NodeExtensionHost {
 
     pub fn drain_events(&self) -> Vec<NodeHostEvent> {
         self.rx.try_iter().take(128).collect()
+    }
+
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.as_ref().map(std::process::Child::id)
     }
 
     /// Returns `true` if the isolated out-of-process Node.js Extension Host sidecar is still running.
@@ -2792,6 +4294,580 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('tes
     }
 
     #[test]
+    #[cfg(windows)]
+    fn host_preferences_and_encrypted_values_persist_in_a_disposable_profile() {
+        let root=tempfile::tempdir().unwrap(); let ext=root.path().join("plugin"); std::fs::create_dir(&ext).unwrap();
+        let main=ext.join("extension.js");
+        std::fs::write(ext.join("package.json"),r#"{"publisher":"demo","name":"prefs","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.90.0"},"contributes":{"commands":[{"command":"demo.prefs","title":"Preferences"}]}}"#).unwrap();
+        std::fs::write(&main,r#"const v=require('vscode');exports.activate=ctx=>{
+            ctx.subscriptions.push(v.commands.registerCommand('demo.prefs',async pass=>{
+              try {
+                if(pass===1){
+                    await v.workspace.getConfiguration('demo').update('choice','saved',false);
+                    await ctx.secrets.store('marker','synthetic-private-value');
+                }
+                const result=[v.workspace.getConfiguration('demo').get('choice'),(await ctx.secrets.get('marker'))==='synthetic-private-value'];
+                if(pass===2){await ctx.secrets.delete('marker');result.push((await ctx.secrets.get('marker'))===undefined);}
+                await v.window.showInformationMessage(result.join('|'));
+              }catch(e){await v.window.showErrorMessage('fixture settings request failed');}
+            }));};"#).unwrap();
+        for pass in [1,2] {
+            let host=NodeExtensionHost::spawn(&root.path().join("cache"),root.path(),&[("demo.prefs".into(),ext.clone(),main.clone())]).unwrap();
+            host.execute_command_with_arguments("demo.prefs",&[json!(pass)]);
+            loop {if let NodeHostEvent::Notification{message,..}=host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap(){
+                assert_eq!(message,if pass==1 {"saved|true"}else{"saved|true|true"});break;
+            }}
+            let dir=root.path().join("cache/vscode-host/extension-secrets");
+            let path=std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+            let encrypted=std::fs::read_to_string(path).unwrap();
+            assert!(!encrypted.contains("synthetic-private-value"));
+        }
+        assert!(!root.path().join(".vscode/settings.json").exists());
+    }
+
+    #[test]
+    fn localized_manifest_keeps_command_identity() {
+        let root=tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("package.nls.json"),r#"{"label":"Default"}"#).unwrap();
+        std::fs::write(root.path().join("package.nls.id.json"),r#"{"label":"Buka"}"#).unwrap();
+        let mut m=json!({"name":"fixture","contributes":{"commands":[{"command":"fixture.run","title":"%label%"}]}});
+        crate::runtime::localize_manifest(&mut m,root.path(),"id");
+        assert_eq!(m["contributes"]["commands"][0]["command"],"fixture.run");
+        assert_eq!(m["contributes"]["commands"][0]["title"],"Buka");
+    }
+
+    #[test]
+    fn tree_drag_preserves_typed_data_and_scopes_file_reads_on_both_hosts() {
+        for upstream in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("extension");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"publisher":"demo","name":"trees","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.90.0"},"contributes":{"views":{"explorer":[{"id":"demo.src","name":"Source"},{"id":"demo.dst","name":"Target"}]}}}"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+                exports.activate = ctx => {
+                  const obj = { typed: true };
+                  for (const id of ['demo.src','demo.dst']) {
+                    const treeDataProvider = {getChildren:()=>id==='demo.src'?['row']:[], getTreeItem:n=>new v.TreeItem(n)};
+                    const dragAndDropController = {
+                      dragMimeTypes:['application/test','text/excluded'], dropMimeTypes:['application/test','files','text/uri-list'],
+                      handleDrag(items,data) {
+                        if (items[0] !== 'row') throw Error('Wrong drag source');
+                        data.set('application/test',new v.DataTransferItem(obj));
+                        data.set('text/excluded',new v.DataTransferItem('ignored'));
+                      },
+                      async handleDrop(target,data,token) {
+                        if (target != null || token.isCancellationRequested || data.get('text/excluded')) throw Error('Invalid drop');
+                        const file = data.get('files')?.asFile();
+                        if (file) {
+                          const bytes = await file.data();
+                          const paths = await data.get('text/uri-list').asString();
+                          if (file.name==='sample.txt' && Buffer.from(bytes).toString()==='fixture' && paths.includes('sample.txt')) v.window.showInformationMessage('file');
+                        } else if (data.get('application/test')?.value === obj) v.window.showInformationMessage(id);
+                      }
+                    };
+                    ctx.subscriptions.push(v.window.createTreeView(id,{treeDataProvider,dragAndDropController}));
+                  }
+                };"#).unwrap();
+            let file = root.path().join("sample.txt");
+            std::fs::write(&file, "fixture").unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"), root.path(), &[("demo.trees".into(),ext,main)], upstream).unwrap();
+            host.request_tree("demo.src", "open", None);
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..60 {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::Tree {view,data,..} if view == "demo.src" && data.is_array() => {
+                        let handles = [data[0]["handle"].as_str().unwrap().to_owned()];
+                        host.drop_tree_items(&view, &handles, &view, None);
+                        host.drop_tree_items(&view, &handles, "demo.dst", None);
+                        host.drop_tree_files(std::slice::from_ref(&file), "demo.dst", None);
+                    }
+                    NodeHostEvent::Tree {data,..} if data["error"].is_string() => panic!("{data}"),
+                    NodeHostEvent::Notification { message, .. } => {
+                        seen.insert(message);
+                        if seen.len() == 3 { break; }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(seen.contains("demo.src") && seen.contains("demo.dst") && seen.contains("file"), "upstream={upstream}, seen={seen:?}");
+        }
+    }
+
+    #[test]
+    fn tree_items_expand_and_run_on_both_hosts() {
+        for upstream in [true,false] {
+            let root=tempfile::tempdir().unwrap(); let ext=root.path().join("plugin"); std::fs::create_dir(&ext).unwrap();
+            let main=ext.join("extension.js");
+            std::fs::write(ext.join("package.json"),r#"{"publisher":"demo","name":"list","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.90.0"},"contributes":{"views":{"explorer":[{"id":"demo.list","name":"List"}]}}}"#).unwrap();
+            std::fs::write(&main,r#"const v=require('vscode');exports.activate=ctx=>{
+              ctx.subscriptions.push(v.commands.registerCommand('demo.pick',n=>v.window.showInformationMessage('picked '+n)),
+              v.window.registerTreeDataProvider('demo.list',{getChildren:n=>[n?'leaf':'root'],getTreeItem:n=>{
+                const item=new v.TreeItem(n,n==='root'?1:0);item.id=n;
+                if(n!=='root')item.command={command:'demo.pick',arguments:[42],title:'Pick'};return item;
+              }}));};"#).unwrap();
+            let host=NodeExtensionHost::spawn_runtime(&root.path().join("cache"),root.path(),&[("demo.list".into(),ext,main)],upstream).unwrap();
+            host.request_tree("demo.list","open",None);
+            let mut passed=false;
+            for _ in 0..50 {match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap(){
+                NodeHostEvent::Tree{view,parent,data} if data.is_array()=>{
+                    let row=&data[0]; let handle=row["handle"].as_str().unwrap();
+                    if parent.is_none() {host.request_tree(&view,"expand",Some(handle));}
+                    else {host.execute_command_with_arguments(row["command"]["id"].as_str().unwrap(),row["command"]["arguments"].as_array().unwrap());}
+                }
+                NodeHostEvent::Notification{message,..}=>{assert_eq!(message,"picked 42");passed=true;break;}
+                NodeHostEvent::Tree{data,..} if data["error"].is_string()=>panic!("{data}"),
+                _=>{}
+            }}assert!(passed);
+        }
+    }
+
+    #[test]
+    fn file_decorations_register_provide_invalidate_and_dispose_on_both_hosts() {
+        for upstream in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("plugin");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"publisher":"demo","name":"badges","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.95.0"},"contributes":{"commands":[{"command":"demo.fire","title":"Fire"},{"command":"demo.dispose","title":"Dispose"}]}}"#).unwrap();
+            let target = root.path().join("a.txt").to_string_lossy().replace('\\', "/");
+            let script = r#"const v = require('vscode');
+exports.activate = ctx => {
+    const emitter = new v.EventEmitter();
+    const provider = {
+        onDidChangeFileDecorations: emitter.event,
+        provideFileDecoration(uri) {
+            const name = uri.fsPath.split(/[\\/]/).pop();
+            if (name === 'a.txt') return new v.FileDecoration('A', 'Tip A', new v.ThemeColor('gitDecoration.addedResourceForeground'));
+            if (name === 'b.txt') { const d = new v.FileDecoration(); d.propagate = true; d.tooltip = 'Prop'; return d; }
+            return undefined;
+        }
+    };
+    const registration = v.window.registerFileDecorationProvider(provider);
+    ctx.subscriptions.push(registration,
+        v.commands.registerCommand('demo.fire', () => {}),
+        v.commands.registerCommand('demo.change', () => emitter.fire([v.Uri.file(__TARGET__)])),
+        v.commands.registerCommand('demo.dispose', () => registration.dispose()));
+};"#.replace("__TARGET__", &serde_json::to_string(&target).unwrap());
+            std::fs::write(&main, script).unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"), root.path(),
+                &[("demo.badges".into(), ext, main)], upstream).unwrap();
+            host.execute_command("demo.fire");
+            let handle = loop {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::FileDecoration { handle, action, .. } if action == "register" => break handle,
+                    _ => {}
+                }
+            };
+            let paths = vec![root.path().join("a.txt"), root.path().join("b.txt"), root.path().join("c.txt")];
+            host.request_file_decorations(handle, 7, &paths);
+            let data = loop {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::FileDecoration { handle: h, action, sequence, data }
+                        if h == handle && action == "result" && sequence == 7 => break data,
+                    _ => {}
+                }
+            };
+            assert!(!data["0"][0].as_bool().unwrap_or(false), "upstream={upstream} {data}");
+            assert_eq!(data["0"][1], "Tip A", "upstream={upstream} {data}");
+            assert_eq!(data["0"][2], "A", "upstream={upstream} {data}");
+            assert_eq!(data["0"][3]["id"], "gitDecoration.addedResourceForeground", "upstream={upstream} {data}");
+            assert_eq!(data["1"][0], true, "upstream={upstream} {data}");
+            assert_eq!(data["1"][1], "Prop", "upstream={upstream} {data}");
+            assert!(data.get("2").is_none(), "upstream={upstream} {data}");
+            host.execute_command("demo.change");
+            let invalidated = loop {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::FileDecoration { handle: h, action, data, .. } if h == handle && action == "invalidate" => break data,
+                    _ => {}
+                }
+            };
+            assert_eq!(invalidated.as_array().map(Vec::len), Some(1), "upstream={upstream} {invalidated}");
+            assert!(invalidated[0].as_str().unwrap().ends_with("a.txt"), "upstream={upstream} {invalidated}");
+            host.execute_command("demo.dispose");
+            loop {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::FileDecoration { handle: h, action, .. } if h == handle && action == "remove" => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_intl_peek_adds_a_translation_through_the_upstream_host() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let locales = workspace.join("locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("en.json"), "{\n  \"greeting\": {\n    \"title\": \"Hello\",\n    \"subtitle\": \"Subtitle\"\n  }\n}\n").unwrap();
+        std::fs::write(locales.join("id.json"), "{\n  \"greeting\": {\n    \"title\": \"Halo\"\n  }\n}\n").unwrap();
+        let source = workspace.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let file = source.join("app.ts");
+        let text = "import { useTranslation } from 'react-i18next';\nexport function App() {\n  const { t } = useTranslation();\n  return t('greeting.subtitle');\n}\n";
+        std::fs::write(&file, text).unwrap();
+        let extension = crate::builtin_root().unwrap().join("intl-peek");
+        let main = extension.join("extension.js");
+        let host = NodeExtensionHost::spawn_runtime(
+            &root.path().join("cache"),
+            &workspace,
+            &[("nkr.intl-peek".into(), extension, main)],
+            true,
+        ).unwrap();
+        host.notify_open_document(&file, "typescriptreact", text);
+        loop {
+            match host.rx.recv_timeout(std::time::Duration::from_secs(12)).unwrap() {
+                NodeHostEvent::ContextKey { key, value } if key == "intl-peek.hasLocales" && value == Value::Bool(true) => break,
+                NodeHostEvent::Notification { message, .. } => panic!("intl-peek notification: {message}"),
+                NodeHostEvent::Activated { id, ok: false, error, .. } => panic!("intl-peek activation failed for {id}: {error:?}"),
+                NodeHostEvent::Log { level, message } if level == "error" => panic!("intl-peek error: {message}"),
+                _ => {}
+            }
+        }
+        host.execute_command_with_arguments(
+            "intl-peek.addTranslation",
+            &[json!({"key": "greeting.subtitle", "locale": "id"})],
+        );
+        let mut applied = false;
+        loop {
+            match host.rx.recv_timeout(std::time::Duration::from_secs(12)).unwrap() {
+                NodeHostEvent::WorkspaceEdits { edits, request_id } => {
+                    let ok = edits.len() == 1
+                        && edits[0].path.replace('\\', "/").ends_with("locales/id.json")
+                        && edits[0].new_text.contains("\"subtitle\": \"Subtitle\"");
+                    host.edits_applied(request_id, ok);
+                    applied |= ok;
+                    if applied { break; }
+                }
+                NodeHostEvent::Notification { message, .. } => panic!("intl-peek notification: {message}"),
+                NodeHostEvent::Activated { id, ok: false, error, .. } => panic!("intl-peek activation failed for {id}: {error:?}"),
+                NodeHostEvent::Log { level, message } if level == "error" => panic!("intl-peek error: {message}"),
+                _ => {}
+            }
+        }
+        drop(host);
+        assert!(applied);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authentication_restart_restores_only_encrypted_provider_secrets() {
+        for upstream in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("plugin");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"publisher":"demo","name":"restore","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.95.0"},"contributes":{"commands":[{"command":"demo.restore","title":"Restore"}],"authentication":[{"id":"fixture","label":"Fixture"}]}}"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+exports.activate = ctx => {
+    const emitter = new v.EventEmitter();
+    const provider = {
+        onDidChangeSessions: emitter.event,
+        getSessions: async () => JSON.parse(await ctx.secrets.get('sessions') || '[]'),
+        createSession: async scopes => {
+            const session = {id:'saved',account:{id:'one',label:'One'},scopes,accessToken:'{{SECRET_jm2dk1zf}}'};
+            await ctx.secrets.store('sessions', JSON.stringify([session]));
+            return session;
+        },
+        removeSession: async () => ctx.secrets.delete('sessions')
+    };
+    ctx.subscriptions.push(v.authentication.registerAuthenticationProvider('fixture','Fixture',provider),
+        v.commands.registerCommand('demo.restore', async pass => {
+            const silent = await v.authentication.getSession('fixture',['read'],{silent:true});
+            const session = await v.authentication.getSession('fixture',['read'],{createIfNone:pass === 1});
+            if (pass === 2) await provider.removeSession();
+            await v.window.showInformationMessage([!!silent,session?.accessToken === '{{SECRET_jm2dk1zf}}'].join('|'));
+        }));
+};"#).unwrap();
+            let cache = root.path().join("cache");
+            let legacy = cache.join("vscode-host/secrets.json");
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, "{}").unwrap();
+            for pass in 1..=3 {
+                let host = NodeExtensionHost::spawn_runtime(&cache, root.path(),
+                    &[("demo.restore".into(), ext.clone(), main.clone())], upstream).unwrap();
+                host.execute_command_with_arguments("demo.restore", &[json!(pass)]);
+                let mut prompted = false;
+                loop {
+                    match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                        NodeHostEvent::QuickPickRequest { request_id, .. } => {
+                            assert!(!prompted);
+                            prompted = true;
+                            host.respond_quick_pick(&request_id, Some(1));
+                        }
+                        NodeHostEvent::Notification { message, .. } => {
+                            assert!(prompted);
+                            assert_eq!(message, if pass == 3 { "false|false" } else { "false|true" });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let dir = cache.join("vscode-host/extension-secrets");
+                let path = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+                let encrypted = std::fs::read_to_string(path).unwrap();
+                assert!(!encrypted.contains("{{SECRET_jm2dk1zf}}"));
+                assert_eq!(serde_json::from_str::<Value>(&encrypted).unwrap()["version"], 2);
+                assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "{}");
+            }
+        }
+    }
+
+    #[test]
+    fn authentication_grants_follow_the_selected_session_on_both_hosts() {
+        for upstream in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("plugin");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"publisher":"demo","name":"sessions","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.95.0"},"contributes":{"commands":[{"command":"demo.sessions","title":"Sessions"}],"authentication":[{"id":"fixture","label":"Fixture"}]}}"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+exports.activate = ctx => {
+    const emitter = new v.EventEmitter();
+    const scopes = ['read','write'];
+    const session = id => ({id, account:{id,label:id}, scopes, accessToken:'synthetic-session-token'});
+    let sessions = [session('one'), session('two'),
+        {...session('invalid'), scopes:['read']}, {...session('invalid'), scopes:[...scopes,'admin']},
+        {...session('invalid'), accessToken:' '}, {...session('invalid'), scopes:[...scopes,42]}];
+    let created = 0;
+    const provider = {
+        onDidChangeSessions: emitter.event,
+        getSessions: async () => sessions,
+        createSession: async () => { created++; sessions = [session('new')]; return sessions[0]; },
+        removeSession: async id => {
+            const removed = sessions.filter(s => s.id === id);
+            sessions = sessions.filter(s => s.id !== id);
+            emitter.fire({added:[],changed:[],removed});
+        }
+    };
+    const register = () => v.authentication.registerAuthenticationProvider('fixture','Fixture',provider,{supportsMultipleAccounts:true});
+    const registration = register();
+    ctx.subscriptions.push(registration, v.commands.registerCommand('demo.sessions', async () => {
+        const ask = async (opts, permissions = scopes) => (await v.authentication.getSession('fixture', permissions, opts))?.id || '-';
+        const silent = {silent:true};
+        const result = [await ask(silent), await ask({createIfNone:true}), await ask(silent,['write','read']),
+            await ask({...silent,account:{id:'one',label:'one'}}), await ask(silent,['read','admin']),
+            await ask({clearSessionPreference:true}), await ask(silent), await ask({forceNewSession:true}),created];
+        await provider.removeSession('new');
+        sessions = [session('new')];
+        result.push(await ask(silent), await ask({}), await ask(silent));
+        registration.dispose();
+        ctx.subscriptions.push(register());
+        result.push(await ask(silent));
+        await v.window.showInformationMessage(result.join('|'));
+    }));
+};"#).unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"), root.path(),
+                &[("demo.sessions".into(), ext, main)], upstream).unwrap();
+            host.execute_command("demo.sessions");
+            let mut picks = [Some(1), Some(2), Some(1), None, Some(1), Some(1)].into_iter();
+            loop {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::QuickPickRequest { request_id, items, .. } => {
+                        assert!(!items.iter().any(|item| item.label == "invalid"));
+                        host.respond_quick_pick(&request_id, picks.next().expect("unexpected prompt"));
+                    }
+                    NodeHostEvent::Notification { message, .. } => {
+                        assert_eq!(message, "-|two|two|-|-|-|-|new|1|-|new|new|-", "upstream={upstream}");
+                        assert_eq!(picks.len(), 0);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn provider_requires_consent_and_actions_return_the_selected_handle() {
+        let root=tempfile::tempdir().unwrap(); let ext=root.path().join("plugin"); std::fs::create_dir(&ext).unwrap();
+        let main=ext.join("extension.js");
+        std::fs::write(ext.join("package.json"),r#"{"publisher":"demo","name":"auth","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.90.0"},"contributes":{"commands":[{"command":"demo.try","title":"Try"}],"authentication":[{"id":"fixture","label":"Fixture"}]}}"#).unwrap();
+        std::fs::write(&main,r#"const v=require('vscode');exports.activate=ctx=>{
+            const emitter=new v.EventEmitter();let count=0;
+            ctx.subscriptions.push(v.authentication.registerAuthenticationProvider('fixture','Fixture',{
+                onDidChangeSessions:emitter.event,getSessions:async()=>[],removeSession:async()=>{},
+                createSession:async scopes=>{count++;return {id:'1',scopes,account:{label:'Sample',id:'sample'},accessToken:'fixture'}}
+            }),v.commands.registerCommand('demo.try',async()=>{
+                const ask=()=>v.authentication.getSession('fixture',['sample'],{createIfNone:true});
+                const denied=await ask(); const accepted=await ask();
+                const choice=await v.window.showInformationMessage('Select','First','Second');
+                await v.window.showInformationMessage([!!denied,!!accepted,count,choice].join('|'));
+            }));};"#).unwrap();
+        let host=NodeExtensionHost::spawn(&root.path().join("cache"),root.path(),&[("demo.auth".into(),ext,main)]).unwrap();
+        host.execute_command("demo.try");let mut prompts=0;
+        for _ in 0..60 {match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap(){
+            NodeHostEvent::QuickPickRequest{request_id,..}=>{host.respond_quick_pick(&request_id,Some(if prompts==0 {0}else{1}));prompts+=1;}
+            NodeHostEvent::Notification{message,..}=>{assert_eq!(message,"false|true|1|Second");assert_eq!(prompts,3);return;}
+            NodeHostEvent::Log{level,message} if level=="error"=>eprintln!("{message}"),
+            _=>{}
+        }}panic!("no response");
+    }
+
+    #[test]
+    fn split_groups_and_restored_buffer_reach_both_hosts() {
+        for upstream in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("plugin");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"name":"split","publisher":"sample","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.95.0"},"contributes":{"commands":[{"command":"sample.split","title":"Split"}]}}"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+                exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('sample.split', async () => {
+                    const g = v.window.tabGroups, d = v.window.activeTextEditor.document;
+                    const summary = g.all.map(x => `${x.viewColumn}-${x.activeTab?.label}`).join(',');
+                    await v.window.showInformationMessage(`${summary}|${g.activeTabGroup.viewColumn}|${d.isDirty}|${d.lineCount}|${d.lineAt(0).text.length}|${d.lineAt(1).text.length}`);
+                    if (g.all.length === 2) await g.close(g.all[1]);
+                }));"#).unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"), root.path(), &[("sample.split".into(),ext,main)], upstream).unwrap();
+            let path = root.path().join("fixture.rs");
+            host.send_json(json!({"type":"open_document","path":path,"language_id":"rust","text":"a\r\n🙂\r\nz","dirty":true,"saved_text":"a"}));
+            let groups: Vec<_> = ["left", "right"].iter().enumerate().map(|(id, label)| json!({
+                "groupId":id,"isActive":id == 1,"viewColumn":id,
+                "tabs":[{"id":label,"label":label,"isActive":true,"isDirty":id == 1,"isPinned":false,"isPreview":false,"input":{"kind":0}}]
+            })).collect();
+            host.send_json(json!({"type":"tab_operations","groups":groups,"operations":[]}));
+            host.execute_command_with_arguments("sample.split", &[]);
+            let mut observed = false;
+            let mut requested_close = false;
+            for _ in 0..50 {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::Notification { message, .. } => {
+                        assert_eq!(message,"1-left,2-right|2|true|3|1|2", "upstream={upstream}");
+                        observed = true;
+                    }
+                    NodeHostEvent::CloseTabs { request, group, ids } => {
+                        assert!(group && observed);
+                        assert_eq!(ids, json!([1]));
+                        host.respond_tab_close(&request, false);
+                        requested_close = true;
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            assert!(observed && requested_close);
+        }
+    }
+
+    #[test]
+    fn editor_options_only_override_requested_fields_on_both_hosts() {
+        for upstream in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("plugin");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"name":"options","publisher":"sample","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.95.0"},"contributes":{"commands":[{"command":"sample.options","title":"Options"}]}}"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+                exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('sample.options', () => {
+                    const e = v.window.activeTextEditor;
+                    e.options = {indentSize:2};
+                    e.options = {tabSize:6,insertSpaces:true};
+                    e.options = {tabSize:'auto',insertSpaces:'auto',indentSize:'tabSize'};
+                }));"#).unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"), root.path(), &[("sample.options".into(),ext,main)], upstream).unwrap();
+            let path = root.path().join("fixture.rs");
+            host.open_document_with_options(&path, "rust", "    abc", json!({"tabSize":8,"indentSize":8,"originalIndentSize":"tabSize","insertSpaces":false,"lineNumbers":1,"cursorStyle":1}));
+            host.execute_command_with_arguments("sample.options", &[]);
+            let mut events = Vec::new();
+            for _ in 0..50 {
+                if let NodeHostEvent::EditorOptions { path: actual, options } = host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    assert_eq!(actual, path);
+                    events.push(options);
+                    if events.len() == 3 { break; }
+                }
+            }
+            assert_eq!(events, vec![json!({"originalIndentSize":2}), json!({"originalIndentSize":2,"tabSize":6,"insertSpaces":true}), json!({})], "upstream={upstream}");
+        }
+    }
+
+    #[test]
+    fn status_item_round_trips_command_arguments_and_visibility_on_both_hosts() {
+        for upstream in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("plugin");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{"name":"button","publisher":"sample","version":"1.0.0","main":"./extension.js","engines":{"vscode":"^1.95.0"},"contributes":{"commands":[{"command":"sample.start","title":"Start"}]}}"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+                exports.activate = ctx => {
+                    const item = v.window.createStatusBarItem('sample.button', 1, 7);
+                    ctx.subscriptions.push(item, v.commands.registerCommand('sample.start', n => {
+                        item.text = 'Open ' + n;
+                        item.tooltip = 'Open fixture';
+                        item.command = {command:'sample.action',title:'Run',arguments:[n+1]};
+                        item.show();
+                    }), v.commands.registerCommand('sample.action', n => {
+                        item.hide();
+                        return v.window.showInformationMessage('received ' + n);
+                    }));
+                };"#).unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"),root.path(),&[("sample.button".into(),ext,main)],upstream).unwrap();
+            host.execute_command_with_arguments("sample.start", &[json!(41)]);
+            let (mut hidden, mut called) = (false,false);
+            for _ in 0..60 {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::StatusBar {text, command, args, tooltip, id, ..} if !text.is_empty() => {
+                        assert_eq!(text, "Open 41");
+                        assert_eq!(tooltip, "Open fixture");
+                        assert!(!command.is_empty() && command != id);
+                        host.execute_command_with_arguments(&command,&args);
+                    }
+                    NodeHostEvent::StatusBar {..} => hidden=true,
+                    NodeHostEvent::Notification {message,..} => {assert_eq!(message,"received 42");called=true;}
+                    NodeHostEvent::Log {level,message} if level=="error" => eprintln!("{message}"),
+                    _=>{}
+                }
+                if called && hidden {break;}
+            }
+            assert!(called && hidden, "upstream={upstream}");
+        }
+    }
+
+    #[test]
+    fn nk02_extension_view_receives_token_and_visibility_on_both_hosts() {
+        for upstream in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let ext = root.path().join("fixture");
+            std::fs::create_dir(&ext).unwrap();
+            let main = ext.join("extension.js");
+            std::fs::write(ext.join("package.json"), r#"{
+                "name":"view","publisher":"test","version":"1.0.0","main":"./extension.js",
+                "engines":{"vscode":"^1.95.0"},"contributes":{"views":{"explorer":[
+                    {"id":"test.view","type":"webview","name":"Fixture"}]}}
+            }"#).unwrap();
+            std::fs::write(&main, r#"const v = require('vscode');
+                exports.activate = ctx => ctx.subscriptions.push(v.window.registerWebviewViewProvider('test.view', {
+                    resolveWebviewView(view, context, token) {
+                        if (token.isCancellationRequested) return;
+                        view.onDidChangeVisibility(() => view.webview.postMessage({visible:view.visible}));
+                        view.webview.html = '<main>fixture</main>';
+                    }
+                }));"#).unwrap();
+            let host = NodeExtensionHost::spawn_runtime(&root.path().join("cache"), root.path(),
+                &[("test.view".into(), ext, main)], upstream).unwrap();
+            host.open_webview_view("test.view", "Fixture");
+            let mut states = Vec::new();
+            for _ in 0..64 {
+                match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
+                    NodeHostEvent::WebviewHtml { panel_id, html, .. } => {
+                        assert_eq!(html, "<main>fixture</main>");
+                        for visible in [false, false, true] { host.webview_visibility(&panel_id, visible); }
+                    }
+                    NodeHostEvent::WebviewPostMessage { payload, .. } => {
+                        states.push(payload["visible"].as_bool().unwrap());
+                        if states.len() == 2 { break; }
+                    }
+                    NodeHostEvent::Activated { ok: false, error, .. } => panic!("{error:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(states, [false, true], "upstream={upstream}");
+        }
+    }
+
+    #[test]
     fn host_roundtrips_external_uri_and_panel_visibility() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("extension");
@@ -2965,7 +5041,10 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerTextEditorCo
         host.execute_command("fixture.edit");
         let edits = loop {
             match host.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
-                NodeHostEvent::ApplyEdits { edits, format_id: None } => break edits,
+                NodeHostEvent::WorkspaceEdits { edits, request_id } => {
+                    host.edits_applied(request_id, false);
+                    break edits;
+                }
                 NodeHostEvent::Notification { message, .. } => panic!("{message}"),
                 _ => {}
             }

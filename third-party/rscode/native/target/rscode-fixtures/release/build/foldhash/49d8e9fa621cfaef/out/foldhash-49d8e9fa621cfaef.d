@@ -1,0 +1,10 @@
+D:\Nakroth\App\crates\nakroth_zed_extensions\../../third-party/rscode/native\target/rscode-fixtures\release\build\foldhash/49d8e9fa621cfaef\out\foldhash-49d8e9fa621cfaef.d: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\fast.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\quality.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\seed.rs
+
+D:\Nakroth\App\crates\nakroth_zed_extensions\../../third-party/rscode/native\target/rscode-fixtures\release\build\foldhash/49d8e9fa621cfaef\out\libfoldhash-49d8e9fa621cfaef.rlib: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\fast.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\quality.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\seed.rs
+
+D:\Nakroth\App\crates\nakroth_zed_extensions\../../third-party/rscode/native\target/rscode-fixtures\release\build\foldhash/49d8e9fa621cfaef\out\libfoldhash-49d8e9fa621cfaef.rmeta: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\fast.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\quality.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\seed.rs
+
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\lib.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\fast.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\quality.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\foldhash-0.2.0\src\seed.rs:

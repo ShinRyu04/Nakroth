@@ -99,6 +99,7 @@ pub fn encode_lsp_message(payload: &Value) -> Vec<u8> {
 /// Parses one complete JSON-RPC 2.0 LSP frame from a byte buffer, returning `(Value, consumed_bytes)`.
 pub fn decode_lsp_message(buf: &[u8]) -> Result<Option<(Value, usize)>> {
     let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > 8192 { return Err(anyhow!("oversized LSP header")); }
         return Ok(None);
     };
     let header_str = std::str::from_utf8(&buf[..header_end])?;
@@ -109,6 +110,7 @@ pub fn decode_lsp_message(buf: &[u8]) -> Result<Option<(Value, usize)>> {
         }
     }
     let len = content_len.ok_or_else(|| anyhow!("missing Content-Length header"))?;
+    if len > 64 * 1024 * 1024 { return Err(anyhow!("oversized LSP message")); }
     let body_start = header_end + 4;
     if buf.len() < body_start + len {
         return Ok(None);
@@ -468,326 +470,389 @@ impl LspSupervisor {
 #[derive(Debug, Clone)]
 pub enum LspEvent {
     Initialized,
+    InitializeFailed,
+    Disconnected,
     Diagnostics {
         uri: String,
         items: Vec<LspDiagnostic>,
     },
-    Completions(Vec<String>),
-    Hover(String),
+    Completions { origin_uri: String, items: Vec<LspCompletion> },
+    DefinitionUnavailable { origin_uri: String },
+    Hover { origin_uri: String, text: String },
     Definition {
+        origin_uri: String,
         uri: String,
         line: u32,
         character: u32,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingLspRequest {
-    Initialize,
-    Completion,
-    Hover,
-    Definition,
+struct PendingLspRequest {
+    method: &'static str,
+    uri: String,
+    caret: Option<(u32, u32)>,
+    sent: Instant,
 }
 
-/// Pure-std JSON-RPC 2.0 stdio Language Server Protocol client with `Content-Length` framing
-/// and a non-blocking background reader thread.
+struct Document {
+    version: i32,
+    buffer_version: Option<u64>,
+    diagnostics_due: Option<Instant>,
+}
+
 pub struct LspStdioClient {
+    binary: String,
     child: std::process::Child,
-    stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
-    rx: std::sync::mpsc::Receiver<LspEvent>,
-    pending: std::sync::Arc<std::sync::Mutex<HashMap<u64, PendingLspRequest>>>,
+    writer: std::sync::mpsc::SyncSender<Value>,
+    rx: std::sync::mpsc::Receiver<Value>,
+    pending: HashMap<u64, PendingLspRequest>,
     next_id: u64,
+    documents: HashMap<String, Document>,
+    last_version: i32,
+    diagnostic_provider: Option<Value>,
+    last_close: Instant,
+    before_initialize: Option<Vec<Value>>,
+    started: Instant,
+    failed: bool,
 }
 
 impl LspStdioClient {
-    pub fn start(bin_path: impl AsRef<Path>, args: &[&str], root_uri: &str) -> Result<Self> {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        use std::sync::{mpsc, Arc, Mutex};
+    pub fn has_document(&self, uri: &str) -> bool { self.documents.contains_key(uri) }
+    pub fn process_id(&self) -> u32 { self.child.id() }
+    pub fn binary_name(&self) -> &str { &self.binary }
+    pub fn has_pending_request(&self) -> bool { self.before_initialize.is_some() || !self.pending.is_empty() }
+    pub fn document_count(&self) -> usize { self.documents.len() }
+    pub fn idle_for(&self, duration: Duration) -> bool {
+        self.documents.is_empty() && !self.has_pending_request() && self.last_close.elapsed() >= duration
+    }
 
+    pub fn start(bin_path: impl AsRef<Path>, args: &[&str], root_uri: &str) -> Result<Self> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
         let mut cmd = Command::new(bin_path.as_ref());
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            anyhow!(
-                "Failed to spawn LSP server `{}`: {e}",
-                bin_path.as_ref().display()
-            )
+        let child = cmd.spawn().map_err(|e| anyhow!("failed to start {}: {e}", bin_path.as_ref().display()))?;
+        let (writer, outgoing) = mpsc::sync_channel(256);
+        let (incoming, rx) = mpsc::sync_channel(128);
+        let mut client = Self {
+            binary: bin_path.as_ref().file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            child, writer, rx, pending: HashMap::new(), next_id: 2,
+            documents: HashMap::new(), last_version: 0, diagnostic_provider: None, last_close: Instant::now(),
+            before_initialize: Some(Vec::new()), started: Instant::now(), failed: false,
+        };
+        let mut stdin = client.child.stdin.take().ok_or_else(|| anyhow!("LSP stdin unavailable"))?;
+        let mut stdout = client.child.stdout.take().ok_or_else(|| anyhow!("LSP stdout unavailable"))?;
+        std::thread::Builder::new().name("nakroth-lsp-writer".into()).spawn(move || {
+            for message in outgoing {
+                if stdin.write_all(&encode_lsp_message(&message)).and_then(|_| stdin.flush()).is_err() { break; }
+            }
         })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("LSP server stdin unavailable"))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("LSP server stdout unavailable"))?;
-
-        let stdin_arc = Arc::new(Mutex::new(stdin));
-        let stdin_bg = Arc::clone(&stdin_arc);
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let pending_bg = Arc::clone(&pending);
-        let (tx, rx) = mpsc::channel();
-
-        std::thread::Builder::new()
-            .name("nakroth-lsp-reader".into())
-            .spawn(move || {
-                let mut buf = Vec::with_capacity(8192);
-                let mut chunk = [0u8; 4096];
+        std::thread::Builder::new().name("nakroth-lsp-reader".into()).spawn(move || {
+            let mut buf = Vec::with_capacity(8192);
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
                 loop {
-                    match stdout.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            while let Ok(Some((msg, consumed))) = decode_lsp_message(&buf) {
-                                buf.drain(..consumed);
-                                dispatch_incoming_lsp_message(&msg, &pending_bg, &stdin_bg, &tx);
-                            }
+                    match decode_lsp_message(&buf) {
+                        Ok(Some((msg, consumed))) => {
+                            buf.drain(..consumed);
+                            if incoming.send(msg).is_err() { return; }
                         }
+                        Ok(None) => break,
+                        Err(_) => return,
                     }
                 }
-            })?;
-
-        let mut client = Self {
-            child,
-            stdin: stdin_arc,
-            rx,
-            pending,
-            next_id: 1,
-        };
-        client.send_initialize(root_uri)?;
+            }
+        })?;
+        let mut params = json!({
+            "processId": std::process::id(), "rootUri": root_uri,
+            "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
+            "capabilities": {
+                "workspace": {"configuration": true, "diagnostics": {"refreshSupport": true}},
+                "textDocument": {
+                    "completion": {"completionItem": {"snippetSupport": false}},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "definition": {"linkSupport": true},
+                    "diagnostic": {"dynamicRegistration": false},
+                    "publishDiagnostics": {"versionSupport": true}
+                }
+            }
+        });
+        if client.binary.eq_ignore_ascii_case("tsrs") {
+            params["initializationOptions"] = json!({"enableTelemetry":false, "runExternalCode":false});
+        }
+        client.send(json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":params}))?;
         Ok(client)
     }
 
-    fn send_initialize(&mut self, root_uri: &str) -> Result<u64> {
-        let id = self.alloc_id();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, PendingLspRequest::Initialize);
-        }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "processId": std::process::id(),
-                "rootUri": root_uri,
-                "capabilities": {
-                    "textDocument": {
-                        "completion": { "completionItem": { "snippetSupport": false } },
-                        "hover": { "contentFormat": ["markdown", "plaintext"] },
-                        "publishDiagnostics": {}
-                    }
-                }
+    fn send(&mut self, message: Value) -> Result<()> {
+        self.writer.try_send(message).map_err(|e| {
+            self.failed = true;
+            anyhow!("language server writer unavailable: {e}")
+        })
+    }
+
+    fn send_when_ready(&mut self, message: Value) -> Result<()> {
+        if let Some(queue) = &mut self.before_initialize {
+            if queue.len() >= 255 {
+                self.failed = true;
+                return Err(anyhow!("language server initialization queue is full"));
             }
-        });
-        self.write_message(&payload)?;
-        Ok(id)
+            queue.push(message);
+            Ok(())
+        } else {
+            self.send(message)
+        }
     }
 
     pub fn did_open(&mut self, uri: &str, lang_id: &str, text: &str) -> Result<()> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": lang_id,
-                    "version": 1,
-                    "text": text
-                }
-            }
+        if self.has_document(uri) { return Ok(()); }
+        let version = self.last_version.saturating_add(1);
+        self.send_when_ready(json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
+            "textDocument":{"uri":uri, "languageId":lang_id, "version":version, "text":text}
+        }}))?;
+        self.last_version = version;
+        self.documents.insert(uri.to_owned(), Document {
+            version, buffer_version: None, diagnostics_due: Some(Instant::now() + Duration::from_millis(100)),
         });
-        self.write_message(&payload)
+        Ok(())
     }
 
     pub fn did_change(&mut self, uri: &str, version: i32, text: &str) -> Result<()> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": "textDocument/didChange",
-            "params": {
-                "textDocument": {
-                    "uri": uri,
-                    "version": version
-                },
-                "contentChanges": [{ "text": text }]
-            }
-        });
-        self.write_message(&payload)
+        let doc = self.documents.get(uri).ok_or_else(|| anyhow!("document not open"))?;
+        if version <= doc.version { return Err(anyhow!("stale document change")); }
+        self.pending.retain(|_, req| req.uri != uri);
+        if let Some(queue) = &mut self.before_initialize {
+            queue.retain(|m| m["params"]["textDocument"]["uri"] != uri || m["method"] == "textDocument/didOpen");
+        }
+        self.send_when_ready(json!({"jsonrpc":"2.0", "method":"textDocument/didChange", "params":{
+            "textDocument":{"uri":uri, "version":version}, "contentChanges":[{"text":text}]
+        }}))?;
+        self.last_version = self.last_version.max(version);
+        if let Some(doc) = self.documents.get_mut(uri) {
+            doc.version = version;
+            doc.diagnostics_due = Some(Instant::now() + Duration::from_millis(150));
+        }
+        Ok(())
+    }
+
+    pub fn sync_document(&mut self, uri: &str, language: &str, revision: u64, text: impl FnOnce() -> String) -> Result<()> {
+        if let Some(doc) = self.documents.get(uri) {
+            if doc.buffer_version == Some(revision) { return Ok(()); }
+            self.did_change(uri, self.last_version.saturating_add(1), &text())?;
+        } else {
+            self.did_open(uri, language, &text())?;
+        }
+        if let Some(doc) = self.documents.get_mut(uri) { doc.buffer_version = Some(revision); }
+        Ok(())
+    }
+
+    pub fn did_close(&mut self, uri: &str) -> Result<()> {
+        if self.documents.remove(uri).is_none() { return Ok(()); }
+        self.last_close = Instant::now();
+        self.pending.retain(|_, req| req.uri != uri);
+        if let Some(queue) = &mut self.before_initialize {
+            queue.retain(|m| m["params"]["textDocument"]["uri"] != uri);
+            return Ok(());
+        }
+        self.send(json!({"jsonrpc":"2.0", "method":"textDocument/didClose", "params":{"textDocument":{"uri":uri}}}))
     }
 
     pub fn request_completion(&mut self, uri: &str, line: u32, col: u32) -> Result<u64> {
-        let id = self.alloc_id();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, PendingLspRequest::Completion);
-        }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/completion",
-            "params": {
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": col }
-            }
-        });
-        self.write_message(&payload)?;
-        Ok(id)
+        self.request("textDocument/completion", uri, line, col, true)
     }
 
     pub fn request_hover(&mut self, uri: &str, line: u32, col: u32) -> Result<u64> {
-        let id = self.alloc_id();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, PendingLspRequest::Hover);
-        }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/hover",
-            "params": {
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": col }
-            }
-        });
-        self.write_message(&payload)?;
-        Ok(id)
+        self.request("textDocument/hover", uri, line, col, true)
+    }
+
+    pub fn request_mouse_hover(&mut self, uri: &str, line: u32, col: u32) -> Result<u64> {
+        self.request("textDocument/hover", uri, line, col, false)
     }
 
     pub fn request_definition(&mut self, uri: &str, line: u32, col: u32) -> Result<u64> {
-        let id = self.alloc_id();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, PendingLspRequest::Definition);
+        self.request("textDocument/definition", uri, line, col, true)
+    }
+
+    fn request(&mut self, method: &'static str, uri: &str, line: u32, col: u32, track_caret: bool) -> Result<u64> {
+        if !self.has_document(uri) { return Err(anyhow!("document not open")); }
+        self.pending.retain(|_, r| r.method != method || r.uri != uri);
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Some(queue) = &mut self.before_initialize {
+            queue.retain(|m| m["id"].as_u64().is_none_or(|id| self.pending.contains_key(&id)));
         }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "textDocument/definition",
-            "params": {
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": col }
-            }
+        self.send_when_ready(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":{
+            "textDocument":{"uri":uri}, "position":{"line":line, "character":col}
+        }}))?;
+        self.pending.insert(id, PendingLspRequest {
+            method, uri: uri.to_owned(), caret: track_caret.then_some((line, col)), sent: Instant::now(),
         });
-        self.write_message(&payload)?;
         Ok(id)
     }
 
-    pub fn poll_events(&self) -> Vec<LspEvent> {
+    pub fn retain_current_requests(&mut self, active: Option<(&str, (u32, u32))>) {
+        self.pending.retain(|_, r| r.method == "textDocument/diagnostic" || active.is_some_and(|(uri, caret)| {
+            r.uri == uri && r.caret.is_none_or(|point| point == caret)
+        }));
+    }
+
+    fn pull_diagnostics(&mut self) -> Result<()> {
+        let Some(provider) = &self.diagnostic_provider else { return Ok(()) };
+        let identifier = provider["identifier"].as_str().map(str::to_owned);
+        let now = Instant::now();
+        let due: Vec<_> = self.documents.iter_mut().filter_map(|(uri, doc)| {
+            (doc.diagnostics_due? <= now).then(|| {
+                doc.diagnostics_due = None;
+                uri.clone()
+            })
+        }).take(8).collect();
+        for uri in due {
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut params = json!({"textDocument":{"uri":uri}});
+            if let Some(name) = &identifier { params["identifier"] = json!(name); }
+            let method = "textDocument/diagnostic";
+            self.pending.retain(|_, request| request.method != method || request.uri != uri);
+            self.send(json!({"jsonrpc":"2.0", "method":method, "id":id, "params":params}))?;
+            self.pending.insert(id, PendingLspRequest { method, uri, caret: None, sent: now });
+        }
+        Ok(())
+    }
+
+    pub fn poll_events(&mut self) -> Vec<LspEvent> {
+        use std::sync::mpsc::TryRecvError;
         let mut events = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            events.push(ev);
+        if self.pull_diagnostics().is_err() { self.failed = true; }
+        self.pending.retain(|_, r| r.sent.elapsed() < Duration::from_secs(30));
+        if self.before_initialize.is_some() && self.started.elapsed() > Duration::from_secs(30) {
+            self.failed = true;
+        }
+        for _ in 0..128 {
+            if self.failed { break; }
+            match self.rx.try_recv() {
+                Ok(msg) => match self.receive(msg) {
+                    Ok(Some(event)) => events.push(event),
+                    Ok(None) => {}
+                    Err(_) => self.failed = true,
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.failed = true,
+            }
+        }
+        if self.failed {
+            events.push(if self.before_initialize.is_some() { LspEvent::InitializeFailed } else { LspEvent::Disconnected });
         }
         events
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    fn write_message(&self, payload: &Value) -> Result<()> {
-        use std::io::Write;
-        let frame = encode_lsp_message(payload);
-        let mut guard = self
-            .stdin
-            .lock()
-            .map_err(|_| anyhow!("LSP stdin mutex poisoned"))?;
-        guard.write_all(&frame)?;
-        guard.flush()?;
-        Ok(())
+    fn receive(&mut self, msg: Value) -> Result<Option<LspEvent>> {
+        if let Some(method) = msg["method"].as_str() {
+            let params = &msg["params"];
+            if let Some(id) = msg.get("id") {
+                let result = match method {
+                    "workspace/configuration" => json!(vec![Value::Null; params["items"].as_array().map_or(0, Vec::len)]),
+                    "window/workDoneProgress/create" | "client/registerCapability" | "client/unregisterCapability"
+                    | "window/showMessageRequest" => Value::Null,
+                    "workspace/diagnostic/refresh" => {
+                        for doc in self.documents.values_mut() { doc.diagnostics_due = Some(Instant::now()); }
+                        Value::Null
+                    }
+                    _ => {
+                        self.send(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}}))?;
+                        return Ok(None);
+                    }
+                };
+                self.send(json!({"jsonrpc":"2.0", "id":id, "result":result}))?;
+            } else if method == "textDocument/publishDiagnostics" {
+                let Some(raw) = params["uri"].as_str() else { return Ok(None) };
+                let Some(path) = uri_to_pathbuf(raw) else { return Ok(None) };
+                let uri = file_uri(&path);
+                let Some(doc) = self.documents.get(&uri) else { return Ok(None) };
+                if params["version"].as_i64().is_some_and(|v| v != i64::from(doc.version)) { return Ok(None); }
+                return Ok(parse_lsp_diagnostics_notification(params).map(|(_, items)| LspEvent::Diagnostics { uri, items }));
+            }
+            return Ok(None);
+        }
+        let Some(id) = msg["id"].as_u64() else { return Ok(None) };
+        let result = &msg["result"];
+        if id == 1 && self.before_initialize.is_some() {
+            if !result["capabilities"].is_object() { return Err(anyhow!("initialize failed")); }
+            if result["capabilities"]["diagnosticProvider"].is_object() {
+                self.diagnostic_provider = Some(result["capabilities"]["diagnosticProvider"].clone());
+            }
+            self.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))?;
+            for message in self.before_initialize.take().unwrap_or_default() {
+                if message["id"].as_u64().is_none_or(|id| self.pending.contains_key(&id)) { self.send(message)?; }
+            }
+            return Ok(Some(LspEvent::Initialized));
+        }
+        let Some(req) = self.pending.remove(&id) else { return Ok(None) };
+        let origin_uri = req.uri;
+        Ok(match req.method {
+            "textDocument/diagnostic" if result["kind"] == "full" => {
+                let params = json!({"uri":origin_uri, "diagnostics":result["items"]});
+                parse_lsp_diagnostics_notification(&params).map(|(uri, items)| LspEvent::Diagnostics { uri, items })
+            }
+            "textDocument/completion" => Some(LspEvent::Completions { origin_uri, items: completion_items(result) }),
+            "textDocument/hover" => parse_lsp_hover_result(result).map(|text| LspEvent::Hover { origin_uri, text }),
+            "textDocument/definition" => Some(match parse_lsp_definition_result(result) {
+                Some((uri, line, character)) => LspEvent::Definition { origin_uri, uri, line, character },
+                None => LspEvent::DefinitionUnavailable { origin_uri },
+            }),
+            _ => None,
+        })
     }
 }
 
 impl Drop for LspStdioClient {
-    fn drop(&mut self) {
-        let _ = self.write_message(&json!({
-            "jsonrpc": "2.0",
-            "method": "exit"
-        }));
+    fn drop(&mut self) { self.shutdown(); }
+}
+
+impl LspStdioClient {
+    fn shutdown(&mut self) {
+        if let Ok(Some(_)) = self.child.try_wait() { return; }
+        if self.before_initialize.is_none() && !self.failed {
+            let id = self.next_id;
+            if self.send(json!({"jsonrpc":"2.0", "id":id, "method":"shutdown"})).is_ok() {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    let Ok(msg) = self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
+                    if msg["id"] == id && msg.get("method").is_none() {
+                        let _ = self.send(json!({"jsonrpc":"2.0", "method":"exit"}));
+                        while Instant::now() < deadline {
+                            if let Ok(Some(_)) = self.child.try_wait() { return; }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-fn dispatch_incoming_lsp_message(
-    msg: &Value,
-    pending: &std::sync::Mutex<HashMap<u64, PendingLspRequest>>,
-    stdin: &std::sync::Mutex<std::process::ChildStdin>,
-    tx: &std::sync::mpsc::Sender<LspEvent>,
-) {
-    if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
-        if method == "textDocument/publishDiagnostics" {
-            if let Some(params) = msg.get("params") {
-                if let Some((uri, items)) = parse_lsp_diagnostics_notification(params) {
-                    let _ = tx.send(LspEvent::Diagnostics { uri, items });
-                }
-            }
-        }
-        return;
-    }
-
-    if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
-        let kind = pending.lock().ok().and_then(|mut m| m.remove(&id));
-        let result = msg.get("result").unwrap_or(&Value::Null);
-        match kind {
-            Some(PendingLspRequest::Initialize) => {
-                use std::io::Write;
-                let initialized = encode_lsp_message(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "initialized",
-                    "params": {}
-                }));
-                if let Ok(mut guard) = stdin.lock() {
-                    let _ = guard.write_all(&initialized);
-                    let _ = guard.flush();
-                }
-                let _ = tx.send(LspEvent::Initialized);
-            }
-            Some(PendingLspRequest::Completion) => {
-                let labels = parse_lsp_completions_result(result);
-                let _ = tx.send(LspEvent::Completions(labels));
-            }
-            Some(PendingLspRequest::Hover) => {
-                if let Some(text) = parse_lsp_hover_result(result) {
-                    let _ = tx.send(LspEvent::Hover(text));
-                }
-            }
-            Some(PendingLspRequest::Definition) => {
-                if let Some((uri, line, character)) = parse_lsp_definition_result(result) {
-                    let _ = tx.send(LspEvent::Definition {
-                        uri,
-                        line,
-                        character,
-                    });
-                }
-            }
-            None => {}
-        }
-    }
+pub fn file_uri(path: &Path) -> String {
+    url::Url::from_file_path(path).map(String::from).unwrap_or_default()
 }
 
-fn uri_to_pathbuf(uri: &str) -> PathBuf {
-    if let Some(rest) = uri.strip_prefix("file:///") {
-        let bytes = rest.as_bytes();
-        // Windows drive letter URI like `file:///C:/foo/bar.rs`
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return PathBuf::from(rest);
-        }
-        return PathBuf::from(format!("/{rest}"));
-    }
-    PathBuf::from(uri)
+pub fn uri_to_pathbuf(uri: &str) -> Option<PathBuf> {
+    url::Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 /// Parses a `textDocument/publishDiagnostics` `params` JSON object into `(uri, Vec<LspDiagnostic>)`.
 pub fn parse_lsp_diagnostics_notification(params: &Value) -> Option<(String, Vec<LspDiagnostic>)> {
     let uri = params.get("uri")?.as_str()?.to_string();
-    let file = uri_to_pathbuf(&uri);
+    let file = uri_to_pathbuf(&uri)?;
     let diag_arr = params.get("diagnostics")?.as_array()?;
     let mut items = Vec::with_capacity(diag_arr.len());
 
@@ -856,6 +921,42 @@ pub fn parse_lsp_diagnostics_notification(params: &Value) -> Option<(String, Vec
     Some((uri, items))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspTextEdit {
+    pub range: LspRange,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LspCompletion {
+    pub label: String,
+    pub insert_text: String,
+    pub range: Option<LspRange>,
+    pub additional_edits: Vec<LspTextEdit>,
+    pub detail: String,
+    pub documentation: String,
+}
+
+fn completion_items(result: &Value) -> Vec<LspCompletion> {
+    let Some(items) = result.as_array().or_else(|| result["items"].as_array()) else { return Vec::new() };
+    items.iter().filter_map(|item| {
+        let label = item["label"].as_str()?;
+        let edit = &item["textEdit"];
+        let range = edit.get("range").or_else(|| edit.get("replace"))
+            .map(|range| serde_json::from_value(range.clone())).transpose().ok()?;
+        let insert_text = edit["newText"].as_str().or_else(|| item["insertText"].as_str()).unwrap_or(label);
+        let additional_edits = item.get("additionalTextEdits")
+            .map(|edits| serde_json::from_value(edits.clone())).transpose().ok()?.unwrap_or_default();
+        let docs = &item["documentation"];
+        Some(LspCompletion {
+            label: label.to_owned(), insert_text: insert_text.to_owned(), range, additional_edits,
+            detail: item["detail"].as_str().unwrap_or("LSP").to_owned(),
+            documentation: docs.as_str().or_else(|| docs["value"].as_str()).unwrap_or_default().to_owned(),
+        })
+    }).take(40).collect()
+}
+
 /// Extracts completion item labels from an LSP `textDocument/completion` response result.
 pub fn parse_lsp_completions_result(result: &Value) -> Vec<String> {
     let arr = result
@@ -920,6 +1021,121 @@ pub fn parse_lsp_definition_result(result: &Value) -> Option<(String, u32, u32)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_keeps_live_buffers_and_rejects_stale_replies() {
+        let fixture = r#"
+const assert = require('node:assert/strict');
+let bytes = Buffer.alloc(0), ready = false, open, completion, changed = false, closed = false, stopped = false;
+function send(payload) {
+    const body = JSON.stringify({jsonrpc: '2.0', ...payload});
+    process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
+}
+function receive({id, method, params, result}) {
+    if (method === 'initialize') {
+        assert.equal(params.capabilities.textDocument.diagnostic.dynamicRegistration, false);
+        send({id, result: {capabilities: {textDocumentSync: 1, diagnosticProvider: {identifier: 'fixture'}}}});
+        return;
+    }
+    if (method === 'initialized') { ready = true; return; }
+    assert(ready);
+    if (method === 'textDocument/didOpen') open = params.textDocument;
+    if (method === 'textDocument/completion') completion = id;
+    if (method === 'textDocument/didChange') {
+        assert.equal(open.text, 'unsaved');
+        assert.equal(params.contentChanges[0].text, 'new text');
+        changed = true;
+        send({id: completion, result: [{label: 'obsolete'}]});
+        for (const version of [1, 2]) send({method: 'textDocument/publishDiagnostics',
+            params: {uri: open.uri, version, diagnostics: [{message: String(version)}]}});
+        send({id: 'cfg', method: 'workspace/configuration', params: {items: [{}, {}]}});
+    }
+    if (id === 'cfg') {
+        assert.deepEqual(result, [null, null]);
+        send({method: 'textDocument/publishDiagnostics', params: {uri: open.uri, version: 2, diagnostics: []}});
+    }
+    if (method === 'textDocument/hover') send({id, result: {contents: 'new text'}});
+    if (method === 'textDocument/definition') send({id, result: [{targetUri: open.uri,
+        targetSelectionRange: {start: {line: 2, character: 3}}}]});
+    if (method === 'textDocument/diagnostic') {
+        assert.equal(params.identifier, 'fixture');
+        send({id, result: {kind: 'full', items: [{message: changed ? 'pull' : 'obsolete'}]}});
+    }
+    if (method === 'textDocument/didClose') closed = true;
+    if (method === 'shutdown') { assert(closed); stopped = true; send({id, result: null}); }
+    if (method === 'exit') process.exit(stopped ? 0 : 1);
+}
+process.stdin.on('data', chunk => {
+    bytes = Buffer.concat([bytes, chunk]);
+    while (true) {
+        const end = bytes.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const size = +bytes.subarray(0, end).toString().split(':')[1];
+        if (bytes.length < end + 4 + size) return;
+        receive(JSON.parse(bytes.subarray(end + 4, end + 4 + size)));
+        bytes = bytes.subarray(end + 4 + size);
+    }
+});
+"#;
+        let uri = "file:///D:/fixture/untitled.ts";
+        let mut client = LspStdioClient::start("node", &["-e", fixture], "file:///D:/fixture").unwrap();
+        client.did_open(uri, "typescript", "unsaved").unwrap();
+        let start = Instant::now();
+        let mut pulled = false;
+        let (mut ready, mut hover, mut definition, mut diagnostic, mut cleared) = (false, false, false, false, false);
+        while start.elapsed() < Duration::from_secs(5) {
+            for event in client.poll_events() {
+                match event {
+                    LspEvent::Initialized => {
+                        ready = true;
+                        client.request_completion(uri, 0, 1).unwrap();
+                        client.did_change(uri, 2, "new text").unwrap();
+                        client.request_hover(uri, 0, 3).unwrap();
+                        client.request_definition(uri, 0, 3).unwrap();
+                    }
+                    LspEvent::Diagnostics { items, .. } if items.is_empty() => cleared = true,
+                    LspEvent::Diagnostics { items, .. } if items[0].message == "pull" => pulled = true,
+                    LspEvent::Diagnostics { items, .. } => {
+                        assert_eq!(items[0].message, "2", "stale diagnostics reached the editor");
+                        diagnostic = true;
+                    }
+                    LspEvent::Hover { text, .. } => hover = text == "new text",
+                    LspEvent::Definition { line: 2, character: 3, .. } => definition = true,
+                    other => panic!("unexpected or stale event: {other:?}"),
+                }
+            }
+            if ready && hover && definition && diagnostic && cleared && pulled { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready && hover && definition && diagnostic && cleared && pulled);
+        client.did_close(uri).unwrap();
+        assert!(!client.has_document(uri));
+        client.shutdown();
+        assert!(client.child.wait().unwrap().success(), "didClose, shutdown and exit must be ordered");
+    }
+
+    #[test]
+    fn completion_replacements_keep_utf16_ranges_and_import_edits() {
+        let range = json!({"start":{"line":2,"character":3}, "end":{"line":2,"character":5}});
+        let items = completion_items(&json!({"items":[
+            {"label":"example()", "insertText":"fallback", "textEdit":{"range":range, "newText":"example"},
+             "additionalTextEdits":[{"range":range,"newText":"import"}]},
+            {"label":"abc", "insertText":"abc()"}
+        ]}));
+        assert_eq!(items[0].insert_text, "example");
+        assert_eq!(items[0].range.as_ref().unwrap().start.character, 3);
+        assert_eq!(items[0].additional_edits[0].new_text, "import");
+        assert_eq!(items[1].insert_text, "abc()");
+    }
+
+    #[test]
+    fn file_uris_escape_reserved_characters_and_roundtrip() {
+        let path = if cfg!(windows) { Path::new(r"D:\fixture\a #100%.rs") } else { Path::new("/fixture/a #100%.rs") };
+        let uri = file_uri(path);
+        assert!(uri.ends_with("/a%20%23100%25.rs"));
+        assert_eq!(uri_to_pathbuf(&uri).as_deref(), Some(path));
+        assert!(uri_to_pathbuf("https://invalid.example/test").is_none());
+    }
 
     #[test]
     fn lsp_content_length_framing_handles_partial_and_concatenated_frames() {

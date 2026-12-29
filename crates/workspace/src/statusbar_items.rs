@@ -38,6 +38,37 @@ impl Default for StatusBarSnapshot {
     }
 }
 
+fn extension_status_label(text: &str, color: gpui::Rgba) -> Div {
+    let mut row = h_flex().items_center().max_w(px(180.)).overflow_hidden();
+    let mut remaining = text;
+    while let Some((prefix, token)) = remaining.split_once("$(") {
+        let Some((name, suffix)) = token.split_once(')') else { break };
+        let icon = match name.trim_end_matches("~spin") {
+            "check" | "pass" => "square-check",
+            "warning" => "triangle-alert",
+            "error" | "close" => "circle-x",
+            "sync" | "loading" | "refresh" => "refresh-cw",
+            "gear" | "settings-gear" => "settings",
+            "source-control" | "git-branch" => "git-branch",
+            "terminal" => "square-terminal",
+            "copilot" => "brand-copilot",
+            "comment" => "message-square",
+            "watch" | "history" => "clock",
+            "play" | "bell" | "info" | "search" | "eye" => name.trim_end_matches("~spin"),
+            _ => "",
+        };
+        if icon.is_empty() || prefix.ends_with('\\') {
+            row = row.child(format!("{}$({name})", prefix.strip_suffix('\\').unwrap_or(prefix)));
+        } else {
+            if !prefix.is_empty() { row = row.child(prefix.to_owned()); }
+            row = row.child(svg().path(format!("fluxicon/{icon}.svg")).size(px(13.)).flex_shrink_0().text_color(color));
+        }
+        remaining = suffix;
+    }
+    if !remaining.is_empty() { row = row.child(div().truncate().child(remaining.to_owned())); }
+    row
+}
+
 /// Clean 26px Project-Color Tinted Status Bar (Remote VPS, Branch, Dirty, Diagnostics, Vim, Relay, Zoom, Crash Recovery, RAM/FPS, Cursor, Spaces, Encoding, Language).
 pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
     let t = &ws.theme;
@@ -256,45 +287,46 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                     cx.listener(|this, _ev, _win, cx| {
                         this.settings_open = false;
                         this.standalone_page = crate::StandalonePage::Extensions;
-                        this.refresh_installed_extensions();
+                        this.ext_tab_installed = true;
+                        this.ext_scroll = 0;
+                        this.refresh_extension_catalog();
                         cx.notify();
                     }),
                 )
+                .id("ext-host-status")
+                .tooltip(ws.extension_tip(format!("{act_cnt} activated extensions. Show installed extensions")))
                 .child(format!("ExtHost ({act_cnt})")),
         );
     }
-    for (ext_id, label) in ws.ext_status_items.iter().take(3) {
-        let cmd_id = ext_id.clone();
-        let lbl_toast = label.clone();
-        right = right.child(
-            div()
-                .px(px(6.0))
-                .h(px(18.0))
-                .rounded(px(4.0))
-                .bg(t.bg_elevated)
-                .cursor_pointer()
-                .hover(|s| s.border_1().border_color(palette.primary).text_color(t.text_primary))
-                .flex()
-                .items_center()
-                .text_size(px(11.0))
-                .text_color(t.text_secondary)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _win, cx| {
-                        if cmd_id == "git-graph.view" {
-                            this.open_visual_git_graph_tab();
-                        } else if let Some(host) = &this.node_ext_host {
-                            host.execute_command(&cmd_id);
-                            this.settings_status_toast = format!("Triggered extension item: {lbl_toast}");
-                        } else {
-                            this.standalone_page = crate::StandalonePage::Extensions;
-                            this.refresh_installed_extensions();
-                        }
+    let mut entries: Vec<_> = ws.ext_status_items.iter().filter(|(_,item)| ws.status_visible(item)).collect();
+    entries.sort_by(|(a,x),(b,y)| y.priority.cmp(&x.priority).then_with(||a.cmp(b)));
+    let mut left_items = None;
+    for left in [true, false] {
+        let mut group = entries.iter().copied().filter(|(_, item)| item.left == left).peekable();
+        if group.peek().is_none() { continue; }
+        let group_id = if left { "extension-status-left" } else { "extension-status-items" };
+        let mut items = h_flex().id(group_id).gap(px(5.)).min_w_0()
+            .max_w(px((ws.last_viewport_w * 0.22).clamp(96., 480.))).overflow_x_scroll();
+        for (id, item) in group {
+            let (bg, fg) = match item.background.as_str() {
+                "statusBarItem.errorBackground" => (t.accent_danger, t.bg_void),
+                "statusBarItem.warningBackground" => (t.accent_secondary, t.bg_void),
+                _ => (t.bg_elevated, crate::editor_decorations::color(&item.color, t).unwrap_or(t.text_secondary)),
+            };
+            let key = id.clone();
+            let tooltip = if item.tooltip.is_empty() {item.text.clone()} else {item.tooltip.clone()};
+            items = items.child(div().id(gpui::SharedString::from(format!("status-{id}")))
+                .flex_shrink_0().px(px(6.)).h(px(18.)).rounded(px(4.)).bg(bg)
+                .flex().items_center().text_size(px(11.)).text_color(fg)
+                .tooltip(ws.extension_tip(tooltip))
+                .when(ws.status_has_action(item), |el|el.cursor_pointer().hover(|s|s.bg(t.bg_panel).text_color(t.text_primary))
+                    .on_mouse_down(MouseButton::Left,cx.listener(move|ws,_,_,cx|{
+                        ws.run_status_item(&key);
                         cx.notify();
-                    }),
-                )
-                .child(label.clone()),
-        );
+                    })))
+                .child(extension_status_label(&item.text, fg)));
+        }
+        if left { left_items = Some(items); } else { right = right.child(items); }
     }
 
     let vim_enabled = ws.vim_modal.enabled;
@@ -323,10 +355,16 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
         t.border_hairline
     };
 
-    let spaces_label = if ws.settings.insert_spaces {
-        format!("{}: {}", i18n::t("statusbar.spaces"), ws.settings.tab_size)
+    let editor = ws.active_tab_idx.and_then(|index| ws.open_tabs.get(index)).and_then(|tab| match &tab.kind {
+        crate::OpenDocumentKind::Code(ed) => Some(ed), _ => None,
+    });
+    let spaces = editor.and_then(|ed| ed.extension_insert_spaces).unwrap_or(ws.settings.insert_spaces);
+    let spaces_label = if spaces {
+        let width = editor.map_or(ws.settings.tab_size, |ed| ed.indent_width(ws.settings.tab_size));
+        format!("{}: {}", i18n::t("statusbar.spaces"), width)
     } else {
-        format!("Tab: {}", ws.settings.tab_size)
+        let width = editor.map_or(ws.settings.tab_size, |ed| ed.tab_width(ws.settings.tab_size));
+        format!("Tab: {width}")
     };
     let encoding_label = if s.encoding.eq_ignore_ascii_case("utf-8") {
         i18n::t("statusbar.utf8")
@@ -617,7 +655,8 @@ pub fn render_status_bar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                                 })
                                 .child(format!("⊗ {}  ⚠ {}", s.error_count, s.warning_count)),
                         ),
-                ),
+                )
+                .children(left_items),
         )
         .child(right)
 }

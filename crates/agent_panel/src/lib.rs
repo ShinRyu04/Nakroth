@@ -32,6 +32,11 @@ mod tests {
             }
         }
         let frames = decode_animated_gif_frames(&path, 60);
+        let short = decode_animated_gif_frames(&path, 5);
+        assert!(short.len() <= 5);
+        let duration: u128=short.iter().map(|f|std::time::Duration::from(f.delay(0)).as_millis()).sum();
+        assert_eq!(duration,3600);
+        assert!(short.last().unwrap().as_bytes(0).unwrap()[2]>=30);
         let _ = std::fs::remove_file(path);
         let bytes: usize = frames.iter().map(|frame| frame.as_bytes(0).unwrap().len()).sum();
         assert!(frames.len() > 1 && bytes <= 12 * 1024 * 1024, "{bytes} bytes retained");
@@ -418,6 +423,7 @@ mod tests {
         assert_eq!(cards[0], ("Bash · echo 1".into(), false, "ok 1".into()));
         assert!(cards[1].1, "unfinished tool card on TurnCompleted must be marked as error");
         assert_ne!(cards[1].2, "Completed");
+        assert!(thread.current_turn_failed());
         assert_eq!(anim.state, AgentActivityState::ErrorWarning);
     }
 }

@@ -9,13 +9,61 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use storage::checkpoint::RewindMode;
 
-pub(super) fn path_to_file_uri(p: &Path) -> String {
-    let raw = p.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
-    } else {
-        format!("file:///{raw}")
+pub(super) use lang::lsp::file_uri as path_to_file_uri;
+
+const TYPESCRIPT_SERVER: &str = "typescript-language-server";
+
+fn tsrs_supports_options(options: &Value) -> bool {
+    let resolution = options["moduleResolution"].as_str().map(str::to_ascii_lowercase);
+    let module = options["module"].as_str().map(str::to_ascii_lowercase);
+    options["baseUrl"].is_null()
+        && !matches!(resolution.as_deref(), Some("node" | "node10" | "classic"))
+        && !(resolution.is_none() && matches!(module.as_deref(), Some("amd" | "umd" | "system" | "none")))
+        && options["plugins"].as_array().is_none_or(Vec::is_empty)
+}
+
+fn tsrs_compatible(root: &Path) -> bool {
+    fn load(file: &Path, root: &Path, budget: &mut usize) -> Option<Value> {
+        *budget = budget.checked_sub(1)?;
+        let file = file.canonicalize().ok()?;
+        if !file.starts_with(root) || !file.is_file() || file.metadata().ok()?.len() > 1024 * 1024 { return None; }
+        let text = std::fs::read_to_string(&file).ok()?;
+        let data: Value = serde_json::from_str(&theme_core::strip_jsonc(text.trim_start_matches('\u{feff}'))).ok()?;
+        let mut options = json!({});
+        let bases = match &data["extends"] {
+            Value::Null => &[][..],
+            Value::Array(bases) => &bases[..],
+            base => std::slice::from_ref(base),
+        };
+        for base in bases {
+            let name = base.as_str()?;
+            if !name.starts_with('.') { return None; }
+            let mut path = file.parent()?.join(name);
+            if !path.is_file() { path.as_mut_os_string().push(".json"); }
+            let inherited = load(&path, root, budget)?;
+            options.as_object_mut()?.extend(inherited.as_object()?.clone());
+        }
+        if let Some(own) = data["compilerOptions"].as_object() { options.as_object_mut()?.extend(own.clone()); }
+        Some(options)
     }
+    let Ok(root) = root.canonicalize() else { return false };
+    ["tsconfig.json", "jsconfig.json"].iter().all(|name| {
+        let file = root.join(name);
+        !file.exists() || load(&file, &root, &mut 16).is_some_and(|options| tsrs_supports_options(&options))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn tsrs_routing_respects_legacy_options_plugins_and_mdx() {
+    assert!(tsrs_supports_options(&json!({"moduleResolution":"bundler"})));
+    for options in [json!({"baseUrl":"."}), json!({"moduleResolution":"Node10"}),
+        json!({"module":"AMD"}), json!({"plugins":[{"name":"custom"}]})] {
+        assert!(!tsrs_supports_options(&options));
+    }
+    assert_eq!(server_for_path(Path::new("example.tsx")).unwrap().binary_name, TYPESCRIPT_SERVER);
+    assert_eq!(server_for_path(Path::new("example.MDX")).unwrap().binary_name, "mdx-language-server");
+    assert_eq!(server_for_path(Path::new("example.blood")).unwrap().args, &["lsp"]);
 }
 
 fn lang_id_str(lang: LanguageId) -> &'static str {
@@ -41,6 +89,21 @@ fn lang_id_str(lang: LanguageId) -> &'static str {
     }
 }
 
+pub(super) fn server_for_path(path: &Path) -> Option<lang::lsp::LspServerSpec> {
+    let language = LanguageId::from_path(path);
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    match ext.to_ascii_lowercase().as_str() {
+        "blood" => Some(lang::lsp::LspServerSpec { language, binary_name: "blood", args: &["lsp"] }),
+        "mdx" => Some(lang::lsp::LspServerSpec { language, binary_name: "mdx-language-server", args: &["--stdio"] }),
+        _ => default_server_spec(language),
+    }
+}
+
+pub(super) fn lsp_for_path<'a>(clients: &'a mut std::collections::BTreeMap<&'static str, LspStdioClient>, path: &Path) -> Option<&'a mut LspStdioClient> {
+    let server = clients.get_mut(server_for_path(path)?.binary_name)?;
+    server.has_document(&path_to_file_uri(path)).then_some(server)
+}
+
 pub(super) struct PendingDebug {
     pub root: PathBuf,
     pub bin: PathBuf,
@@ -54,7 +117,7 @@ impl PendingDebug {
     }
 }
 
-fn prepare_task_command(task: vsix_ext::launch::BeforeLaunch) -> std::process::Command {
+pub(super) fn prepare_task_command(task: vsix_ext::launch::BeforeLaunch) -> std::process::Command {
     let mut command = if task.shell {
         let mut script = task.command;
         for arg in task.args {
@@ -77,11 +140,41 @@ fn prepare_task_command(task: vsix_ext::launch::BeforeLaunch) -> std::process::C
     command
 }
 
+const NODE_ADAPTERS: &[&str] = &["pwa-node", "node", "node2", "legacy-node2"];
+
+fn uses_node_adapter(lang: LanguageId) -> bool {
+    matches!(lang, LanguageId::JavaScript | LanguageId::Jsx | LanguageId::TypeScript | LanguageId::Tsx)
+}
+
+fn installed_debug_adapter<'a>(
+    runtime: &'a vsix_ext::runtime::VsixLanguageRuntime,
+    requested: Option<&str>,
+    ext: &str,
+) -> Option<(&'a String, &'a vsix_ext::runtime::DebugAdapter)> {
+    let adapters = &runtime.debug_adapters;
+    let node = || NODE_ADAPTERS.iter().find_map(|kind| adapters.get_key_value(*kind));
+    if let Some(kind) = requested {
+        return adapters.get_key_value(kind).or_else(|| {
+            if NODE_ADAPTERS.contains(&kind) { node() } else { None }
+        });
+    }
+    let language = runtime.language_for_ext(ext).unwrap_or(ext);
+    let javascript = uses_node_adapter(LanguageId::from_ext(ext));
+    if javascript {
+        if let Some(adapter) = node() { return Some(adapter); }
+    }
+    adapters.iter().find(|(kind, adapter)| {
+        let browser = matches!(kind.as_str(), "chrome" | "pwa-chrome" | "msedge" | "pwa-msedge" | "firefox");
+        !(javascript && browser) && adapter.languages.iter().any(|id| id == language)
+    })
+}
+
 /// Discovers a real installed DAP adapter binary on PATH or standard install dirs.
 fn discover_dap_adapter(lang: LanguageId) -> Option<(PathBuf, Vec<&'static str>)> {
     let candidates: &[(&str, &[&str])] = match lang {
         LanguageId::Python => &[("debugpy-adapter", &[]), ("python", &["-m", "debugpy.adapter"])],
         LanguageId::Go => &[("dlv", &["dap"])],
+        lang if uses_node_adapter(lang) => return None,
         _ => &[("codelldb", &[]), ("lldb-dap", &[]), ("lldb-vscode", &[])],
     };
     for (bin, args) in candidates {
@@ -90,6 +183,42 @@ fn discover_dap_adapter(lang: LanguageId) -> Option<(PathBuf, Vec<&'static str>)
         }
     }
     None
+}
+
+#[cfg(test)]
+mod nk05_tests {
+    use super::*;
+    use vsix_ext::runtime::{DebugAdapter, VsixLanguageRuntime};
+
+    #[test]
+    fn nk05_active_js_and_node_aliases_prefer_node_stdio() {
+        let mut runtime = VsixLanguageRuntime::default();
+        let adapter = DebugAdapter {
+            extension_id: "test.node".into(), executable: "node".into(),
+            args: vec!["out/src/nodeDebug.js".into()], languages: vec![],
+        };
+        runtime.debug_adapters.insert("chrome".into(), DebugAdapter {
+            languages: vec!["javascript".into()], ..adapter.clone()
+        });
+        runtime.debug_adapters.insert("legacy-node2".into(), adapter.clone());
+        for requested in [None, Some("node"), Some("pwa-node"), Some("node2")] {
+            let (kind, selected) = installed_debug_adapter(&runtime, requested, "cjs").unwrap();
+            assert_eq!(kind, "legacy-node2");
+            assert_eq!(selected.args, ["out/src/nodeDebug.js"]);
+        }
+        runtime.debug_adapters.insert("node".into(), adapter.clone());
+        runtime.debug_adapters.insert("pwa-node".into(), adapter);
+        assert_eq!(installed_debug_adapter(&runtime, Some("node"), "js").unwrap().0, "node");
+        assert_eq!(installed_debug_adapter(&runtime, Some("chrome"), "js").unwrap().0, "chrome");
+        assert!(installed_debug_adapter(&runtime, Some("other"), "js").is_none());
+    }
+
+    #[test]
+    fn nk05_no_native_fallback() {
+        for lang in [LanguageId::JavaScript, LanguageId::Jsx, LanguageId::TypeScript, LanguageId::Tsx] {
+            assert!(discover_dap_adapter(lang).is_none());
+        }
+    }
 }
 
 /// Discovered tool from a live MCP stdio server.
@@ -292,62 +421,110 @@ pub fn call_mcp_stdio_tool(
     Ok(val.get("result").map(|v| v.to_string()).unwrap_or_else(|| "OK".into()))
 }
 
+pub(super) fn append_node_output(buffer: &mut String, chunk: &str) {
+    buffer.push_str(chunk);
+    if buffer.len() > 65536 {
+        let start = buffer.ceil_char_boundary(buffer.len() - 32768);
+        buffer.drain(..start);
+    }
+}
+
 impl NakrothRootWindow {
-    /// Auto-starts a real stdio Language Server (`rust-analyzer`, `typescript-language-server`,
-    /// `pyright-langserver`, `gopls`, `clangd`, etc.) for `path` if installed & enabled in Settings.
-    pub fn ensure_lsp_started_for_path(&mut self, path: &Path) {
-        let lang = LanguageId::from_path(path);
-        let Some(spec) = default_server_spec(lang) else {
-            return;
-        };
-        if self
-            .settings
-            .disabled_lsp_servers
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(spec.binary_name))
-        {
-            return;
+    pub(super) fn report_node_problem(&mut self, problem: Option<vsix_ext::tasks_runner::MatchedProblem>) {
+        if let Some(previous) = self.node_problem.take() {
+            if let Some(index) = self.problems.iter().position(|item| item == &previous) {
+                self.problems.remove(index);
+            }
         }
-        if self.lsp_client.is_none() {
+        if let Some(problem) = problem {
+            if !self.problems.contains(&problem) {
+                self.problems.push(problem.clone());
+                self.node_problem = Some(problem);
+            }
+        }
+        self.status.error_count = self.problems.iter().filter(|item| item.severity == "error").count();
+        self.status.warning_count = self.problems.len() - self.status.error_count;
+    }
+
+    pub fn ensure_lsp_started_for_path(&mut self, path: &Path) {
+        let Some(spec) = server_for_path(path) else { return };
+        let key = spec.binary_name;
+        if self.settings.disabled_lsp_servers.iter().any(|d| d.eq_ignore_ascii_case(key)) { return; }
+        if !self.lsp_clients.contains_key(key) {
             let root = PathBuf::from(&self.project_path);
-            if let Some(bin) = discover_server_binary(spec.binary_name, Some(&root)) {
-                let root_uri = path_to_file_uri(&root);
-                match LspStdioClient::start(&bin, spec.args, &root_uri) {
-                    Ok(client) => {
-                        self.lsp_client = Some(client);
-                        self.output_channels.push(
-                            "LSP",
-                            format!("Started live LSP server `{}` for {}", spec.binary_name, root.display()),
-                        );
+            let root_uri = path_to_file_uri(&root);
+            if root_uri.is_empty() { return; }
+            if key == TYPESCRIPT_SERVER && !self.tsrs_failed
+                && !self.settings.disabled_lsp_servers.iter().any(|d| d.eq_ignore_ascii_case("tsrs"))
+            {
+                if let Some(bin) = discover_server_binary("tsrs", None).filter(|_| tsrs_compatible(&root)) {
+                    match LspStdioClient::start(bin, &["--lsp"], &root_uri) {
+                        Ok(client) => { self.lsp_clients.insert(key, client); }
+                        Err(e) => {
+                            self.tsrs_failed = true;
+                            self.output_channels.push("LSP", format!("TSRS unavailable: {e}"));
+                        }
                     }
+                }
+            }
+            if !self.lsp_clients.contains_key(key) {
+                let local = (!matches!(key, "blood" | "mdx-language-server")).then_some(root.as_path());
+                let Some(bin) = discover_server_binary(key, local) else { return };
+                match LspStdioClient::start(bin, spec.args, &root_uri) {
+                    Ok(client) => { self.lsp_clients.insert(key, client); }
                     Err(e) => {
                         self.output_channels.push("LSP", format!("LSP start skipped: {e}"));
+                        return;
                     }
                 }
             }
         }
-        if let Some(lsp) = self.lsp_client.as_mut() {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let uri = path_to_file_uri(path);
-                let _ = lsp.did_open(&uri, lang_id_str(lang), &text);
+        self.sync_lsp_buffers(Some(key));
+    }
+
+    pub(super) fn sync_lsp_buffers(&mut self, only: Option<&str>) {
+        if self.lsp_clients.is_empty() { return; }
+        for tab in &self.open_tabs {
+            let OpenDocumentKind::Code(ed) = &tab.kind else { continue };
+            let Some(spec) = server_for_path(&tab.path) else { continue };
+            if only.is_some_and(|key| key != spec.binary_name) { continue; }
+            let Some(client) = self.lsp_clients.get_mut(spec.binary_name) else { continue };
+            let uri = path_to_file_uri(&tab.path);
+            if uri.is_empty() { continue; }
+            let language = match spec.binary_name {
+                "blood" => "blood",
+                "mdx-language-server" => "mdx",
+                _ => lang_id_str(spec.language),
+            };
+            if let Err(e) = client.sync_document(&uri, language, ed.buffer.version, || ed.buffer.rope.to_string()) {
+                self.output_channels.push("LSP", format!("Document sync failed: {e}"));
             }
         }
     }
 
-    /// Sends real `textDocument/didChange` to the live LSP server after an editor edit.
     pub fn notify_lsp_active_tab_changed(&mut self) {
-        if self.lsp_client.is_none() { return; }
-        let Some(idx) = self.active_tab_idx else { return; };
-        let Some((path, text)) = self.open_tabs.get(idx).and_then(|t| match &t.kind {
-            OpenDocumentKind::Code(ed) => Some((t.path.clone(), ed.buffer.rope.to_string())),
-            _ => None,
-        }) else {
-            return;
-        };
-        if let Some(lsp) = self.lsp_client.as_mut() {
-            self.lsp_doc_version = self.lsp_doc_version.saturating_add(1);
-            let uri = path_to_file_uri(&path);
-            let _ = lsp.did_change(&uri, self.lsp_doc_version, &text);
+        self.sync_lsp_buffers(None);
+    }
+
+    pub(super) fn clear_lsp_problems(&mut self, server: Option<&str>, path: Option<&Path>) {
+        let prefix = server.map(|name| format!("[LSP {name}] ")).unwrap_or_else(|| "[LSP ".into());
+        self.problems.retain(|p| !p.message.starts_with(&prefix) || path.is_some_and(|path| p.file != path));
+        self.status.error_count = self.problems.iter().filter(|p| p.severity == "error").count();
+        self.status.warning_count = self.problems.iter().filter(|p| p.severity == "warning").count();
+    }
+
+    pub(super) fn remove_failed_lsp(&mut self, name: &str) {
+        self.clear_lsp_problems(Some(name), None);
+        let Some(client) = self.lsp_clients.remove(name) else { return };
+        let fallback = client.binary_name().eq_ignore_ascii_case("tsrs");
+        std::thread::spawn(move || drop(client));
+        if fallback {
+            self.tsrs_failed = true;
+            if let Some(path) = self.open_tabs.iter().find(|t| {
+                server_for_path(&t.path).is_some_and(|spec| spec.binary_name == TYPESCRIPT_SERVER)
+            }).map(|t| t.path.clone()) {
+                self.ensure_lsp_started_for_path(&path);
+            }
         }
     }
 
@@ -356,7 +533,7 @@ impl NakrothRootWindow {
         let Some(path) = self.active_open_path().cloned() else { return };
         self.ensure_lsp_started_for_path(&path);
         let Some((row, col)) = self.request_editor_provider("hov", None) else { return };
-        if let Some(lsp) = self.lsp_client.as_mut() {
+        if let Some(lsp) = lsp_for_path(&mut self.lsp_clients, &path) {
             let _ = lsp.request_hover(&path_to_file_uri(&path), row as u32, col as u32);
         }
     }
@@ -368,6 +545,12 @@ impl NakrothRootWindow {
     pub fn run_active_file(&mut self, compile_only: bool, cx: &mut gpui::Context<Self>) {
         // Save dirty file first so compiler/runtime always sees the latest buffer on disk
         self.save_active_tab();
+        if self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)).is_some_and(|t| {
+            t.is_dirty || self.disk_conflicts.iter().any(|c| c.path == t.path)
+        }) {
+            self.settings_status_toast = "Run stopped because the file could not be saved.".into();
+            return;
+        }
         let Some(active_path) = self.active_open_path().map(|p| p.to_path_buf()) else {
             self.settings_status_toast = "Open a source file first to Run / Build.".to_string();
             return;
@@ -378,15 +561,8 @@ impl NakrothRootWindow {
             .unwrap_or("")
             .to_ascii_lowercase();
         if matches!(ext.as_str(), "html" | "htm") && !compile_only {
-            let uri = path_to_file_uri(&active_path);
-            self.open_external_url(&uri);
-            self.settings_status_toast = format!(
-                "Opened {} in browser preview",
-                active_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("index.html")
-            );
+            self.browser.open_html(active_path);
+            self.settings_status_toast = "Requesting HTML preview…".into();
             return;
         }
         let root = PathBuf::from(&self.project_path);
@@ -398,6 +574,14 @@ impl NakrothRootWindow {
             );
             return;
         };
+        let javascript = spec.language_label == "JavaScript";
+        if javascript {
+            if self.has_extension_task() || self.terminal_cmd_running || self.pending_debug.is_some() || self.active_lsp_command.is_some() {
+                self.settings_status_toast = "Wait for the current task to finish before running JavaScript.".into();
+                return;
+            }
+            self.report_node_problem(None);
+        }
         self.docks.bottom_visible = true;
         self.docks.active_bottom_tab = crate::panels::BottomPanelTab::Terminal;
         let action_verb = if compile_only { "Compiling" } else { "Running" };
@@ -411,7 +595,14 @@ impl NakrothRootWindow {
             if let Some(pty) = &mut self.interactive_pty {
                 self.terminal_split_focused = false;
                 self.input_target = crate::InputTarget::TerminalInput;
-                let _ = pty.write_input(&format!("{}\r\n", spec.command_line));
+                match pty.write_input(&format!("{}\r\n", spec.command_line)) {
+                    Ok(()) if javascript => pty.begin_node_output(),
+                    Ok(()) => {}
+                    Err(err) => {
+                        self.settings_status_toast = format!("Run failed: {err}");
+                        self.output_channels.push("Build & Run", self.settings_status_toast.clone());
+                    }
+                }
                 return;
             }
         }
@@ -420,7 +611,17 @@ impl NakrothRootWindow {
             "▶ [{}] {}: {}",
             spec.language_label, action_verb, spec.command_line
         ));
-        self.run_terminal_command_async(spec.command_line, cx);
+        if javascript {
+            let mut command = crate::hidden_command("node");
+            if compile_only { command.arg("--check"); }
+            command.arg("--").arg(active_path).current_dir(root);
+            self.output_selected_channel = "Build & Run".into();
+            self.docks.active_bottom_tab = crate::panels::BottomPanelTab::Output;
+            self.stream_prepared_command(command);
+            self.node_build_output = Some(String::new());
+        } else {
+            self.run_terminal_command_async(spec.command_line, cx);
+        }
     }
 
     pub fn reload_debug_launches(&mut self) {
@@ -460,7 +661,9 @@ impl NakrothRootWindow {
         }
         if self.debug_config_idx == 2 { return self.run_active_file(true, cx); }
         self.save_active_tab();
-        if self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)).is_some_and(|t| t.is_dirty) {
+        if self.active_tab_idx.and_then(|idx| self.open_tabs.get(idx)).is_some_and(|t| {
+            t.is_dirty || self.disk_conflicts.iter().any(|c| c.path == t.path)
+        }) {
             self.settings_status_toast = "Debug stopped because the file could not be saved.".into();
             return;
         }
@@ -485,24 +688,21 @@ impl NakrothRootWindow {
                 self.debug_console_lines.push("Open a file or choose a launch configuration.".into());
                 return;
             };
-            json!({ "program":program,"cwd":root,"noDebug":false })
+            json!({ "request":"launch", "program":program,"cwd":root,"noDebug":false })
         };
         let debug_type = launch["type"].as_str();
-        let installed = if let Some(kind) = debug_type {
-            self.vsix_runtime.debug_adapters.get(kind)
-        } else {
-            let ext = file.as_deref().and_then(Path::extension).and_then(|s| s.to_str()).unwrap_or_default();
-            let language = self.vsix_runtime.language_for_ext(ext).unwrap_or(ext);
-            self.vsix_runtime.debug_adapters.iter().find(|(_, adapter)| adapter.languages.iter().any(|id| id == language))
-                .map(|(kind, adapter)| {
-                    launch["type"] = Value::String(kind.clone());
-                    adapter
-                })
-        };
-        let (bin, args) = if let Some(adapter) = installed {
+        if configured.is_some() && debug_type.is_none() {
+            self.debug_console_lines.push("Launch configuration requires a debugger type.".into());
+            return;
+        }
+        let ext = file.as_deref().and_then(Path::extension).and_then(|s| s.to_str()).unwrap_or_default();
+        let installed = installed_debug_adapter(&self.vsix_runtime, debug_type, ext);
+        let (bin, args) = if let Some((kind, adapter)) = installed {
+            launch["type"] = Value::String(kind.clone());
             (adapter.executable.clone(), adapter.args.clone())
         } else {
             let language = match launch["type"].as_str() {
+                Some(kind) if NODE_ADAPTERS.contains(&kind) => LanguageId::JavaScript,
                 Some("python" | "debugpy") => LanguageId::Python,
                 Some("go") => LanguageId::Go,
                 Some("lldb" | "lldb-dap" | "codelldb") => LanguageId::Rust,
@@ -510,7 +710,9 @@ impl NakrothRootWindow {
                 None => file.as_deref().map(LanguageId::from_path).unwrap_or(LanguageId::Rust),
             };
             let Some((bin, args)) = discover_dap_adapter(language) else {
-                if configured.is_some() {
+                if uses_node_adapter(language) {
+                    self.debug_console_lines.push("No Node.js stdio debug adapter found. Enable a compatible debugger extension or run the file without debugging.".into());
+                } else if configured.is_some() {
                     self.debug_console_lines.push("Install a matching debug adapter for this launch configuration.".into());
                 } else {
                     self.debug_console_lines.push("No debug adapter. Running the active file without debugging.".into());
@@ -527,7 +729,7 @@ impl NakrothRootWindow {
         };
         let pending = PendingDebug { root, bin, args, launch };
         if let Some(task) = task {
-            if self.terminal_cmd_running || self.active_lsp_command.is_some() {
+            if self.has_extension_task() || self.terminal_cmd_running || self.active_lsp_command.is_some() {
                 self.debug_console_lines.push("Wait for the running terminal task before starting this configuration.".into());
                 return;
             }
@@ -631,13 +833,9 @@ impl NakrothRootWindow {
                     self.active_thread.blocks.truncate(turn_idx.max(1));
                 }
                 // Reload open code tabs from rewound disk state
-                for tab in &mut self.open_tabs {
-                    if let OpenDocumentKind::Code(ed) = &mut tab.kind {
-                        if let Ok(fresh) = std::fs::read_to_string(&tab.path) {
-                            ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &fresh);
-                            ed.invalidate_horizontal_extent();
-                            tab.is_dirty = false;
-                        }
+                for idx in (0..self.open_tabs.len()).rev() {
+                    if self.open_tabs[idx].path.starts_with(&root) {
+                        self.reconcile_disk(idx, false);
                     }
                 }
                 let _ = self.explorer.refresh();
@@ -656,13 +854,9 @@ impl NakrothRootWindow {
         match self.checkpoint_mgr.undo_rewind(&root) {
             Ok(true) => {
                 self.can_undo_checkpoint_rewind = false;
-                for tab in &mut self.open_tabs {
-                    if let OpenDocumentKind::Code(ed) = &mut tab.kind {
-                        if let Ok(fresh) = std::fs::read_to_string(&tab.path) {
-                            ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &fresh);
-                            ed.invalidate_horizontal_extent();
-                            tab.is_dirty = false;
-                        }
+                for idx in (0..self.open_tabs.len()).rev() {
+                    if self.open_tabs[idx].path.starts_with(&root) {
+                        self.reconcile_disk(idx, false);
                     }
                 }
                 let _ = self.explorer.refresh();

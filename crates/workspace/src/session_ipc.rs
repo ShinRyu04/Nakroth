@@ -225,6 +225,37 @@ pub fn start_ipc_server() -> Option<(mpsc::Receiver<IpcCommand>, IpcServerGuard)
 // 4. Real-Time Background File Watcher (`notify`)
 // ============================================================================
 
+#[cfg(test)]
+#[test]
+fn nk06_watcher_sees_external_save_and_rename_in_isolation() {
+    use crate::v113_features::{disk_action, read_disk, watch_affects, DiskAction};
+    let root = std::env::temp_dir().join(format!("nk-sync-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config.toml");
+    std::fs::write(&path, b"a = 1\n").unwrap();
+    let saved = Some(editor_core::disk_fingerprint(b"a = 1\n"));
+    let watcher = WorkspaceFileWatcher::watch(&root).expect("fixture watcher");
+    let event = |kind: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Ok(batch) = watcher.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            if batch.iter().any(|(p, k)| watch_affects(&path, p) && (kind.is_empty() || *k == kind)) {
+                return;
+            }
+        }
+        panic!("missing filesystem event: {kind}");
+    };
+    std::fs::write(&path, b"a = 2\n").unwrap();
+    event("");
+    let revision = read_disk(&path).unwrap().as_deref().map(editor_core::disk_fingerprint);
+    assert_eq!(disk_action(saved, revision, false), DiskAction::Reload);
+    assert_eq!(disk_action(saved, revision, true), DiskAction::Conflict);
+    std::fs::rename(&path, root.join("moved.toml")).unwrap();
+    event("delete");
+    assert!(read_disk(&path).unwrap().is_none());
+    assert_eq!(disk_action(revision, None, true), DiskAction::Conflict);
+    assert_eq!(disk_action(revision, None, false), DiskAction::Close);
+}
+
 pub struct WorkspaceFileWatcher {
     _watcher: RecommendedWatcher,
     rx: mpsc::Receiver<Vec<(PathBuf, &'static str)>>,

@@ -455,13 +455,14 @@ fn render_settings_general(
         ws.settings.chat_directory.clone()
     };
 
-    let lang_choices: [(&str, &str, &str); 6] = [
+    let lang_choices: [(&str, &str, &str); 7] = [
         ("en", "EN", "English"),
         ("id", "ID", "Bahasa Indonesia"),
         ("zh", "ZH", "中文 (Mandarin)"),
         ("vi", "VI", "Tiếng Việt"),
         ("th", "TH", "ภาษาไทย"),
         ("ja", "JA", "日本語"),
+        ("nb", "NB", "Norsk bokmål (extensions)"),
     ];
     let (cur_lang_badge, cur_lang_label) = lang_choices
         .iter()
@@ -1858,7 +1859,7 @@ fn render_settings_icons(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
-                                this.ai_creator_mode = 2; // Icon & Pack Lab
+                                this.switch_creator_tool(2, 0);
                                 this.settings_open = false;
                                 this.mode = theme_core::WorkspaceMode::Creator;
                                 cx.notify();
@@ -2554,7 +2555,7 @@ fn render_settings_computer_use(
                 .bg(t.bg_editor)
                 .border_1()
                 .border_color(t.border_hairline)
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .text_size(px(10.5))
                 .text_color(t.text_secondary)
                 .child(format!("Clipboard: {}", ws.cu_test_clipboard_preview)),
@@ -2731,7 +2732,7 @@ fn render_settings_computer_use(
                     .bg(t.bg_editor)
                     .border_1()
                     .border_color(t.border_hairline)
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                     .text_size(px(9.5))
                     .text_color(t.text_muted)
                     .child(tname),
@@ -2768,7 +2769,7 @@ fn render_settings_computer_use(
                             .gap(px(8.0))
                             .items_center()
                             .child(div().text_size(px(9.5)).text_color(t.text_muted).child(format!("#{}", ent.seq)))
-                            .child(div().font_family("JetBrains Mono").text_size(px(10.0)).text_color(t.text_primary).child(ent.tool.clone()))
+                            .child(div().font_family(crate::resolved_mono_font("JetBrains Mono")).text_size(px(10.0)).text_color(t.text_primary).child(ent.tool.clone()))
                             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(10.0)).text_color(t.text_secondary).child(ent.detail.clone())),
                     )
                     .child(
@@ -2876,7 +2877,7 @@ fn render_settings_appearance(
                 .border_1()
                 .border_color(th.border_hairline)
                 .overflow_hidden()
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .child(
                     h_flex()
                         .gap(px(4.0))
@@ -3878,7 +3879,7 @@ fn render_settings_appearance(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _win, cx| {
-                                this.ai_creator_mode = 1; // Theme Forge
+                                this.switch_creator_tool(1, 0);
                                 this.settings_open = false;
                                 this.mode = theme_core::WorkspaceMode::Creator;
                                 cx.notify();
@@ -6649,7 +6650,7 @@ pub fn render_diff_review_viewer(
                         .text_size(px(11.0)).text_color(text_muted)
                         .child(number.map(|n| n.to_string()).unwrap_or_default()))
                     .child(div().min_w_0().flex_1().overflow_hidden()
-                        .font_family("JetBrains Mono").text_size(px(11.5))
+                        .font_family(crate::resolved_mono_font("JetBrains Mono")).text_size(px(11.5))
                         .text_color(color).whitespace_nowrap()
                         .child(text.unwrap_or(" ").to_owned()))
             };
@@ -6929,7 +6930,7 @@ pub fn render_diff_review_viewer(
                                         this.review_note_draft.clear();
                                         cx.notify();
                                     }))
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                     .text_size(px(11.5))
                                     .text_color(t.accent_danger)
                                     .child(format!("- {s}")),
@@ -6953,7 +6954,7 @@ pub fn render_diff_review_viewer(
                                         this.review_note_draft.clear();
                                         cx.notify();
                                     }))
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                     .text_size(px(11.5))
                                     .text_color(t.accent_emerald)
                                     .child(format!("+ {s}")),
@@ -6965,7 +6966,7 @@ pub fn render_diff_review_viewer(
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .bg(t.bg_panel)
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                     .text_size(px(11.5))
                                     .text_color(t.text_muted)
                                     .child(format!("  {s}")),
@@ -6981,7 +6982,7 @@ pub fn render_diff_review_viewer(
                                         this.review_note_draft.clear();
                                         cx.notify();
                                     }))
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                     .text_size(px(11.5))
                                     .text_color(t.text_muted)
                                     .child(format!("  {s}")),
@@ -7012,7 +7013,7 @@ pub fn render_diff_review_viewer(
                                 this.review_note_draft.clear();
                                 cx.notify();
                             }))
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(11.5))
                             .text_color(col_txt)
                             .child(format!("{line_number:>4} {prefix} {body}")),

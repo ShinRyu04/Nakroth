@@ -1,0 +1,10 @@
+D:\Nakroth\App\third-party\rscode/native/target/zed-fixtures/build\release\build\wit-bindgen-core/81184f630f778d40\out\wit_bindgen_core-81184f630f778d40.d: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\abi.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\ns.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\source.rs
+
+D:\Nakroth\App\third-party\rscode/native/target/zed-fixtures/build\release\build\wit-bindgen-core/81184f630f778d40\out\libwit_bindgen_core-81184f630f778d40.rlib: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\abi.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\ns.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\source.rs
+
+D:\Nakroth\App\third-party\rscode/native/target/zed-fixtures/build\release\build\wit-bindgen-core/81184f630f778d40\out\libwit_bindgen_core-81184f630f778d40.rmeta: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\abi.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\ns.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\source.rs
+
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\lib.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\abi.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\ns.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wit-bindgen-core-0.22.0\src\source.rs:

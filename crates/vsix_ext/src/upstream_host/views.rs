@@ -12,6 +12,7 @@ pub(super) struct Views {
     resolving: HashMap<u32, String>,
     picks: HashMap<u64, (u32, Value)>,
     prompts: HashMap<u32, bool>,
+    participant_prompts: HashMap<u32, bool>,
 }
 
 fn string(v: &Value) -> String {
@@ -56,6 +57,29 @@ fn owner(v: &Value) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn participant_edits_wait_for_an_explicit_choice() {
+        let mut views = Views::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        for needs_preview in [false, true] {
+            let req = 40 + u32::from(needs_preview);
+            assert!(views.hold(req, "MainThreadFileSystemEventService", "$confirmParticipantEdits",
+                &[json!(2), json!(["sample.refactor"]), json!(needs_preview)], &tx));
+            let Event::QuickPickRequest { request_id, items, title, .. } = rx.try_recv().unwrap() else { panic!("missing consent prompt") };
+            assert_eq!(request_id, req.to_string());
+            assert!(title.contains("sample.refactor"));
+            assert_eq!(items[0].label, "Skip Changes");
+            assert_eq!(items.len(), if needs_preview { 2 } else { 3 });
+            for choice in [None, Some(0), Some(3)] {
+                assert_eq!(participant_answer(needs_preview, choice), Value::Null);
+            }
+            assert_eq!(participant_answer(needs_preview, Some(1)), true);
+            assert_eq!(participant_answer(needs_preview, Some(2)), if needs_preview { Value::Null } else { json!(false) });
+            assert!(views.cancel_prompt(req));
+            assert!(!views.cancel_prompt(req));
+        }
+    }
+
+    #[test]
     fn dynamic_assets_resolve_in_nested_messages() {
         let mut payload = json!({"message":{"response":{"icons":[{"dark":"https://file+.vscode-resource.vscode-cdn.net/c%3A/app/icons/a.svg"}]}},"text":"https://example.org"});
         rewrite_message_assets(&mut payload);
@@ -64,7 +88,22 @@ mod tests {
     }
 }
 
+// RSCode main_thread_files.rs expects a show-preview flag. Only null skips the edit.
+fn participant_answer(preview_required: bool, choice: Option<u64>) -> Value {
+    match choice {
+        Some(1) => Value::Bool(true),
+        Some(2) if !preview_required => Value::Bool(false),
+        _ => Value::Null,
+    }
+}
+
 impl Views {
+    pub(super) fn cancel_prompt(&mut self, req: u32) -> bool {
+        self.picks.retain(|_, (pending, _)| *pending != req);
+        self.prompts.remove(&req);
+        self.participant_prompts.remove(&req).is_some()
+    }
+
     pub(super) fn hold(
         &mut self,
         req: u32,
@@ -73,6 +112,38 @@ impl Views {
         args: &[Value],
         out: &mpsc::SyncSender<Event>,
     ) -> bool {
+        if proxy == "MainThreadFileSystemEventService" && method == "$confirmParticipantEdits" {
+            let action = match args.first().and_then(Value::as_u64) {
+                Some(0) => "creation", Some(1) => "deletion", Some(2) => "move", Some(3) => "copy",
+                _ => return false,
+            };
+            let names = args.get(1).and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            let required = args.get(2).and_then(Value::as_bool).unwrap_or(true);
+            let mut labels = vec!["Skip Changes", "Show Preview"];
+            if !required { labels.push("Apply Changes"); }
+            let items = labels.into_iter().enumerate().map(|(index, label)| QuickPickItemData {
+                index, label: label.into(), description: String::new(), detail: String::new(),
+            }).collect();
+            let event = Event::QuickPickRequest {
+                request_id: req.to_string(), title: format!("Additional edits for file {action} from {names}"),
+                placeholder: "Choose an action or press Esc to skip changes".into(), items,
+            };
+            if out.send(event).is_err() { return false; }
+            self.participant_prompts.insert(req, required);
+            return true;
+        }
+        if proxy == "MainThreadMessageService" && method == "$showMessage" {
+            let choices:Vec<_>=args.get(3).and_then(Value::as_array).into_iter().flatten().filter_map(|item| Some(QuickPickItemData {
+                index:item["handle"].as_u64()? as usize, label:string(&item["title"]), description:String::new(),detail:String::new(),
+            })).collect();
+            if !choices.is_empty() {
+                self.prompts.insert(req,false);
+                let _=out.send(Event::QuickPickRequest {request_id:req.to_string(),title:args.get(1).map(string).unwrap_or_default(),
+                    placeholder:"Choose an action or press Esc to cancel".into(),items:choices});
+                return true;
+            }
+        }
         if proxy != "MainThreadQuickOpen" {
             return false;
         }
@@ -152,23 +223,34 @@ impl Session {
                     view_type: text(2),
                     owner: owner(arg(0)),
                 });
+                self.emit(Event::WebviewMeta { panel_id: text(1), field: "options".into(), value: arg(3)["webviewOptions"].clone() });
             }
             ("MainThreadWebviewViews", "$registerWebviewViewProvider") => {
                 self.views.providers.insert(text(1), owner(arg(0)));
                 self.emit(Event::WebviewProviderRegistered { view_id: text(1) });
             }
-            ("MainThreadWebviewViews", "$unregisterWebviewViewProvider") => {
-                self.views.providers.remove(&text(0));
-            }
-            ("MainThreadWebviewPanels", "$disposeWebview") => {
-                self.emit(Event::WebviewDisposed { panel_id: text(0) })
-            }
             ("MainThreadWebviewPanels", "$reveal") | ("MainThreadWebviewViews", "$show") => {
-                self.emit(Event::WebviewReveal { panel_id: text(0) })
+                if self.views.titles.contains_key(&text(0)) {
+                    self.emit(Event::WebviewReveal { panel_id: text(0) });
+                }
             }
             ("MainThreadWebviewPanels", "$setTitle")
             | ("MainThreadWebviewViews", "$setWebviewViewTitle") => {
-                self.views.titles.insert(text(0), text(1));
+                if let Some(title) = self.views.titles.get_mut(&text(0)) {
+                    *title = text(1);
+                    self.emit(Event::WebviewMeta {panel_id:text(0),field:"title".into(),value:arg(1).clone()});
+                }
+            }
+            ("MainThreadWebviewViews", "$setWebviewViewDescription" | "$setWebviewViewBadge") => {
+                if self.views.titles.contains_key(&text(0)) {
+                    let field=if method=="$setWebviewViewBadge" {"badge"} else {"description"};
+                    self.emit(Event::WebviewMeta {panel_id:text(0),field:field.into(),value:arg(1).clone()});
+                }
+            }
+            ("MainThreadWebviews", "$setOptions") => {
+                if self.views.titles.contains_key(&text(0)) {
+                    self.emit(Event::WebviewMeta { panel_id: text(0), field: "options".into(), value: arg(1).clone() });
+                }
             }
             ("MainThreadWebviews", "$setHtml") => {
                 let title = self.views.titles.get(&text(0))?.clone();
@@ -199,28 +281,80 @@ impl Session {
                 tooltip: arg(5)
                     .as_str()
                     .or(arg(5)["value"].as_str())
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| arg(12)["label"].as_str())
                     .unwrap_or_default()
                     .into(),
                 command: string(&arg(7)["id"]),
+                args: arg(7)["arguments"].as_array().cloned().unwrap_or_default(),
+                owner: text(2),
+                priority: arg(11).as_f64().unwrap_or_default() as i64,
+                left: arg(10) == true,
+                color: arg(8).as_str().or_else(|| arg(8)["id"].as_str()).unwrap_or_default().into(),
+                background: string(&arg(9)["id"]),
             }),
             ("MainThreadStatusBar", "$disposeEntry") => self.emit(Event::StatusBar {
                 id: text(0),
                 text: String::new(),
                 tooltip: String::new(),
-                command: String::new(),
+                command: String::new(), args: Vec::new(), owner: String::new(), priority: 0,
+                left: false, color: String::new(), background: String::new(),
             }),
             _ => return None,
         }
         Some(Reply::Empty)
     }
 
+    fn dispose_view(&mut self, id: &str) -> Result<bool> {
+        if self.views.titles.remove(id).is_none() { return Ok(false); }
+        if let Some(req) = self.views.resolving.iter().find_map(|(req, panel)| (panel == id).then_some(*req)) {
+            self.views.resolving.remove(&req);
+            self.send(rpc::encode(&Message::Cancel { req }))?;
+        }
+        if self.views.instances.remove(id).is_some() {
+            self.request("ExtHostWebviewViews", "$disposeWebviewView", vec![json!(id)])?;
+        } else {
+            self.request("ExtHostWebviewPanels", "$onDidDisposeWebviewPanel", vec![json!(id)])?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn view_teardown(&mut self, proxy: &str, method: &str, args: &[Value]) -> Result<bool> {
+        let key = args.first().and_then(Value::as_str).unwrap_or_default();
+        match (proxy, method) {
+            ("MainThreadWebviewViews", "$unregisterWebviewViewProvider") => {
+                self.views.providers.remove(key);
+                self.views.awaiting.retain(|_, (kind, _)| kind.as_str() != key);
+                let ids: Vec<_> = self.views.instances.iter()
+                    .filter_map(|(id, kind)| (kind == key).then(|| id.clone())).collect();
+                for id in ids {
+                    if self.dispose_view(&id)? {
+                        self.emit(Event::WebviewDisposed { panel_id: id });
+                    }
+                }
+                self.emit(Event::WebviewProviderRemoved { view_id: key.to_owned() });
+            }
+            ("MainThreadWebviewPanels", "$disposeWebview") => {
+                if !self.views.instances.contains_key(key) && self.dispose_view(key)? {
+                    self.emit(Event::WebviewDisposed { panel_id: key.to_owned() });
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     pub(super) fn view_resolved(&mut self, req: u32, failed: bool) {
-        let Some(id) = self.views.resolving.remove(&req) else { return };
         if failed {
-            if let Some(title) = self.views.titles.get(&id) {
-                self.emit(Event::WebviewHtml { panel_id: id, title: title.clone(), html: String::from(
-                    "<main style='padding:24px;font:14px system-ui'>The extension could not open this view. See Extensions in Output, then close and reopen this tab.</main>"
-                ) });
+            if let Some((view_id,_))=self.views.awaiting.remove(&req) {
+                self.emit(Event::WebviewFailed {view_id,panel_id:None,message:"Extension activation failed.".into()});
+                return;
+            }
+        }
+        let Some(id)=self.views.resolving.remove(&req) else {return};
+        if failed {
+            if let Some(view_id)=self.views.instances.get(&id).cloned() {
+                self.emit(Event::WebviewFailed {view_id,panel_id:Some(id),message:"The extension could not initialize this view.".into()});
             }
         }
     }
@@ -230,10 +364,7 @@ impl Session {
             return Ok(());
         };
         let Some(owner) = self.views.providers.get(&view_type).cloned() else {
-            self.emit(Event::Log {
-                level: "error".into(),
-                message: format!("No provider for {view_type}"),
-            });
+            self.emit(Event::WebviewFailed {view_id:view_type,panel_id:None,message:"The extension did not register this view.".into()});
             return Ok(());
         };
         if let Some((id, _)) = self.views.instances.iter().find(|(_, v)| **v == view_type) {
@@ -285,24 +416,7 @@ impl Session {
                     self.request("ExtHostWebviewPanels", "$onDidChangeWebviewPanelViewStates", vec![states])?;
                 }
             }
-            Some("close_webview") => {
-                if self.views.titles.remove(&id).is_none() {
-                    return Ok(());
-                }
-                if self.views.instances.remove(&id).is_some() {
-                    self.request(
-                        "ExtHostWebviewViews",
-                        "$disposeWebviewView",
-                        vec![json!(id)],
-                    )?;
-                } else {
-                    self.request(
-                        "ExtHostWebviewPanels",
-                        "$onDidDisposeWebviewPanel",
-                        vec![json!(id)],
-                    )?;
-                }
-            }
+            Some("close_webview") => { self.dispose_view(&id)?; }
             Some("webview_message") if self.views.titles.contains_key(&id) => {
                 self.request(
                     "ExtHostWebviews",
@@ -318,6 +432,11 @@ impl Session {
                 let Ok(req) = string(&msg["request_id"]).parse() else {
                     return Ok(());
                 };
+                if let Some(required) = self.views.participant_prompts.remove(&req) {
+                    let choice = msg["selected_index"].as_u64();
+                    let value = Reply::Json(participant_answer(required, choice));
+                    return self.send(rpc::encode(&Message::ReplyOk { req, value }));
+                }
                 let Some(multi) = self.views.prompts.remove(&req) else {
                     return Ok(());
                 };

@@ -315,7 +315,7 @@ impl NakrothRootWindow {
         } else {
             self.project_path.clone()
         };
-        let prompt = format!("{}\n\n{prompt}", agent_skills::todos::instructions(Path::new(&self.project_path)));
+        let prompt = format!("{}\n\n{prompt}", agent_skills::todos::instructions_for_cli(Path::new(&self.project_path)));
         let final_prompt = if let Some(cu) = computer_use::build_agent_computer_use_prompt_prefix() {
             format!("{cu}{prompt}")
         } else {
@@ -338,6 +338,14 @@ impl NakrothRootWindow {
             }
         }
 
+        if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
+            // Live output excludes blank lines. Separate retries without losing previous output.
+            if t.output_lines.last().is_some_and(|line| !line.is_empty()) {
+                t.output_lines.push(String::new());
+            }
+            t.last_output_preview.clear();
+            t.radar = RadarStatus::Unchecked;
+        }
         if let Some(bin_path) = crate::persistent_agent::resolve_cli_path_cached(bin) {
             if let Some(t) = self.fleet.tasks.iter_mut().find(|t| t.id == task_id) {
                 t.phase = TaskPhase::Working;
@@ -345,13 +353,17 @@ impl NakrothRootWindow {
                 t.error_message = None;
                 t.unread_done = false;
             }
+            let worker_model = active_model.as_deref().filter(|_| {
+                acp_client::sync::agent_key_for_provider(&self.current_thread().provider) == bin
+            });
             self.fleet_worker_runner.spawn_cli_worker_with_env(
                 task_id,
                 bin_path,
                 cwd_str,
                 final_prompt,
-                active_model.as_deref(),
+                worker_model,
                 &extra_env,
+                &self.settings.disabled_mcp_servers,
             );
         } else if let Some(conn) = self.settings.saved_connections.first().cloned() {
             let api_key = self
@@ -714,14 +726,13 @@ Rebase or merge `{integration_branch}` into this task branch cleanly, resolve al
         let (cols, rows) = self.compute_terminal_grid_size();
         let profile = self.terminal_shell_profile.clone();
         let cwd_str = wt_path.to_string_lossy().into_owned();
-        match crate::pty_terminal::InteractivePtySession::spawn_with_todo_root(
+        match crate::pty_terminal::InteractivePtySession::spawn_with_scrollback(
             &profile,
             &cwd_str,
             cols,
             rows,
             None,
             self.settings.terminal_scrollback,
-            &self.project_path,
         ) {
             Ok(sess) => {
                 self.terminal_lines

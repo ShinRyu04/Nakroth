@@ -46,6 +46,8 @@ impl OutputFlow {
 #[derive(Default)]
 pub(super) struct ShellState {
     pub(super) integration: ShellIntegration,
+    pub(super) node_output: Option<String>,
+    node_problem: Option<vsix_ext::tasks_runner::MatchedProblem>,
     marks: VecDeque<(usize, Command)>,
     start_row: usize,
     history: VecDeque<String>,
@@ -71,10 +73,34 @@ impl ShellState {
 }
 
 impl InteractivePtySession {
+    pub(crate) fn begin_node_output(&mut self) {
+        self.shell.node_output = Some(String::new());
+        self.shell.node_problem = None;
+    }
+
+    pub(crate) fn take_node_problem(&mut self) -> Option<vsix_ext::tasks_runner::MatchedProblem> {
+        self.shell.node_problem.take()
+    }
+
     pub(super) fn feed_shell_output(&mut self, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
+        let sequences = self.shell.integration.scan(&text);
+        if let Some(output) = &mut self.shell.node_output {
+            let end = sequences.iter().find(|seq| {
+                let mut parts = seq.payload.split(';');
+                matches!((parts.next(), parts.next()), (Some("633" | "133"), Some("D")))
+            });
+            let text = end.map_or(text.as_ref(), |seq| &text[..seq.start]);
+            crate::ide_runtime::append_node_output(output, &super::strip_ansi_codes(text));
+            if text.contains('\n') && output.contains("Error") {
+                if let Some((complete, _)) = output.rsplit_once('\n') {
+                    self.shell.node_problem = vsix_ext::tasks_runner::node_problem(complete);
+                    if self.shell.node_problem.is_some() { self.shell.node_output = None; }
+                }
+            }
+        }
         let mut offset = 0;
-        for seq in self.shell.integration.scan(&text) {
+        for seq in sequences {
             if text.len() == bytes.len() {
                 self.parser.process(&bytes[offset..seq.end]);
                 offset = seq.end;
@@ -99,6 +125,7 @@ impl InteractivePtySession {
                         self.shell.marks.push_back((self.shell.start_row, cmd));
                     }
                     ShellEvent::CommandFinished(cmd) => {
+                        self.shell.node_output = None;
                         let line = &cmd.command_line;
                         if cmd.is_trusted && !line.is_empty() && line.len() <= 512 && !line.chars().any(char::is_control) {
                             self.shell.history.retain(|s| s != line);

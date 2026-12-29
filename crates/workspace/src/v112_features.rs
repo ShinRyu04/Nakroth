@@ -28,7 +28,7 @@ impl Default for WebPreviewSplitState {
     fn default() -> Self {
         Self {
             open: false,
-            url: "http://127.0.0.1:5173".to_string(),
+            url: String::new(),
             dom_picker_active: false,
             picked_selector: None,
             status_line: "Idle · Click Reload to fetch live DOM snapshot".to_string(),
@@ -180,16 +180,36 @@ fn installed_windows_font_families() -> &'static Vec<String> {
     })
 }
 
-/// Resolves a configured monospace font to an **exact registered OS font family name** so DirectWrite
-/// NEVER silently falls back to proportional `Segoe UI` (which breaks terminal/TUI column alignment).
-pub fn resolved_mono_font(configured: &str) -> String {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        return default_os_mono_font().to_string();
-    }
+pub(super) fn resolved_ui_font(configured: &str) -> String {
     #[cfg(target_os = "windows")]
+    { windows_ui_font(configured, installed_windows_font_families()).to_string() }
+    #[cfg(not(target_os = "windows"))]
+    { configured.trim().to_string() }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_ui_font<'a>(configured: &str, families: &'a [String]) -> &'a str {
+    [configured.trim(), "Segoe UI", "Arial"].into_iter()
+        .find_map(|name| families.iter().find(|f| f.eq_ignore_ascii_case(name)))
+        .map_or("Segoe UI", String::as_str)
+}
+
+/// Resolves the requested monospace family or an installed alternative on Windows.
+pub fn resolved_mono_font(configured: &str) -> String {
+    #[cfg(target_os = "windows")]
+    { windows_mono_font(configured, installed_windows_font_families()) }
+    #[cfg(not(target_os = "windows"))]
     {
-        let families = installed_windows_font_families();
+        let trimmed = configured.trim();
+        if trimmed.is_empty() { default_os_mono_font().to_string() } else { trimmed.to_string() }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_mono_font(configured: &str, families: &[String]) -> String {
+    let trimmed = configured.trim();
+    let trimmed = if trimmed.is_empty() { "Consolas" } else { trimmed };
+    {
         let find_exact = |name: &str| -> Option<String> {
             families
                 .iter()
@@ -236,17 +256,14 @@ pub fn resolved_mono_font(configured: &str) -> String {
                 return exact;
             }
         }
-        // Guaranteed real installed Windows monospace fallback chain (NEVER proportional Segoe UI!)
-        for fb in ["Cascadia Mono", "Cascadia Code", "Consolas", "Courier New"] {
+        for fb in ["Cascadia Mono", "Cascadia Code", "Consolas", "Courier New", "JetBrains Mono",
+                   "JetBrainsMono NFM", "JetBrainsMono NF", "CaskaydiaCove NFM", "CaskaydiaCove NF",
+                   "Fira Code", "FiraCode NFM", "MesloLGS NF", "Source Code Pro"] {
             if let Some(exact) = find_exact(fb) {
                 return exact;
             }
         }
-        return "Consolas".to_string();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        trimmed.to_string()
+        "Consolas".to_string()
     }
 }
 
@@ -308,10 +325,9 @@ pub fn mono_font_char_ratio(resolved_font: &str) -> f32 {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn default_os_mono_font() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Consolas"
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
         "Menlo"
     } else {
         "DejaVu Sans Mono"
@@ -508,19 +524,19 @@ impl NakrothRootWindow {
 
     /// Dispatch the oldest queued prompt for the visible originating thread when idle.
     pub fn maybe_dispatch_queued_prompt(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.mascot_agent_running || self.prompt_queue.is_empty() || !self.pending_permissions.is_empty() {
+        if self.current_run().mascot_agent_running || self.current_run().prompt_queue.is_empty() || !self.current_run().pending_permissions.is_empty() {
             return false;
         }
         let in_chat = self.is_chat_pool_active();
         let thread_id = self.current_thread().id.clone();
-        let Some(idx) = self.prompt_queue.iter().position(|p| p.automatic && p.in_chat == in_chat && p.thread_id == thread_id && p.project_path == self.project_path) else {
+        let Some(idx) = self.current_run().prompt_queue.iter().position(|p| p.automatic && p.in_chat == in_chat && p.thread_id == thread_id && p.project_path == self.project_path) else {
             return false;
         };
         self.dispatch_queued_prompt(idx, cx)
     }
 
     fn dispatch_queued_prompt(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
-        let Some(next) = self.prompt_queue.get(idx).cloned() else {
+        let Some(next) = self.current_run().prompt_queue.get(idx).cloned() else {
             return false;
         };
         if next.in_chat != self.is_chat_pool_active() || next.thread_id != self.current_thread().id || next.project_path != self.project_path {
@@ -538,7 +554,7 @@ impl NakrothRootWindow {
         self.current_thread_mut().draft_input = previous_draft;
         self.current_thread_mut().attachments = previous_attachments;
         if sent {
-            self.prompt_queue.remove(idx);
+            self.current_run_mut().prompt_queue.remove(idx);
         } else {
             self.settings_status_toast = "Queued prompt not sent; it remains in the queue".into();
         }
@@ -547,14 +563,14 @@ impl NakrothRootWindow {
 
     /// Mid-turn steering: interrupts the current AI turn and runs a prompt from this thread.
     pub fn steer_queued_prompt_now(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(chosen) = self.prompt_queue.get(idx) else {
+        let Some(chosen) = self.current_run().prompt_queue.get(idx) else {
             return;
         };
         if chosen.in_chat != self.is_chat_pool_active() || chosen.thread_id != self.current_thread().id || chosen.project_path != self.project_path {
             self.settings_status_toast = "Select the queued prompt's original thread to run it".into();
             return;
         }
-        if self.mascot_agent_running { self.stop_active_ai_turn(); }
+        if self.current_run().mascot_agent_running { self.stop_active_ai_turn(); }
         self.dispatch_queued_prompt(idx, cx);
     }
 
@@ -610,7 +626,7 @@ pub fn render_embedded_web_preview_pane(
             div()
                 .text_size(px(12.0))
                 .text_color(t.text_muted)
-                .child(i18n::tr("Select an HTML file and click Web Preview to start the Live Server. The rendered site opens in your browser; its HTML source appears here.")),
+                .child(i18n::tr("Open an HTML file for Web Preview. Use ↗ to open the page in your browser.")),
         );
     } else {
         for (i, line) in st.html_preview_lines.iter().enumerate() {
@@ -653,7 +669,7 @@ pub fn render_embedded_web_preview_pane(
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font(&ws.settings.editor_font_family))
                             .text_size(px(11.0))
                             .text_color(if picker_on { palette.primary } else { t.text_secondary })
                             .child(trimmed),
@@ -692,7 +708,7 @@ pub fn render_embedded_web_preview_pane(
                         .bg(t.bg_editor)
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::resolved_mono_font(&ws.settings.editor_font_family))
                         .text_size(px(10.5))
                         .text_color(t.text_secondary)
                         .child(st.url.clone()),
@@ -745,8 +761,8 @@ pub fn render_embedded_web_preview_pane(
                         .text_color(t.text_secondary)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |_this, _ev, _win, cx| {
-                                cx.open_url(&open_url);
+                            cx.listener(move |this, _ev, _win, _cx| {
+                                this.open_external_url(&open_url);
                             }),
                         )
                         .child("↗"),
@@ -785,6 +801,20 @@ pub fn render_embedded_web_preview_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nk13_font_fallback_uses_registered_names() {
+        let families = ["Cascadia Mono".to_string(), "Segoe UI".to_string(), "Inter".to_string()];
+        for missing in ["", "  ", "Missing Font"] {
+            assert_eq!(windows_ui_font(missing, &families), "Segoe UI");
+            assert_eq!(windows_mono_font(missing, &families), "Cascadia Mono");
+        }
+        assert_eq!(windows_ui_font("  inter ", &families), "Inter");
+        assert_eq!(windows_ui_font("System UI", &families), "Segoe UI");
+        assert_eq!(windows_mono_font("  cascadia mono ", &families), "Cascadia Mono");
+        assert_eq!(windows_mono_font("JetBrains Mono", &["JetBrainsMono NFM".into()]), "JetBrainsMono NFM");
+        assert_eq!(windows_mono_font("Missing", &["JetBrains Mono".into()]), "JetBrains Mono");
+    }
 
     #[test]
     fn large_file_guard_and_image_drop_detection_work() {

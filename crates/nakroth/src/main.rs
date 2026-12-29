@@ -112,6 +112,8 @@ fn main() -> Result<()> {
         return agent_skills::mcp::run_mcp_stdio_loop();
     }
 
+    #[cfg(windows)]
+    workspace::configure_windowed_webviews();
     let _log_guard = init_logging()?;
     let crash_log_path = paths::logs_dir().join("crash-latest.log");
     std::panic::set_hook(Box::new(move |info| {

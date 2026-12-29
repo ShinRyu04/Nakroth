@@ -254,27 +254,8 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
                         if this.web_preview_split.open {
                             this.web_preview_split.open = false;
                         } else {
-                            let root = std::path::PathBuf::from(&this.project_path);
-                            let html_path = this.active_open_path().and_then(|p| {
-                                let ext = p.extension()?.to_str()?;
-                                if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
-                                    p.strip_prefix(&root).ok().map(|rel| rel.to_string_lossy().into_owned())
-                                } else { None }
-                            });
-                            let started_server = html_path.is_some() && this.live_server.is_none();
-                            if started_server {
-                                this.toggle_live_server();
-                            }
-                            if started_server && this.live_server.is_none() {
-                                cx.notify();
-                                return;
-                            }
-                            let url = this.live_server.as_ref()
-                                .map(|srv| srv.url_for(html_path.as_deref()))
-                                .unwrap_or_else(|| this.web_preview_split.url.clone());
-                            this.toggle_embedded_web_preview(Some(url.clone()), cx);
-                            if this.live_server.is_some() && !started_server {
-                                this.open_external_url(&url);
+                            if let Some(url) = this.live_preview_url(false) {
+                                this.toggle_embedded_web_preview(Some(url), cx);
                             }
                         }
                         cx.notify();
@@ -513,12 +494,9 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
     );
     tab_strip = tab_strip.child(tab_list).child(tab_actions);
 
-    let Some(active_idx) = ws.active_tab_idx else {
+    let Some(displayed_idx) = crate::displayed_editor_tab_idx(ws.active_tab_idx, ws.primary_tab_idx, ws.split_tab_idx) else {
         return render_empty_welcome(ws, cx);
     };
-    let displayed_idx = if ws.split_tab_idx.is_some() {
-        ws.primary_tab_idx.unwrap_or(active_idx)
-    } else { active_idx };
     let Some(tab) = ws.open_tabs.get(displayed_idx) else {
         return render_empty_welcome(ws, cx);
     };
@@ -593,7 +571,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
         OpenDocumentKind::FluxDoc(doc) => {
             crate::settings_and_viewers::render_fluxdoc_viewer(ws, doc)
         }
-        OpenDocumentKind::Notebook(nb) => {
+        OpenDocumentKind::Notebook(nb, _) => {
             crate::settings_and_viewers::render_notebook_viewer(ws, nb, cx)
         }
         OpenDocumentKind::DiffReview(sess) => {
@@ -612,6 +590,7 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
             url,
             html_preview,
             edge_launched,
+            ..
         } => render_extension_webview_viewer(
             ws,
             panel_id,
@@ -980,6 +959,11 @@ std::thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+pub(super) fn release_document_preview_cache() {
+    MD_PREVIEW_CACHE.with(|cache| { cache.borrow_mut().take(); });
+    JSON_PREVIEW_CACHE.with(|cache| { cache.borrow_mut().take(); });
+}
+
 fn get_cached_markdown_doc(
     path: &std::path::Path,
     ed: &editor_view::EditorViewState,
@@ -1268,7 +1252,15 @@ fn render_code_document_preview(
                 .border_color(t.border_hairline)
                 .justify_center()
                 .items_center()
-                .child(img(path.to_path_buf()).max_w(px(540.0)).max_h(px(420.0))),
+                .child(
+                    img(path.to_path_buf())
+                        .max_w(px(540.0))
+                        .max_h(px(420.0))
+                        .with_fallback(|| {
+                            div().child(i18n::tr("Unable to display this SVG. Check the markup and image dimensions in Source."))
+                                .into_any_element()
+                        }),
+                ),
         );
     } else if let Some(json_lines) = json_lines_opt {
         let total_pages = (json_lines.len() + JSON_LINES_PER_PAGE - 1).max(1) / JSON_LINES_PER_PAGE;
@@ -1859,6 +1851,8 @@ fn render_code_document_preview(
 
 fn styled_code_segment(
     line: &str, range: std::ops::Range<usize>, colors: &[(std::ops::Range<usize>, Rgba)], tab: usize,
+    marks: &[crate::editor_decorations::Mark<'_>],
+    labels: &[(std::ops::Range<usize>, gpui::HighlightStyle)],
 ) -> (gpui::StyledText, usize) {
     use editor_view::wrap::display_width;
     let segment = &line[range.clone()];
@@ -1895,8 +1889,281 @@ fn styled_code_segment(
             previous = b;
         }
     }
+    if !marks.is_empty() {
+        let overlays = marks.iter().map(|m| (&m.span, m.highlight))
+            .chain(labels.iter().map(|(r, style)| (r, *style))).filter_map(|(span, style)| {
+            let a = span.start.max(range.start);
+            let b = span.end.min(range.end);
+            (a < b).then(|| (index(a)..index(b), style))
+        }).collect::<Vec<_>>();
+        runs = gpui::combine_highlights(runs, overlays.iter().cloned()).map(|(span, mut style)| {
+            if let Some(color) = overlays.iter().rev().find_map(|(r, mark)| mark.color.filter(|_| r.contains(&span.start))) {
+                style.color = Some(color);
+            }
+            (span, style)
+        }).collect();
+    }
     if expanded.is_empty() { expanded.push(' '); }
     (gpui::StyledText::new(expanded).with_highlights(runs),cells)
+}
+
+const MINIMAP_COLS: usize = 76;
+const MINIMAP_MAX_HEIGHT: usize = 1536;
+
+type SyntaxRuns = Vec<(std::ops::Range<usize>, Rgba)>;
+
+#[derive(PartialEq)]
+struct MinimapKey {
+    decoration_generation: u64,
+    buffer: editor_core::BufferId,
+    version: u64,
+    cols: usize,
+    tab: usize,
+    height: usize,
+    language: LanguageId,
+    ext: String,
+    palette: [Rgba; 15],
+}
+
+pub(super) struct MinimapCache {
+    key: MinimapKey,
+    image: std::sync::Arc<gpui::RenderImage>,
+}
+
+fn minimap_height(pane: f32, total: usize) -> f32 {
+    pane.min(total as f32 * 3.).max(1.)
+}
+
+fn minimap_thumb(top: usize, visible: usize, total: usize, height: f32) -> (f32, f32) {
+    let scale = height / total.max(1) as f32;
+    let h = (visible.min(total.saturating_sub(top)) as f32 * scale).max(8.).min(height);
+    ((top as f32 * scale).min(height - h), h)
+}
+
+fn minimap_raster(
+    buffer: &editor_core::TextBuffer, layout: &editor_view::wrap::Layout, height: usize,
+    foreground: Rgba, highlight: impl Fn(&str) -> SyntaxRuns,
+) -> image::RgbaImage {
+    let mut image = image::RgbaImage::new(MINIMAP_COLS as u32, height as u32);
+    let samples = layout.total.min(height);
+    let mut sample = 0;
+    let visual_at = |i: usize| minimap_row(i as f32, samples as f32, layout.total);
+    while sample < samples {
+        let row = layout.source_row(visual_at(sample));
+        let start = layout.top(row);
+        let end = layout.top(row + 1);
+        let source = buffer.rope.line(row);
+        // Bound the work for minified lines. Only sample a prefix when wrapping is off.
+        let limit = if layout.cols == 0 { MINIMAP_COLS * 4 } else { 2048 };
+        let mut text = match layout.projection(row) {
+            Some(line) => line.text.chars().take(limit).collect(),
+            None => source.slice(..source.len_chars().min(limit)).to_string(),
+        };
+        if text.ends_with('\n') { text.pop(); }
+        let mut colors = highlight(&text);
+        let line = layout.segments(&text);
+        while sample < samples && visual_at(sample) < end {
+            let part = visual_at(sample) - start;
+            let range = match line.wrap_ranges().get(part) {
+                Some(range) => range.clone(),
+                None => {
+                    // Sample deep continuations of exceptionally long lines without allocating the full line.
+                    let offset = source.len_chars() * part / (end - start);
+                    text = source.slice(offset..(offset + MINIMAP_COLS).min(source.len_chars())).to_string();
+                    colors = highlight(&text);
+                    0..text.len()
+                }
+            };
+            let y = sample * height / samples;
+            sample += 1;
+            let pitch = sample * height / samples - y;
+            let baseline = y + usize::from(pitch >= 3);
+            let mut token = colors.partition_point(|(span, _)| span.end <= range.start);
+            for (byte, glyph, cells) in editor_view::wrap::grapheme_cells(&text[range.clone()], layout.tab) {
+                if cells.start >= MINIMAP_COLS { break; }
+                if glyph.trim().is_empty() { continue; }
+                let at = range.start + byte;
+                while token < colors.len() && colors[token].0.end <= at { token += 1; }
+                let color = colors.get(token).filter(|(r, _)| r.contains(&at)).map_or(foreground, |(_, c)| *c);
+                let [r, g, b, a] = u32::from(color).to_be_bytes();
+                let ch = glyph.as_bytes()[0];
+                let tall = ch.is_ascii_uppercase() || ch.is_ascii_digit() || matches!(ch, b'b'|b'd'|b'f'|b'h'|b'k'|b'l'|b't'|b'('|b')'|b'{'|b'}');
+                let ink = if tall { 0.92 } else if ch.is_ascii_punctuation() { 0.54 } else { 0.76 };
+                for x in cells.take_while(|&x| x < MINIMAP_COLS) {
+                    image.put_pixel(x as u32, baseline as u32, image::Rgba([r,g,b,(a as f32 * ink) as u8]));
+                    if pitch >= 3 && (tall || matches!(ch, b'g'|b'j'|b'p'|b'q'|b'y')) {
+                        let extra = if tall { y } else { baseline + 1 };
+                        image.put_pixel(x as u32, extra as u32, image::Rgba([r,g,b,a / 2]));
+                    }
+                }
+            }
+        }
+    }
+    image
+}
+
+fn minimap_row(y: f32, height: f32, total: usize) -> usize {
+    let fraction = (y / (height - 1.).max(1.)).clamp(0., 1.);
+    (fraction * total.saturating_sub(1) as f32).round() as usize
+}
+
+fn minimap_scroll(row: usize, grab: usize, total: usize, visible: usize, beyond: bool) -> usize {
+    row.saturating_sub(grab).min(editor_view::ViewportMetrics::last_top_row(total, visible, beyond))
+}
+
+impl NakrothRootWindow {
+    pub fn minimap_cache_bytes(&self) -> usize {
+        self.minimap_cache.iter().filter_map(|slot| {
+            slot.borrow().as_ref().map(|map| map.key.height * MINIMAP_COLS * 4)
+        }).sum()
+    }
+
+    pub(super) fn release_minimap(&mut self, pane: usize) {
+        if let Some(old) = self.minimap_cache[pane].get_mut().take() {
+            self.retired_previews.push(old.image);
+        }
+    }
+
+    fn code_colors(&self, text: &str, lang: LanguageId, ext: &str) -> SyntaxRuns {
+        let syntax = &self.theme.syntax;
+        let spans = highlight_line(text, lang);
+        if spans.is_empty() {
+            self.vsix_runtime.highlight_line(ext, text).into_iter()
+                .map(|(range, kind)| (range, vsix_token_color(kind, syntax))).collect()
+        } else {
+            spans.into_iter().map(|s| (s.byte_range, s.capture.color(syntax))).collect()
+        }
+    }
+
+    pub(super) fn scroll_minimap(&mut self, tab: usize, right: bool, y: f32, grab: Option<(f32, usize)>) {
+        let Some(bounds) = self.editor_bounds[right as usize].get() else { return };
+        let Some(crate::OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = self.open_tabs.get(tab) else { return };
+        let total = self.editor_layout(ed, right).0.total;
+        let visible = self.pane_rows(right);
+        let line_h = self.editor_line_height_px();
+        let height = minimap_height(bounds.size.height.into(), total);
+        let y = y - f32::from(bounds.origin.y);
+        let anchor = ed.scroll_anchor();
+        let viewport = if right && self.primary_tab_idx == self.split_tab_idx { &mut self.split_viewport }
+            else if let OpenDocumentKind::Code(ed) = &mut self.open_tabs[tab].kind { &mut ed.viewport }
+            else { return };
+        let beyond = self.settings.scroll_beyond_last_line;
+        let top = minimap_scroll((viewport.scroll_offset_y / line_h).floor() as usize, 0, total, visible, beyond);
+        let (thumb, size) = minimap_thumb(top, visible, total, height);
+        let (origin, first) = grab.unwrap_or_else(|| {
+            let row = if (thumb..thumb + size).contains(&y) { top } else { minimap_row(y, height, total) };
+            (y.clamp(0., height), minimap_scroll(row, 0, total, visible, beyond))
+        });
+        self.minimap_drag = Some((tab, right, (origin, first)));
+        let delta = ((y - origin) * total as f32 / height).round() as isize;
+        let row = if y < 0. { 0 } else if y >= height { total } else { first.saturating_add_signed(delta) };
+        let target = minimap_scroll(row, 0, total, visible, beyond);
+        viewport.scroll_manually(target as f32 * line_h, anchor);
+    }
+}
+
+fn place_context_caret(selections: &mut Vec<editor_core::Selection>, byte: usize) {
+    if !selections.iter().any(|s| s.range().contains(&byte)) {
+        selections.clear();
+        selections.push(editor_core::Selection::caret(byte));
+    }
+}
+
+#[cfg(test)]
+mod editor_pointer_tests {
+    use super::*;
+    use editor_core::Selection;
+    use editor_view::EditorViewState;
+
+    #[test]
+    fn nk18_minimap_preserves_token_colors_indent_and_empty_rows() {
+        let ed = EditorViewState::from_text(1, "\tfn a()\n   \n\n\u{754c} x");
+        let layout = ed.layout_for(0, 4);
+        let syntax = theme_core::SyntaxTheme::default();
+        let image = minimap_raster(&ed.buffer, &layout, 12, gpui::rgb(0xffffff), |text| {
+            highlight_line(text, LanguageId::Rust).into_iter()
+                .map(|span| (span.byte_range, span.capture.color(&syntax))).collect()
+        });
+        let alpha = |x, y| image.get_pixel(x, y).0[3];
+        assert_eq!(alpha(3, 1), 0);
+        assert_eq!(&image.get_pixel(4, 1).0[..3], &u32::from(syntax.keyword).to_be_bytes()[..3]);
+        assert_eq!(alpha(6, 1), 0);
+        assert!(alpha(7, 1) > 0);
+        assert!((3..9).all(|y| (0..image.width()).all(|x| alpha(x, y) == 0)));
+        assert!(alpha(1, 10) > 0 && alpha(2, 10) == 0 && alpha(3, 10) > 0);
+    }
+
+    #[test]
+    fn nk18_minimap_samples_wrapped_rows_and_document_endpoints() {
+        let ed = EditorViewState::from_text(1, "abcd efgh\n\n\n  z");
+        let layout = ed.layout_for(5, 4);
+        assert_eq!(layout.total, 5);
+        let paint = |h| minimap_raster(&ed.buffer, &layout, h, gpui::rgb(0xffffff), |_| Vec::new());
+        let image = paint(5);
+        assert!(image.get_pixel(0, 1)[3] > 0);
+        assert_eq!(image.get_pixel(0, 2)[3], 0);
+        let compressed = paint(2);
+        assert!(compressed.get_pixel(0, 0)[3] > 0);
+        assert_eq!(compressed.get_pixel(0, 1)[3], 0);
+        assert!(compressed.get_pixel(2, 1)[3] > 0);
+        assert_eq!(minimap_height(800., 5), 15.);
+        assert_eq!(minimap_height(800., 500_000), 800.);
+        assert_eq!(minimap_thumb(499_999, 36, 500_000, 800.), (792., 8.));
+    }
+
+    #[test]
+    fn nk08_minimap_maps_full_track_and_clamps_drag() {
+        for total in [1, 3, 60, 61, 119, 2000, 500_000] {
+            let last = total - 1;
+            assert_eq!(minimap_row(-12., 501., total), 0);
+            assert_eq!(minimap_row(500., 501., total), last);
+            assert_eq!(minimap_row(550., 501., total), last);
+            assert_eq!(minimap_row(250., 501., total), total / 2);
+        }
+        assert_eq!(minimap_row(0., 0., 0), 0);
+        assert_eq!(minimap_scroll(118, 0, 119, 10, false), 109);
+        assert_eq!(minimap_scroll(118, 0, 119, 10, true), 118);
+        assert_eq!(minimap_scroll(60, 4, 119, 10, false), 56);
+        assert_eq!(minimap_scroll(2, 4, 119, 10, false), 0);
+        assert_eq!(minimap_scroll(2, 0, 3, 10, false), 0);
+    }
+
+    #[test]
+    fn nk08_minimap_retains_wrapped_scroll_until_caret_moves() {
+        let text = format!("title\n\n{}\nend", "\tlet x = '\u{754c}'; ".repeat(80));
+        let mut ed = EditorViewState::from_text(1, &text);
+        let layout = ed.layout_for(16, 4);
+        let row = minimap_row(50., 101., layout.total);
+        assert_eq!(layout.source_row(row), 2);
+        assert!(row > layout.top(2));
+        let mut split = ed.viewport.clone();
+        let target = minimap_scroll(row, 0, layout.total, 8, false);
+        split.scroll_manually(target as f32 * 20., ed.scroll_anchor());
+        assert_eq!(split.scroll_offset_y, row as f32 * 20.);
+        assert_eq!(split.manual_scroll_at, Some((ed.buffer.version, 0)));
+        assert_ne!(ed.viewport.manual_scroll_at, Some(ed.scroll_anchor()));
+        assert_eq!(ed.viewport.scroll_offset_y, 0.);
+        ed.selections = vec![Selection::caret(1)];
+        assert_ne!(split.manual_scroll_at, Some(ed.scroll_anchor()));
+        ed.selections = vec![Selection::caret(0)];
+        ed.buffer.version += 1;
+        assert_ne!(split.manual_scroll_at, Some(ed.scroll_anchor()));
+    }
+
+    #[test]
+    fn nk09_context_click_preserves_selected_bytes_and_moves_outside() {
+        for text in ["abc", "\tname", "\u{754c}\u{1f642}", "first\n\nlast"] {
+            let end = 1 + text.len();
+            let selection = Selection { anchor: end, head: 1, goal_column: None };
+            let mut selections = vec![Selection::caret(0), selection];
+            place_context_caret(&mut selections, 1 + text.chars().next().unwrap().len_utf8());
+            assert_eq!(selections, [Selection::caret(0), selection]);
+            place_context_caret(&mut selections, end);
+            assert_eq!(selections, [Selection::caret(end)]);
+            place_context_caret(&mut selections, 0);
+            assert_eq!(selections, [Selection::caret(0)]);
+        }
+    }
 }
 
 fn render_code_editor(
@@ -1912,8 +2179,8 @@ fn render_code_editor(
     let t = &ws.theme;
     let palette = ws.project_palette();
     let lang = LanguageId::from_path(path);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
     let is_large_file = ed.buffer.len_bytes() >= crate::v112_features::LARGE_FILE_GUARD_BYTES;
-    let total_lines = ed.buffer.len_lines().max(1);
     let active_pt = ed.active_point();
     let sel = ed
         .selections
@@ -1940,10 +2207,15 @@ fn render_code_editor(
     let font_sz = ws.settings.editor_font_size;
     let line_h = ws.editor_line_height_px();
     let editor_font = crate::resolved_mono_font(&ws.settings.editor_font_family);
-    let cursor_style = ws.settings.editor_cursor_style.as_str();
+    let cursor_style = match ed.extension_cursor_style {
+        Some(1 | 4) => "line", Some(2 | 5) => "block", Some(3 | 6) => "underline",
+        _ => ws.settings.editor_cursor_style.as_str(),
+    };
+    let line_numbers = ed.show_line_numbers(ws.settings.line_numbers);
     let visible_rows = ws.pane_rows(right_pane);
     let (layout,editor_width) = ws.editor_layout(ed,right_pane);
     let char_w = ws.editor_cell_width();
+    let projected_width = layout.projected_width;
     let wrap_enabled = layout.cols > 0;
     let scroll_x = if wrap_enabled {0.} else {viewport.scroll_offset_x};
     let total_visual_lines = layout.total;
@@ -1969,38 +2241,6 @@ fn render_code_editor(
         .child(gpui::canvas(|_,_,_| (), move |bounds,(),window,_| {
             if bounds_slot.replace(Some(bounds)).is_none_or(|old| old.size != bounds.size) { window.refresh(); }
         }).absolute().inset_0())
-        .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
-            let line_h = this.editor_line_height_px();
-            let dy = ev.delta.pixel_delta(px(line_h)).y;
-            let delta_f: f32 = dy.into();
-            let dx: f32 = ev.delta.pixel_delta(px(line_h)).x.into();
-            let horizontal = if ev.modifiers.shift && dx.abs() < 0.5 { delta_f } else { dx };
-            if let Some(crate::OpenTab {
-                kind: crate::OpenDocumentKind::Code(ed_mut),
-                ..
-            }) = this.open_tabs.get_mut(tab_idx)
-            {
-                let total = if wrap_enabled { total_visual_lines } else { ed_mut.buffer.len_lines() };
-                let longest = if !wrap_enabled { ed_mut.longest_with_tabs(tab_size) } else { 0 };
-                let viewport = if split_same_tab { &mut this.split_viewport }
-                    else { &mut ed_mut.viewport };
-                viewport.line_height_px = line_h;
-                viewport.viewport_height_px = visible_rows as f32 * line_h;
-                let max_y = viewport.max_vertical_scroll_with_beyond(total, this.settings.scroll_beyond_last_line);
-                if !ev.modifiers.shift || dx.abs() >= 0.5 {
-                    viewport.scroll_offset_y =
-                        (viewport.scroll_offset_y - delta_f).clamp(0.0, max_y);
-                }
-                if !this.settings.word_wrap && horizontal.abs() >= 0.5 {
-                    let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
-                        longest, char_w, editor_width,
-                    );
-                    viewport.scroll_offset_x =
-                        (viewport.scroll_offset_x - horizontal).clamp(0.0, max_x);
-                }
-                cx.notify();
-            }
-        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, _win, cx| {
@@ -2013,8 +2253,11 @@ fn render_code_editor(
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|this, ev: &gpui::MouseDownEvent, _win, cx| {
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
                 cx.stop_propagation();
+                this.focus_editor_pane(tab_idx, right_pane);
+                this.editor_mouse_selecting = false;
+                this.input_all_selected = false;
                 this.input_target = InputTarget::Editor;
                 let mx: f32 = ev.position.x.into();
                 let my: f32 = ev.position.y.into();
@@ -2110,6 +2353,9 @@ fn render_code_editor(
     }
 
     let bp_file_str = path.to_string_lossy().to_string();
+    let decorations = ws.node_ext_host.iter().flat_map(|host| {
+        host.decorations.visible(&bp_file_str, first_row..end_row)
+    }).collect::<Vec<_>>();
     let secondary_carets: Vec<(usize, usize)> = ed
         .selections
         .iter()
@@ -2124,11 +2370,6 @@ fn render_code_editor(
         let is_active = row == active_pt.row;
         let is_selected_row = has_selection && row >= sel_start_row && row <= sel_end_row;
         let text = ed.buffer.line_text(row);
-        let spans = if is_large_file {
-            Vec::new()
-        } else {
-            highlight_line(&text, lang)
-        };
 
         // Inline 3-Way Git Merge Conflict Action Strip above `<<<<<<<` markers
         if layout.top(row) >= visual_row_start && text.trim_start().starts_with("<<<<<<<") {
@@ -2169,21 +2410,22 @@ fn render_code_editor(
             );
         }
 
-        let colors: Vec<_> = if spans.is_empty() && !is_large_file {
-            let ext = path.extension().and_then(|e|e.to_str()).unwrap_or_default();
-            ws.vsix_runtime.highlight_line(ext,&text).into_iter().map(|(r,k)| (r,vsix_token_color(k,&t.syntax))).collect()
-        } else {
-            spans.into_iter().map(|s| (s.byte_range,s.capture.color(&t.syntax))).collect()
-        };
-        let line = layout.segments(&text);
-        let start = layout.top(row);
+        let mut colors = if is_large_file { Vec::new() } else { ws.code_colors(&text, lang, ext) };
+        let mut marks = crate::editor_decorations::line_marks(&decorations, row, &text, t);
+        let projected = layout.projection(row);
+        let display_byte = |byte| projected.map_or(byte, |p| p.display_byte(byte));
+        let labels = projected.map(|p| crate::editor_decorations::project_marks(p, &mut marks, &mut colors)).unwrap_or_default();
         let selected = if row == sel_start_row {sel_start_pt.column} else {0}
             ..if row == sel_end_row {sel_end_pt.column} else {text.len()};
+        let selected = projected.map_or(selected.clone(), |p| p.display_range(selected));
+        let text = projected.map_or(text.as_str(), |p| p.text.as_str());
+        let line = layout.segments(text);
+        let start = layout.top(row);
         for (visual_line, range) in line.wrap_ranges().iter().enumerate()
             .take(visual_end.saturating_sub(start)).skip(visual_row_start.saturating_sub(start)) {
             let visual = start + visual_line;
             let segment = &text[range.clone()];
-            let (styled, width) = styled_code_segment(&text, range.clone(), &colors, tab_size);
+            let (styled, width) = styled_code_segment(text, range.clone(), &colors, tab_size, &marks, &labels);
             let mut code_row = div().relative().flex_shrink_0().h(px(line_h)).whitespace_nowrap()
                 .w(px((width as f32 * char_w + 24.0).max(editor_width+scroll_x)))
                 .left(px(-scroll_x)).text_size(px(font_sz)).line_height(px(line_h)).text_color(t.text_primary)
@@ -2202,6 +2444,7 @@ fn render_code_editor(
                 let local = byte.clamp(range.start,range.end)-range.start;
                 10. + editor_view::wrap::display_width(&segment[..editor_view::wrap::floor_char_boundary(segment,local)],tab_size) as f32 * char_w
             };
+            code_row = crate::editor_decorations::paint(code_row, &marks, range, text.len(), &x_at, &ws.extension_ui.effects, &ws.vsix_runtime, line_h);
             if is_selected_row {
                 let from = selected.start.max(range.start);
                 let to = selected.end.min(range.end);
@@ -2213,9 +2456,11 @@ fn render_code_editor(
                 }
             }
             code_row = code_row.child(div().absolute().top_0().left(px(10.)).whitespace_nowrap().child(styled));
+
             if focused_editor {
                 for &(_, byte) in secondary_carets.iter().filter(|(r,_)| *r == row)
                     .chain(std::iter::once(&(active_pt.row, active_pt.column)).filter(|(r,_)| *r==row)) {
+                    let byte = display_byte(byte);
                     if line.visual_position(byte).0 != visual_line { continue; }
                     let (w,h,y) = match cursor_style {
                         "block" => (char_w,line_h-4.,2.),
@@ -2225,11 +2470,11 @@ fn render_code_editor(
                     code_row = code_row.child(div().absolute().left(px(x_at(byte))).top(px(y)).w(px(w)).h(px(h))
                         .bg(Rgba{a:if cursor_style=="block" {0.55} else {1.},..palette.primary}));
                 }
-                if is_active && !has_selection && visual==active_visual_row && active_pt.column==range.end {
+                if is_active && !has_selection && visual==active_visual_row && display_byte(active_pt.column)==range.end {
                     if let Some(ghost)=ws.editor_ghost_text.as_deref().filter(|s| !s.is_empty()) {
                         let count = ghost.lines().count().saturating_sub(1);
                         let hint = if count > 0 {format!("+{count}L · Tab")} else {"Tab".into()};
-                        code_row = code_row.child(h_flex().absolute().left(px(x_at(active_pt.column)+2.)).top_0()
+                        code_row = code_row.child(h_flex().absolute().left(px(x_at(display_byte(active_pt.column))+2.)).top_0()
                             .gap(px(6.)).text_color(t.text_muted).child(ghost.lines().next().unwrap_or_default().to_owned())
                             .child(div().text_size(px(10.)).bg(t.bg_elevated).child(hint)));
                     }
@@ -2270,6 +2515,13 @@ fn render_code_editor(
                         cx.notify();
                     }),
                 )
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, _cx| {
+                    let column = this.editor_hit(tab_idx, right_pane, visual, ev.position.x.into());
+                    if let Some(crate::OpenTab { kind: OpenDocumentKind::Code(ed), .. }) = this.open_tabs.get_mut(tab_idx) {
+                        let byte = ed.buffer.point_to_byte(editor_core::Point { row, column });
+                        place_context_caret(&mut ed.selections, byte);
+                    }
+                }))
                 .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _win, cx| {
                     if this.editor_mouse_selecting {
                         let mx: f32 = ev.position.x.into();
@@ -2288,9 +2540,9 @@ fn render_code_editor(
                             Rgba { a: 0.0, ..t.bg_editor }
                         }),
                 );
-            if ws.settings.line_numbers && visual_line > 0 {
+            if line_numbers && visual_line > 0 {
                 row_el = row_el.child(div().w(px(54.0)).flex_shrink_0());
-            } else if ws.settings.line_numbers {
+            } else if line_numbers {
                 let line_1based = row + 1;
                 let has_bp = ws
                     .debug_breakpoints
@@ -2315,6 +2567,7 @@ fn render_code_editor(
                                 cx.notify();
                             }),
                         )
+                        .when(!has_bp, |el|el.children(marks.iter().filter_map(|m|m.gutter.and_then(|key|ws.extension_ui.effects.image(key, &ws.vsix_runtime, 14.))).take(1)))
                         .child(
                             div()
                                 .size(px(8.0))
@@ -2329,7 +2582,11 @@ fn render_code_editor(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(if is_active { t.text_primary } else { t.text_muted })
-                                .child(format!("{line_1based}")),
+                                .child(match ed.extension_line_numbers {
+                                    Some(2) if !is_active => row.abs_diff(active_pt.row).to_string(),
+                                    Some(3) if !is_active && line_1based % 10 != 0 => String::new(),
+                                    _ => line_1based.to_string(),
+                                }),
                         ),
                 );
             }
@@ -2340,13 +2597,17 @@ fn render_code_editor(
     }
 
     // VS Code-style Floating Caret-Anchored IntelliSense, SVG Icon Preview, Hover, Signature Help & Quick Fix
+    if let Some(ruler) = ws.node_ext_host.as_ref().and_then(|host|
+        crate::editor_decorations::overview_ruler(&host.decorations, &bp_file_str, t, ed.buffer.len_lines())) {
+        lines_col = lines_col.child(ruler);
+    }
     let has_editor_overlay = !ws.lsp_popup_completions.is_empty()
         || ws.lsp_hover_tooltip.is_some()
         || ws.editor_signature_help.is_some()
         || !ws.editor_code_actions.is_empty();
     if has_editor_overlay {
         let caret_y = (active_visual_row.saturating_sub(visual_row_start) + 1) as f32 * line_h + 4.0;
-        let caret_x = ((if ws.settings.line_numbers {66.0} else {12.0}) + active_visual_col as f32 * char_w - scroll_x)
+        let caret_x = ((if line_numbers {66.0} else {12.0}) + active_visual_col as f32 * char_w - scroll_x)
             .clamp(0., (editor_width-160.).max(0.));
         let flip_up = active_visual_row.saturating_sub(visual_row_start) + 10 > visible_rows && caret_y > 240.0;
 
@@ -2774,43 +3035,87 @@ fn render_code_editor(
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
+        .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _win, cx| {
+            let line_h = this.editor_line_height_px();
+            let dy = ev.delta.pixel_delta(px(line_h)).y;
+            let delta_f: f32 = dy.into();
+            let dx: f32 = ev.delta.pixel_delta(px(line_h)).x.into();
+            let horizontal = if ev.modifiers.shift && dx.abs() < 0.5 { delta_f } else { dx };
+            if let Some(crate::OpenTab {
+                kind: crate::OpenDocumentKind::Code(ed_mut),
+                ..
+            }) = this.open_tabs.get_mut(tab_idx)
+            {
+                let total = if wrap_enabled { total_visual_lines } else { ed_mut.buffer.len_lines() };
+                let longest = if !wrap_enabled { ed_mut.longest_with_tabs(tab_size).max(projected_width) } else { 0 };
+                let anchor = ed_mut.scroll_anchor();
+                let viewport = if split_same_tab { &mut this.split_viewport }
+                    else { &mut ed_mut.viewport };
+                viewport.line_height_px = line_h;
+                viewport.viewport_height_px = visible_rows as f32 * line_h;
+                let max_y = viewport.max_vertical_scroll_with_beyond(total, this.settings.scroll_beyond_last_line);
+                if delta_f != 0.0 && (!ev.modifiers.shift || dx.abs() >= 0.5) {
+                    viewport.scroll_manually((viewport.scroll_offset_y - delta_f).clamp(0.0, max_y), anchor);
+                }
+                if !this.settings.word_wrap && horizontal.abs() >= 0.5 {
+                    let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
+                        longest, char_w, editor_width,
+                    );
+                    viewport.scroll_offset_x =
+                        (viewport.scroll_offset_x - horizontal).clamp(0.0, max_x);
+                }
+                cx.notify();
+            }
+        }))
         .child(lines_col);
 
-    // Optional GPU Minimap column (84px) with scroll jump controls (paused automatically on Large Files >5 MB)
     if ws.settings.minimap_enabled && !is_large_file {
-        let mut mm = v_flex()
-            .w(px(84.0))
-            .h_full()
-            .bg(t.bg_panel)
-            .border_l_1()
-            .border_color(t.border_hairline)
-            .p(px(4.0))
-            .gap(px(2.0));
-        let step = (total_lines / 60).max(1);
-        for row in (0..total_lines).step_by(step).take(60) {
-            let line_len = ed.buffer.line_text(row).trim().len().min(70) as f32;
-            let is_vis = row >= first_row && row < end_row;
-            mm = mm.child(
-                div()
-                    .w(px((line_len * 0.9).max(4.0)))
-                    .h(px(3.0))
-                    .rounded(px(1.0))
-                    .bg(if is_vis {
-                        palette.primary
-                    } else {
-                        t.border_subtle
-                    })
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            this.focus_editor_pane(tab_idx,right_pane);
-                            this.scroll_editor_to_row(row);
-                            cx.notify();
-                        }),
-                    ),
-            );
+        let pane = right_pane as usize;
+        let height = ws.editor_bounds[pane].get().map_or(visible_rows as f32 * line_h, |b| b.size.height.into());
+        let height = (minimap_height(height, layout.total).ceil() as usize).min(MINIMAP_MAX_HEIGHT);
+        let s = &t.syntax;
+        let key = MinimapKey {
+            decoration_generation: if projected_width > 0 { ws.extension_ui.effects.generation } else { 0 },
+            buffer: ed.buffer.id, version: ed.buffer.version, cols: layout.cols, tab: layout.tab,
+            height, language: lang, ext: ext.to_owned(),
+            palette: [t.text_primary, s.keyword, s.function, s.type_name, s.string, s.number, s.variable,
+                s.property, s.operator, s.macro_name, s.comment, s.punctuation, s.tag, s.attribute, s.lifetime],
+        };
+        let mut cache = ws.minimap_cache[pane].borrow_mut();
+        let mut retired = None;
+        if cache.as_ref().is_none_or(|cached| cached.key != key) {
+            let pixels = minimap_raster(&ed.buffer, &layout, height, t.text_primary, |text| ws.code_colors(text, lang, ext));
+            let image = agent_panel::rgba_to_render_image(pixels);
+            retired = cache.replace(MinimapCache { key, image }).map(|old| old.image);
         }
+        let image = cache.as_ref().unwrap().image.clone();
+        let tint = palette.primary;
+        let mm = div()
+            .w(px(84.0)).flex_shrink_0().h_full().overflow_hidden()
+            .bg(t.bg_editor).border_l_1().border_color(t.border_hairline)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                this.focus_editor_pane(tab_idx, right_pane);
+                this.input_target = InputTarget::Editor;
+                this.editor_mouse_selecting = false;
+                this.active_context_menu = None;
+                this.scroll_minimap(tab_idx, right_pane, ev.position.y.into(), None);
+                cx.notify();
+            }))
+            .child(gpui::canvas(|_, _, _| (), move |bounds, (), window, _| {
+                if let Some(old) = retired { let _ = window.drop_image(old); }
+                let height = minimap_height(bounds.size.height.into(), total_visual_lines);
+                let content = gpui::Bounds::new(bounds.origin + gpui::point(px(3.), px(0.)),
+                    gpui::size(px(MINIMAP_COLS as f32), px(height)));
+                let _ = window.paint_image(content, Default::default(), image, 0, false);
+                let (top, h) = minimap_thumb(visual_row_start, visible_rows, total_visual_lines, height);
+                let origin = bounds.origin + gpui::point(px(0.), px(top));
+                let overlay = gpui::Bounds::new(origin, gpui::size(bounds.size.width, px(h)));
+                window.paint_quad(gpui::fill(overlay, Rgba { a: 0.17, ..tint }));
+                let edge = gpui::Bounds::new(origin, gpui::size(px(2.), px(h)));
+                window.paint_quad(gpui::fill(edge, Rgba { a: 0.80, ..tint }));
+            }).size_full());
         body = body.child(mm);
     }
 
@@ -2821,7 +3126,7 @@ fn render_code_editor(
         .h(px(14.0)).w_full().flex_shrink_0()
         .bg(t.bg_panel).border_t_1().border_color(t.border_hairline);
     let max_x = editor_view::ViewportMetrics::max_horizontal_scroll(
-        ed.longest_with_tabs(tab_size), char_w, editor_width);
+        ed.longest_with_tabs(tab_size).max(projected_width), char_w, editor_width);
     let thumb_position = if max_x > 0.0 {
         (viewport.scroll_offset_x / max_x * 19.0).round() as usize
     } else { 0 };
@@ -3229,6 +3534,7 @@ pub fn render_extension_detail_viewer(
         .installed_ext_infos
         .iter()
         .any(|ins| ins.id.eq_ignore_ascii_case(&item.id));
+    let bundled=ws.installed_ext_infos.iter().any(|e|e.id.eq_ignore_ascii_case(&item.id) && vsix_ext::is_builtin(&e.install_dir));
     let is_busy = ws.ext_installing_id.as_deref() == Some(item.id.as_str());
     let offline_unavailable = item.version == "latest" && item.vsix_url.is_none();
     let item_install = item.clone();
@@ -3363,6 +3669,7 @@ pub fn render_extension_detail_viewer(
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _ev, _win, cx| {
+                                                        if bundled {return;}
                                                         if is_installed {
                                                             this.uninstall_extension_id(&id_uninst);
                                                         } else if offline_unavailable {
@@ -3376,7 +3683,9 @@ pub fn render_extension_detail_viewer(
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child(if is_busy {
+                                                .child(i18n::tr(if bundled {
+                                                    "Built-in"
+                                                } else if is_busy {
                                                     "Installing…"
                                                 } else if is_installed {
                                                     "Uninstall"
@@ -3384,7 +3693,7 @@ pub fn render_extension_detail_viewer(
                                                     "Retry online"
                                                 } else {
                                                     "Install"
-                                                }),
+                                                })),
                                         )
                                         .child(
                                             div()
@@ -3507,7 +3816,7 @@ pub fn render_extension_detail_viewer(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _win, cx| {
-                                if let Ok(raw) = std::fs::read_to_string(&path_c) {
+                                if let Ok(raw) = crate::extension_ui::read_extension_theme(&path_c) {
                                     if let Ok(mut parsed) = theme_core::parse_external_theme_jsonc(&raw) {
                                         if parsed.name.trim().is_empty() {
                                             parsed.name = lbl_c.clone();
@@ -3892,7 +4201,7 @@ pub fn render_extension_detail_viewer(
 
             if let Some(frames) = live_frames {
                 has_blocks = true;
-                let frame = frames[anim_tick % frames.len()].clone();
+                let frame = frames[agent_panel::idle::preview_index(frames,anim_tick)].clone();
                 let click_path = img_path.clone();
                 let click_url = raw_url.clone();
                 media_blocks = media_blocks.child(
@@ -4585,7 +4894,7 @@ fn render_git_graph_viewer(
                 .child(div().w(px(132.0)).flex_shrink_0().overflow_hidden()
                     .text_size(px(10.5)).text_color(t.text_secondary)
                     .child(c.author.clone()))
-                .child(div().w(px(72.0)).flex_shrink_0().font_family("JetBrains Mono")
+                .child(div().w(px(72.0)).flex_shrink_0().font_family(crate::resolved_mono_font("JetBrains Mono"))
                     .text_size(px(10.5)).text_color(t.text_muted)
                     .child(c.short_sha.clone())),
         );
@@ -4611,7 +4920,7 @@ fn render_git_graph_viewer(
                             cx.notify();
                         })).child("Open full diff")))
                 .child(h_flex().w_full().p(px(12.0)).gap(px(12.0)).items_start()
-                    .child(div().flex_1().min_w_0().font_family("JetBrains Mono")
+                    .child(div().flex_1().min_w_0().font_family(crate::resolved_mono_font("JetBrains Mono"))
                         .text_size(px(10.5)).text_color(t.text_secondary).child(summary))
                     .child(div().w(px(300.0)).flex_shrink_0().border_l_1()
                         .border_color(t.border_hairline).pl(px(12.0)).child(files))));
@@ -4803,10 +5112,12 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
     let t = &ws.theme;
     let palette = ws.project_palette();
     let active_tab = ws.docks.active_bottom_tab;
+    let extension_tabs = ws.extension_panel_tabs(cx);
 
     let tab_btn = |kind: BottomPanelTab, label: String, cx: &mut Context<NakrothRootWindow>| {
         let is_active = active_tab == kind;
         h_flex()
+            .flex_shrink_0()
             .px(px(10.0))
             .h(px(26.0))
             .rounded(px(5.0))
@@ -4846,6 +5157,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
         .border_color(t.border_hairline)
         .child(
             h_flex()
+                .id("bottom-panel-tabs").min_w_0().overflow_x_scroll()
                 .gap(px(4.0))
                 .items_center()
                 .child(tab_btn(
@@ -4857,6 +5169,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     },
                     cx,
                 ))
+                .children(extension_tabs)
                 .child(tab_btn(BottomPanelTab::Output, i18n::t("panel.output"), cx))
                 .child(tab_btn(
                     BottomPanelTab::DebugConsole,
@@ -5135,6 +5448,7 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
         );
 
     let body = match active_tab {
+        BottomPanelTab::Extension => ws.render_extension_bottom(cx).unwrap_or_else(||div().p(px(10.)).child("No active extension view")),
         BottomPanelTab::Terminal => {
             let focused = ws.input_target == InputTarget::TerminalInput;
             let split_active = ws.terminal_split_open;
@@ -6720,21 +7034,30 @@ pub fn render_extension_webview_viewer(
     let _ = (title, edge_launched);
     let panel_id = panel_id.to_owned();
     let url = url.to_owned();
-    let content = div().flex_1().size_full().min_w_0().min_h_0().overflow_hidden().bg(t.bg_editor);
+    let content = div().flex().flex_col().flex_1().size_full().min_w_0().min_h_0().overflow_hidden().bg(t.bg_editor);
     #[cfg(windows)]
     if let Some(panel) = ws.embedded_panels.get(&panel_id) {
         if ws.embedded_panel_obscured() { return content; }
-        if html_preview.is_empty() {
+        if let Some(message) = panel.error.borrow().as_ref() {
+            let id = panel_id.clone();
+            return content.p(px(18.0)).flex().flex_col().items_start().gap(px(12.)).text_color(t.text_primary)
+                .child(format!("{title} · {message}"))
+                .child(div().px(px(12.)).py(px(6.)).rounded(px(4.)).cursor_pointer().bg(t.bg_elevated)
+                    .child(i18n::tr("Retry"))
+                    .on_mouse_down(MouseButton::Left,cx.listener(move|ws,_,_,cx|{
+                        cx.stop_propagation();ws.retry_extension_view(&id);cx.notify();
+                    })));
+        }
+        if html_preview.trim().is_empty() {
             panel.hide();
             return content.p(px(16.0)).text_color(t.text_secondary).child(format!("Waiting for {title} to provide its view…"));
         }
-        if let Some(message) = panel.error.borrow().as_ref() {
-            return content.p(px(14.0)).text_color(t.text_secondary).child(format!("WebView2: {message}"));
-        }
+        let content = content.relative().when(!panel.is_ready(), |v|v.child(div().absolute().top(px(12.)).left(px(16.))
+            .text_color(t.text_secondary).child(format!("Loading {title}…"))));
         let panel = std::rc::Rc::clone(panel);
         return content.child(gpui::canvas(|_, _, _| (), move |bounds, (), window, _cx| {
             panel.place(window, bounds, &url);
-        }).size_full());
+        }).absolute().inset_0().size_full());
     }
     let id = panel_id.clone();
     content.p(px(16.0)).text_color(t.text_primary).child(

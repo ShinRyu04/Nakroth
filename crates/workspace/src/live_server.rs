@@ -13,6 +13,21 @@ use std::time::Duration;
 
 const LIVE_RELOAD_SNIPPET: &str = r#"<script>(function(){let v=null;setInterval(async()=>{try{const r=await fetch('/__nakroth_reload_ver',{cache:'no-store'});const t=await r.text();if(v!==null&&t!==v)location.reload();v=t;}catch(_){}},700);})();</script>"#;
 
+pub(super) fn preview_page(root: &Path, active: Option<&Path>) -> Option<String> {
+    let active = active.and_then(|p| p.strip_prefix(root).ok());
+    if let Some(path) = active.filter(|p| super::external_open::is_html(p)) {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    let sibling = active.and_then(Path::parent).unwrap_or(Path::new(""));
+    for dir in [sibling, Path::new("")] {
+        for name in ["index.html", "index.htm"] {
+            let page = dir.join(name);
+            if root.join(&page).is_file() { return Some(page.to_string_lossy().into_owned()); }
+        }
+    }
+    None
+}
+
 pub struct NativeLiveServer {
     pub port: u16,
     pub root: PathBuf,
@@ -32,13 +47,17 @@ impl NativeLiveServer {
             }
         }
         let (port, listener) = bound.ok_or_else(|| anyhow::anyhow!("No free port in 5500..5540"))?;
+        Self::from_listener(root, port, listener)
+    }
+
+    fn from_listener(root: PathBuf, port: u16, listener: TcpListener) -> anyhow::Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
         let reload_ver = Arc::new(AtomicU64::new(1));
         let run_bg = Arc::clone(&running);
         let ver_bg = Arc::clone(&reload_ver);
         let root_bg = root.clone();
 
-        thread::spawn(move || {
+        thread::Builder::new().name("nakroth-live".into()).spawn(move || {
             while run_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -89,7 +108,7 @@ impl NativeLiveServer {
                     Err(_) => break,
                 }
             }
-        });
+        })?;
 
         Ok(Self {
             port,
@@ -103,7 +122,8 @@ impl NativeLiveServer {
         match rel_path {
             Some(r) if !r.trim().is_empty() => {
                 let clean = r.trim_start_matches('/').replace('\\', "/");
-                format!("http://127.0.0.1:{}/{clean}", self.port)
+                let encoded = clean.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F");
+                format!("http://127.0.0.1:{}/{encoded}", self.port)
             }
             _ => format!("http://127.0.0.1:{}/", self.port),
         }
@@ -150,7 +170,19 @@ pub fn mime_for_path(path: &Path) -> &'static str {
 }
 
 pub fn serve_static_file(root: &Path, req_path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let decoded = req_path.trim_start_matches('/').replace("%20", " ");
+    let mut bytes = req_path.trim_start_matches('/').bytes();
+    let mut decoded = Vec::new();
+    while let Some(b) = bytes.next() {
+        decoded.push(if b == b'%' {
+            let hi = (bytes.next()? as char).to_digit(16)?;
+            let lo = (bytes.next()? as char).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else { b });
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if decoded.contains(['\\', ':', '\0']) || decoded.starts_with('/') || decoded.split('/').any(|c| c == "..") {
+        return None;
+    }
     let mut candidate = if decoded.is_empty() {
         root.join("index.html")
     } else {
@@ -181,6 +213,37 @@ pub fn serve_static_file(root: &Path, req_path: &str) -> Option<(&'static str, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_go_live_serves_html_reload_and_css_preview() {
+        let root = std::env::temp_dir().join(format!("live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let css = root.join("style.css");
+        assert_eq!(preview_page(&root, Some(&css)), None);
+        std::fs::write(root.join("index.html"), "<body>fixture</body>").unwrap();
+        assert_eq!(preview_page(&root, Some(&css)).as_deref(), Some("index.html"));
+        let path = root.join("a #1.html");
+        std::fs::write(&path, "<body>isolated</body>").unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = NativeLiveServer::from_listener(root.clone(), address.port(), listener).unwrap();
+        let url = server.url_for(preview_page(&root, Some(&path)).as_deref());
+        let request = |path: &str| {
+            let mut socket = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(socket, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let reply = request(url.strip_prefix(&format!("http://{address}")).unwrap());
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("isolated") && reply.contains("__nakroth_reload_ver"));
+        server.notify_reload();
+        assert!(request("/__nakroth_reload_ver").ends_with("\r\n\r\n2"));
+        assert!(request("/missing").starts_with("HTTP/1.1 404"));
+        server.stop();
+    }
 
     #[test]
     fn resolves_mime_types_and_injects_live_reload_into_html() {

@@ -62,7 +62,11 @@ pub fn render_companion_bar_interactive(
 ) -> Div {
     let t = &ws.theme;
     let meter = &ws.current_thread().meter;
-    let (label, label_col) = activity_label_and_color(ws.mascot_animator.state, t);
+    let run = ws.current_run();
+    let state = run.companion_state(ws.mascot_animator.state);
+    let mut companion = ws.mascot_animator.clone();
+    companion.set_state(state);
+    let (label, label_col) = activity_label_and_color(state, t);
     let ratio = meter.ratio();
     let fill_color = if ratio > 0.85 {
         t.accent_primary
@@ -75,13 +79,15 @@ pub fn render_companion_bar_interactive(
     };
     let fill_w = (64.0 * ratio).clamp(if meter.used_tokens > 0 { 4.0 } else { 0.0 }, 64.0);
     // Live 15-frame GPU canvas paint_image (exact nakroth MascotView path — ZERO white flash / flicker!)
-    let mascot_el = agent_panel::render_mascot_canvas(&ws.mascot_animator, 60.0);
-    let display_label: String = if ws.mascot_animator.skin == agent_panel::idle::MascotSkin::NakrothDimensionBreaker
-        && ws.mascot_animator.state == acp_client::AgentActivityState::ErrorWarning
+    let mascot_el = agent_panel::render_mascot_canvas(&companion, 60.0);
+    let display_label: String = if run.mascot_agent_running && state == acp_client::AgentActivityState::Idle && !run.ai_active_tool_hint.is_empty() {
+        if run.ai_active_tool_hint == "Finishing CLI..." { "Finishing…".into() } else { "Waiting…".into() }
+    } else if ws.mascot_animator.skin == agent_panel::idle::MascotSkin::NakrothDimensionBreaker
+        && state == acp_client::AgentActivityState::ErrorWarning
     {
         "💢 Rage".to_string()
     } else {
-        match ws.mascot_animator.state {
+        match state {
             acp_client::AgentActivityState::Idle => i18n::t("status.idle"),
             acp_client::AgentActivityState::Thinking => i18n::t("status.thinking"),
             acp_client::AgentActivityState::Typing => i18n::t("status.typing"),
@@ -198,7 +204,7 @@ pub fn render_companion_bar_interactive(
                     let ct = ws.current_thread();
                     let can_compact = !ct.blocks.is_empty()
                         || ct.external_session_id.is_some();
-                    let compact_queued = ws.prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == ws.current_thread().id && p.in_chat == ws.is_chat_pool_active() && p.project_path == ws.project_path);
+                    let compact_queued = ws.current_run().prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == ws.current_thread().id && p.in_chat == ws.is_chat_pool_active() && p.project_path == ws.project_path);
                     div()
                         .h(px(20.0))
                         .px(px(7.0))
@@ -234,9 +240,9 @@ pub fn render_companion_bar_interactive(
                                 if !can_compact {
                                     return;
                                 }
-                                if this.mascot_agent_running {
-                                    if !this.prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == this.current_thread().id && p.in_chat == this.is_chat_pool_active() && p.project_path == this.project_path) {
-                                        this.prompt_queue.push(crate::QueuedPrompt {
+                                if this.current_run().mascot_agent_running {
+                                    if !this.current_run().prompt_queue.iter().any(|p| p.text.trim() == "/compact" && p.thread_id == this.current_thread().id && p.in_chat == this.is_chat_pool_active() && p.project_path == this.project_path) {
+                                        this.enqueue_prompt(crate::QueuedPrompt {
                                             text: "/compact".into(),
                                             automatic: true,
                                             attachments: Vec::new(),
@@ -1983,6 +1989,11 @@ pub fn render_transcript_body(
     }
 
     let cur_thread = ws.current_thread();
+    let live_thinking = if ws.current_run().mascot_agent_running && ws.current_run().ai_active_tool_hint != "Finishing CLI..." {
+        cur_thread.blocks.iter().enumerate().rev()
+            .take_while(|(_, b)| !matches!(b, TranscriptBlock::UserBubble { .. }))
+            .find_map(|(i, b)| matches!(b, TranscriptBlock::Thinking { is_complete: false, .. }).then_some(i))
+    } else { None };
     if cur_thread.blocks.is_empty() {
         if ws.mode == WorkspaceMode::Chat {
             feed = feed.child(
@@ -2239,6 +2250,8 @@ pub fn render_transcript_body(
                     let dur = duration_ms
                         .map(|ms| format!(" for {:.1}s", (ms as f64 / 1000.0).max(0.1)))
                         .unwrap_or_default();
+                    let closed = *is_complete || live_thinking != Some(idx);
+                    let is_complete = &closed;
                     let header = if *is_complete {
                         format!("Thought{dur}")
                     } else {
@@ -2838,21 +2851,18 @@ pub fn render_transcript_body(
         }
     }
 
-    let has_live_thinking = cur_thread.blocks.iter().any(|b| {
-        matches!(b, TranscriptBlock::Thinking { is_complete: false, .. })
-    });
-    if ws.mascot_agent_running && !has_live_thinking {
+    if ws.current_run().mascot_agent_running && live_thinking.is_none() {
         let (_, anim_verb, anim_col) =
             agent_thinking_animation(&cur_thread.provider, ws.ai_thinking_tick, t);
-        let elapsed_s = ws
+        let elapsed_s = ws.current_run()
             .ai_turn_started_at
             .map(|st| st.elapsed().as_secs_f32())
             .unwrap_or(0.0);
         let prov_name = provider_short_label(&cur_thread.provider);
-        let phase_label = if ws.ai_active_tool_hint.trim().is_empty() {
+        let phase_label = if ws.current_run().ai_active_tool_hint.trim().is_empty() {
             format!("{prov_name} · {anim_verb}…")
         } else {
-            format!("{prov_name} · {}", ws.ai_active_tool_hint.trim())
+            format!("{prov_name} · {}", ws.current_run().ai_active_tool_hint.trim())
         };
         feed = feed.child(
             div()
@@ -3071,10 +3081,10 @@ pub fn render_transcript_body(
                 .child(
                     div()
                         .h(px(24.0))
-                        .px(px(if auto_follow_paused && ws.mascot_agent_running { 8.0 } else { 0.0 }))
+                        .px(px(if auto_follow_paused && ws.current_run().mascot_agent_running { 8.0 } else { 0.0 }))
                         .min_w(px(24.0))
                         .rounded(px(12.0))
-                        .bg(if auto_follow_paused && ws.mascot_agent_running {
+                        .bg(if auto_follow_paused && ws.current_run().mascot_agent_running {
                             palette.primary
                         } else {
                             t.bg_popover
@@ -3092,7 +3102,7 @@ pub fn render_transcript_body(
                         .justify_center()
                         .gap(px(4.0))
                         .text_size(px(10.5))
-                        .text_color(if auto_follow_paused && ws.mascot_agent_running {
+                        .text_color(if auto_follow_paused && ws.current_run().mascot_agent_running {
                             t.text_on_accent
                         } else {
                             t.text_secondary
@@ -3106,7 +3116,7 @@ pub fn render_transcript_body(
                                 cx.notify();
                             }),
                         )
-                        .child(if auto_follow_paused && ws.mascot_agent_running {
+                        .child(if auto_follow_paused && ws.current_run().mascot_agent_running {
                             "↓ Follow"
                         } else {
                             "↓"
@@ -3552,7 +3562,7 @@ pub fn render_composer_box(
 
     // 1:1 Nakroth Rounded Composer Card with Prompt Queue, Permission Bar & inline @ / suggestion popover cleanly above it!
     let mut wrapper = v_flex().w_full().p(px(10.0));
-    let visible_queue_count = ws.prompt_queue.iter().filter(|p| p.project_path == ws.project_path).count();
+    let visible_queue_count = ws.current_run().prompt_queue.iter().filter(|p| p.project_path == ws.project_path).count();
     if visible_queue_count > 0 {
         let mut q_box = v_flex()
             .w_full()
@@ -3586,14 +3596,15 @@ pub fn render_composer_box(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
-                                    this.prompt_queue.retain(|p| p.project_path != this.project_path);
+                                    let root = this.project_path.clone();
+                                    this.current_run_mut().prompt_queue.retain(|p| p.project_path != root);
                                     cx.notify();
                                 }),
                             )
                             .child(i18n::tr("Clear")),
                     ),
             );
-        for (qi, qtxt) in ws.prompt_queue.iter().enumerate() {
+        for (qi, qtxt) in ws.current_run().prompt_queue.iter().enumerate() {
             if qtxt.project_path != ws.project_path { continue; }
             let preview: String = format!("{} · {}", if qtxt.in_chat { "Chat" } else { "Editor" }, qtxt.text).chars().take(72).collect();
             q_box = q_box.child(
@@ -3651,8 +3662,8 @@ pub fn render_composer_box(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
-                                    if qi < this.prompt_queue.len() {
-                                        this.prompt_queue.remove(qi);
+                                    if qi < this.current_run().prompt_queue.len() {
+                                        this.current_run_mut().prompt_queue.remove(qi);
                                     }
                                     cx.notify();
                                 }),
@@ -3704,7 +3715,7 @@ pub fn render_composer_box(
                                             this.omp_repair_status = Some(msg.clone());
                                             this.ai_done_toast = Some((msg.clone(), std::time::Instant::now()));
                                             this.settings_status_toast = msg;
-                                            this.persistent_protocol_worker = None;
+                                            if !this.current_run().mascot_agent_running { this.current_run_mut().persistent_protocol_worker = None; }
                                         }
                                         Err(e) => {
                                             this.omp_repair_status = Some(e.clone());
@@ -3720,9 +3731,9 @@ pub fn render_composer_box(
             );
         }
     }
-    if let Some(perm) = ws.pending_permissions.first() {
-        let req_id_allow = perm.request_id.clone();
-        let req_id_deny = perm.request_id.clone();
+    if let Some(perm) = ws.current_run().pending_permissions.first() {
+        let req_id_allow = ws.current_run().approval_id(&perm.request_id);
+        let req_id_deny = ws.current_run().approval_id(&perm.request_id);
         let tool_detail: String = perm.tool_input.chars().take(120).collect();
         wrapper = wrapper.child(
             v_flex()
@@ -3749,13 +3760,13 @@ pub fn render_composer_box(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(t.text_muted)
-                                .child(format!("{} pending", ws.pending_permissions.len())),
+                                .child(format!("{} pending", ws.current_run().pending_permissions.len())),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
                         .text_color(t.text_secondary)
                         .child(tool_detail),
                 )
@@ -4415,7 +4426,7 @@ pub fn render_composer_box(
                 )
             })
             .child({
-                let elapsed_lbl = ws
+                let elapsed_lbl = ws.current_run()
                     .ai_turn_started_at
                     .map(|st| {
                         let s = st.elapsed().as_secs();
@@ -4428,16 +4439,16 @@ pub fn render_composer_box(
                     .unwrap_or_default();
                 let (_, anim_verb, anim_col) =
                     agent_thinking_animation(&cur_thread.provider, ws.ai_thinking_tick, t);
-                let left_hint = if ws.mascot_agent_running {
-                    if ws.ai_active_tool_hint.is_empty() {
+                let left_hint = if ws.current_run().mascot_agent_running {
+                    if ws.current_run().ai_active_tool_hint.is_empty() {
                         format!("{elapsed_lbl} {anim_verb} · esc to interrupt")
                     } else {
-                        format!("{elapsed_lbl} · {} · esc to interrupt", ws.ai_active_tool_hint)
+                        format!("{elapsed_lbl} · {} · esc to interrupt", ws.current_run().ai_active_tool_hint)
                     }
                 } else {
                     "Enter send · Shift+Enter newline · Ctrl+V img".to_string()
                 };
-                let left_status = if ws.mascot_agent_running {
+                let left_status = if ws.current_run().mascot_agent_running {
                     h_flex()
                         .flex_1()
                         .min_w_0()
@@ -4483,7 +4494,7 @@ pub fn render_composer_box(
                     .items_center()
                     .gap(px(8.0))
                     .child(left_status)
-                    .child(if ws.mascot_agent_running {
+                    .child(if ws.current_run().mascot_agent_running {
                         div()
                             .h(px(26.0))
                             .px(px(11.0))
@@ -5246,6 +5257,7 @@ pub fn render_chat_mode(
         );
         for (ti, th) in bucket_rows {
             let active = ti == active_chat_idx;
+            let working = ws.thread_running(&ws.project_path, separated, &th.id);
             let hit_count = if q.is_empty() {
                 0
             } else {
@@ -5296,7 +5308,7 @@ pub fn render_chat_mode(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_size(px(11.5))
-                                .text_color(t.text_primary)
+                                .text_color(if working { t.accent_emerald } else { t.text_primary })
                                 .child(th.title.clone()),
                         )
                         .when(hit_count > 0, |el| {
@@ -5434,12 +5446,8 @@ pub fn render_chat_mode(
         agent_panel::chat::ThreadAttentionState::Read => 3u8,
     });
     let total_ed_threads = flat_editor_threads.len();
-    let running_n = flat_editor_threads
-        .iter()
-        .filter(|(_, _, _, th)| th.attention == agent_panel::chat::ThreadAttentionState::Working)
-        .count()
-        .max(if ws.mascot_agent_running { 1 } else { 0 });
-
+    let running_n = flat_editor_threads.iter()
+            .filter(|(path, _, _, th)| ws.thread_running(path, false, &th.id)).count();
     let mut editor_drawer = v_flex()
         .w_full()
         .pt(px(8.0))
@@ -6201,9 +6209,9 @@ pub fn render_chat_mode(
                     }
                 }
             }
-            if let Some(perm) = ws.pending_permissions.first() {
-                let req_allow = perm.request_id.clone();
-                let req_deny = perm.request_id.clone();
+            if let Some(perm) = ws.current_run().pending_permissions.first() {
+                let req_allow = ws.current_run().approval_id(&perm.request_id);
+                let req_deny = ws.current_run().approval_id(&perm.request_id);
                 feed = feed.child(
                     v_flex()
                         .w_full()
@@ -7410,28 +7418,11 @@ pub fn render_composer_popup_overlay(
 /// Centered, Draggable, Zero-Dim Thread History & Synced CLI Past Conversations Palette:
 /// Shows `Threads in this project` + `Agent's past conversations` with provider filter pills,
 /// live search, drag-to-move header, and crystal-clear un-dimmed background.
-pub fn render_thread_history_modal(
-    ws: &NakrothRootWindow,
-    cx: &mut Context<NakrothRootWindow>,
-) -> Div {
-    let t = &ws.theme;
-    let palette = ws.project_palette();
+pub(super) fn history_matches(ws: &NakrothRootWindow) -> (Vec<(usize, &agent_panel::chat::AgentThread)>, Vec<&acp_client::sync::SyncedPastSession>) {
     let q = ws.thread_history_query.trim().to_ascii_lowercase();
     let cur_filter = ws.v114.thread_history_filter.clone();
-
-    let modal_w: f32 = 620.0;
-    let modal_h_est: f32 = 540.0;
-    let vw = ws.last_viewport_w.max(720.0);
-    let vh = ws.last_viewport_h.max(600.0);
-    let default_x = ((vw - modal_w) * 0.5).max(16.0);
-    let default_y = ((vh - modal_h_est) * 0.40).max(46.0);
-    let (pos_x, pos_y) = ws.v114.thread_history_pos.unwrap_or((default_x, default_y));
-    let pos_x = pos_x.clamp(12.0, (vw - modal_w - 12.0).max(12.0));
-    let pos_y = pos_y.clamp(38.0, (vh - 140.0).max(38.0));
-    let is_moved = ws.v114.thread_history_pos.is_some();
-
-    let local_matches: Vec<(usize, &agent_panel::chat::AgentThread)> = ws
-        .ai_threads
+    let pool = if ws.is_chat_pool_active() { &ws.chat_threads } else { &ws.ai_threads };
+    let local_matches: Vec<(usize, &agent_panel::chat::AgentThread)> = pool
         .iter()
         .enumerate()
         .filter(|(_, th)| {
@@ -7452,15 +7443,6 @@ pub fn render_thread_history_modal(
         })
         .collect();
 
-    // Collect distinct provider labels for quick filter pills
-    let mut prov_pills: Vec<String> = Vec::new();
-    for s in &ws.synced_past_sessions {
-        let lbl = provider_short_label(&s.provider).to_string();
-        if !prov_pills.iter().any(|p| p.eq_ignore_ascii_case(&lbl)) {
-            prov_pills.push(lbl);
-        }
-    }
-
     // Prioritize sessions matching the active provider, then include other synced CLI sessions
     let mut past_matches: Vec<&acp_client::sync::SyncedPastSession> = ws
         .synced_past_sessions
@@ -7478,14 +7460,47 @@ pub fn render_thread_history_modal(
         })
         .collect();
     past_matches.sort_by(|a, b| {
-        let a_same = a.provider == ws.active_thread.provider;
-        let b_same = b.provider == ws.active_thread.provider;
+        let a_same = a.provider == ws.current_thread().provider;
+        let b_same = b.provider == ws.current_thread().provider;
         b_same
             .cmp(&a_same)
             .then_with(|| b.is_current_project.cmp(&a.is_current_project))
             .then_with(|| b.updated_at_epoch_secs.cmp(&a.updated_at_epoch_secs))
     });
     past_matches.truncate(45);
+
+    (local_matches, past_matches)
+}
+
+pub fn render_thread_history_modal(
+    ws: &NakrothRootWindow,
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let palette = ws.project_palette();
+    let cur_filter = ws.v114.thread_history_filter.clone();
+
+    let modal_w: f32 = 620.0;
+    let modal_h_est: f32 = 540.0;
+    let vw = ws.last_viewport_w.max(720.0);
+    let vh = ws.last_viewport_h.max(600.0);
+    let default_x = ((vw - modal_w) * 0.5).max(16.0);
+    let default_y = ((vh - modal_h_est) * 0.40).max(46.0);
+    let (pos_x, pos_y) = ws.v114.thread_history_pos.unwrap_or((default_x, default_y));
+    let pos_x = pos_x.clamp(12.0, (vw - modal_w - 12.0).max(12.0));
+    let pos_y = pos_y.clamp(38.0, (vh - 140.0).max(38.0));
+    let is_moved = ws.v114.thread_history_pos.is_some();
+
+    let (local_matches, past_matches) = history_matches(ws);
+
+    // Collect distinct provider labels for quick filter pills
+    let mut prov_pills: Vec<String> = Vec::new();
+    for s in &ws.synced_past_sessions {
+        let lbl = provider_short_label(&s.provider).to_string();
+        if !prov_pills.iter().any(|p| p.eq_ignore_ascii_case(&lbl)) {
+            prov_pills.push(lbl);
+        }
+    }
 
     let total_shown = local_matches.len() + past_matches.len();
 
@@ -7593,7 +7608,7 @@ pub fn render_thread_history_modal(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _win, cx| {
                                 cx.stop_propagation();
-                                this.switch_ai_thread(ti);
+                                if this.is_chat_pool_active() { this.switch_chat_thread(ti); } else { this.switch_ai_thread(ti); }
                                 this.v114.thread_history_drag = None;
                                 this.thread_history_open = false;
                                 this.input_target = InputTarget::AiComposer;
@@ -7635,7 +7650,7 @@ pub fn render_thread_history_modal(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _win, cx| {
                                 cx.stop_propagation();
-                                this.delete_or_close_thread(ti);
+                                if this.is_chat_pool_active() { this.delete_or_close_chat_thread(ti); } else { this.delete_or_close_thread(ti); }
                                 cx.notify();
                             }),
                         )
@@ -7882,8 +7897,8 @@ pub fn render_thread_history_modal(
                                             MouseButton::Left,
                                             cx.listener(|this, _ev, _win, cx| {
                                                 cx.stop_propagation();
-                                                this.create_new_ai_thread(None);
-                                                this.v114.thread_history_drag = None;
+                                                if this.is_chat_pool_active() { this.create_new_chat_thread(None); } else { this.create_new_ai_thread(None); }
+                                this.v114.thread_history_drag = None;
                                                 this.thread_history_open = false;
                                                 this.input_target = InputTarget::AiComposer;
                                                 cx.notify();
@@ -8710,7 +8725,7 @@ pub fn render_project_details_modal(
     } else {
         "—".to_string()
     };
-    let state_lbl = if ws.mascot_agent_running && is_current {
+    let state_lbl = if ws.current_run().mascot_agent_running && is_current {
         "Workspace · Working"
     } else if !ws.git_changes.is_empty() && is_current {
         "Workspace · Modified"

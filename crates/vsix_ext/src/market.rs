@@ -132,155 +132,160 @@ fn curl_bin() -> &'static str {
 /// Scans all unpacked `.vsix` extensions in `extensions_root` and extracts their REAL
 /// `displayName`, `publisher`, `version`, `description`, and `icon` PNG/SVG path from `package.json`.
 pub fn scan_installed_extensions_detailed(extensions_root: &Path) -> Vec<InstalledExtensionInfo> {
+    scan_directories(crate::installed_extension_dirs(extensions_root))
+}
+
+pub fn scan_extension_catalog(extensions_root:&Path)->Vec<InstalledExtensionInfo> {
+    scan_directories(crate::catalog_dirs(extensions_root))
+}
+
+fn scan_directories(dirs:Vec<PathBuf>)->Vec<InstalledExtensionInfo> {
     let mut out = Vec::new();
-    for dir in crate::installed_extension_dirs(extensions_root) {
+    for dir in dirs {
         let folder_name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let pkg_path = dir.join("package.json");
-        if let Ok(raw) = fs::read_to_string(&pkg_path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let name = val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&folder_name)
-                    .to_string();
-                let publisher = val
-                    .get("publisher")
-                    .and_then(Value::as_str)
-                    .unwrap_or("local")
-                    .to_string();
-                let version = val
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("0.0.1")
-                    .to_string();
-                let display_raw = val
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&name);
-                let display_name = if display_raw.starts_with('%') && display_raw.ends_with('%') {
-                    // Resolve package.nls.json if localized placeholder like %displayName%
-                    let key = display_raw.trim_matches('%');
-                    fs::read_to_string(dir.join("package.nls.json"))
-                        .ok()
-                        .and_then(|nls| serde_json::from_str::<Value>(&nls).ok())
-                        .and_then(|v| v.get(key).and_then(Value::as_str).map(String::from))
-                        .unwrap_or_else(|| name.clone())
-                } else {
-                    display_raw.to_string()
-                };
-                let desc_raw = val
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Installed VS Code extension (.vsix)");
-                let description = if desc_raw.starts_with('%') && desc_raw.ends_with('%') {
-                    let key = desc_raw.trim_matches('%');
-                    fs::read_to_string(dir.join("package.nls.json"))
-                        .ok()
-                        .and_then(|nls| serde_json::from_str::<Value>(&nls).ok())
-                        .and_then(|v| v.get(key).and_then(Value::as_str).map(String::from))
-                        .unwrap_or_else(|| "Installed VS Code extension (.vsix)".to_string())
-                } else {
-                    desc_raw.to_string()
-                };
-                let icon_path = val
-                    .get("icon")
-                    .and_then(Value::as_str)
-                    .map(|rel| dir.join(rel.trim_start_matches("./")))
-                    .filter(|p| p.is_file());
-                let mut contributed_themes = Vec::new();
-                let mut contributed_icon_themes = Vec::new();
-                let mut contributed_languages = Vec::new();
-                let mut contributed_grammars = 0usize;
-                let mut contributed_snippets = 0usize;
-                let nls_json: Option<Value> = fs::read_to_string(dir.join("package.nls.json"))
+        if let Some(val) = crate::zed_manifest::manifest(&dir, true) {
+            let name = val
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&folder_name)
+                .to_string();
+            let publisher = val
+                .get("publisher")
+                .and_then(Value::as_str)
+                .unwrap_or("local")
+                .to_string();
+            let version = val
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("0.0.1")
+                .to_string();
+            let display_raw = val
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(&name);
+            let display_name = if display_raw.starts_with('%') && display_raw.ends_with('%') {
+                // Resolve package.nls.json if localized placeholder like %displayName%
+                let key = display_raw.trim_matches('%');
+                fs::read_to_string(dir.join("package.nls.json"))
                     .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok());
-                let resolve_nls = |raw_s: &str| -> String {
-                    if raw_s.starts_with('%') && raw_s.ends_with('%') {
-                        let k = raw_s.trim_matches('%');
-                        nls_json
-                            .as_ref()
-                            .and_then(|v| v.get(k).and_then(Value::as_str))
-                            .unwrap_or(raw_s)
-                            .to_string()
-                    } else {
-                        raw_s.to_string()
-                    }
-                };
-                if let Some(c) = val.get("contributes") {
-                    if let Some(arr) = c.get("themes").and_then(Value::as_array) {
-                        for th in arr {
-                            if let Some(rel) = th.get("path").and_then(Value::as_str) {
-                                let resolved = dir.join(rel.trim_start_matches("./"));
-                                if resolved.is_file() {
-                                    let lbl = th
-                                        .get("label")
-                                        .or_else(|| th.get("id"))
-                                        .and_then(Value::as_str)
-                                        .map(resolve_nls)
-                                        .unwrap_or_else(|| display_name.clone());
-                                    contributed_themes.push((lbl, resolved));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(arr) = c.get("iconThemes").and_then(Value::as_array) {
-                        for ith in arr {
-                            if let Some(rel) = ith.get("path").and_then(Value::as_str) {
-                                let resolved = dir.join(rel.trim_start_matches("./"));
-                                if resolved.is_file() {
-                                    let ith_id = ith
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(&name)
-                                        .to_string();
-                                    let lbl = ith
-                                        .get("label")
-                                        .or_else(|| ith.get("id"))
-                                        .and_then(Value::as_str)
-                                        .map(resolve_nls)
-                                        .unwrap_or_else(|| display_name.clone());
-                                    contributed_icon_themes.push((ith_id, lbl, resolved));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(arr) = c.get("languages").and_then(Value::as_array) {
-                        for lang in arr {
-                            if let Some(lid) = lang.get("id").and_then(Value::as_str) {
-                                contributed_languages.push(lid.to_string());
-                            }
-                        }
-                    }
-                    contributed_grammars = c
-                        .get("grammars")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    contributed_snippets = c
-                        .get("snippets")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
+                    .and_then(|nls| serde_json::from_str::<Value>(&nls).ok())
+                    .and_then(|v| v.get(key).and_then(Value::as_str).map(String::from))
+                    .unwrap_or_else(|| name.clone())
+            } else {
+                display_raw.to_string()
+            };
+            let desc_raw = val
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Installed VS Code extension (.vsix)");
+            let description = if desc_raw.starts_with('%') && desc_raw.ends_with('%') {
+                let key = desc_raw.trim_matches('%');
+                fs::read_to_string(dir.join("package.nls.json"))
+                    .ok()
+                    .and_then(|nls| serde_json::from_str::<Value>(&nls).ok())
+                    .and_then(|v| v.get(key).and_then(Value::as_str).map(String::from))
+                    .unwrap_or_else(|| "Installed VS Code extension (.vsix)".to_string())
+            } else {
+                desc_raw.to_string()
+            };
+            let icon_path = val
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(|rel| dir.join(rel.trim_start_matches("./")))
+                .filter(|p| p.is_file());
+            let mut contributed_themes = Vec::new();
+            let mut contributed_icon_themes = Vec::new();
+            let mut contributed_languages = Vec::new();
+            let mut contributed_grammars = 0usize;
+            let mut contributed_snippets = 0usize;
+            let nls_json: Option<Value> = fs::read_to_string(dir.join("package.nls.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            let resolve_nls = |raw_s: &str| -> String {
+                if raw_s.starts_with('%') && raw_s.ends_with('%') {
+                    let k = raw_s.trim_matches('%');
+                    nls_json
+                        .as_ref()
+                        .and_then(|v| v.get(k).and_then(Value::as_str))
+                        .unwrap_or(raw_s)
+                        .to_string()
+                } else {
+                    raw_s.to_string()
                 }
-                let id = format!("{publisher}.{name}").to_ascii_lowercase();
-                out.push(InstalledExtensionInfo {
-                    id,
-                    folder_name,
-                    display_name,
-                    publisher,
-                    version,
-                    description,
-                    install_dir: dir,
-                    icon_path,
-                    contributed_themes,
-                    contributed_icon_themes,
-                    contributed_languages,
-                    contributed_grammars,
-                    contributed_snippets,
-                });
-                continue;
+            };
+            if let Some(c) = val.get("contributes") {
+                if let Some(arr) = c.get("themes").and_then(Value::as_array) {
+                    for th in arr {
+                        if let Some(rel) = th.get("path").and_then(Value::as_str) {
+                            let resolved = dir.join(rel.trim_start_matches("./"));
+                            if resolved.is_file() {
+                                let lbl = th
+                                    .get("label")
+                                    .or_else(|| th.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(resolve_nls)
+                                    .unwrap_or_else(|| display_name.clone());
+                                contributed_themes.push((lbl, resolved));
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = c.get("iconThemes").and_then(Value::as_array) {
+                    for ith in arr {
+                        if let Some(rel) = ith.get("path").and_then(Value::as_str) {
+                            let resolved = dir.join(rel.trim_start_matches("./"));
+                            if resolved.is_file() {
+                                let ith_id = ith
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&name)
+                                    .to_string();
+                                let lbl = ith
+                                    .get("label")
+                                    .or_else(|| ith.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(resolve_nls)
+                                    .unwrap_or_else(|| display_name.clone());
+                                contributed_icon_themes.push((ith_id, lbl, resolved));
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = c.get("languages").and_then(Value::as_array) {
+                    for lang in arr {
+                        if let Some(lid) = lang.get("id").and_then(Value::as_str) {
+                            contributed_languages.push(lid.to_string());
+                        }
+                    }
+                }
+                contributed_grammars = c
+                    .get("grammars")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                contributed_snippets = c
+                    .get("snippets")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
             }
+            let id = format!("{publisher}.{name}").to_ascii_lowercase();
+            out.push(InstalledExtensionInfo {
+                id,
+                folder_name,
+                display_name,
+                publisher,
+                version,
+                description,
+                install_dir: dir,
+                icon_path,
+                contributed_themes,
+                contributed_icon_themes,
+                contributed_languages,
+                contributed_grammars,
+                contributed_snippets,
+            });
+            continue;
         }
         out.push(InstalledExtensionInfo {
             id: folder_name.to_ascii_lowercase(),
@@ -1234,6 +1239,161 @@ pub fn ensure_extension_icon_cached(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ExtensionUpdate {
+    pub id: String,
+    pub installed_version: String,
+    pub version: String,
+    pub automatic: bool,
+    url: String,
+}
+
+#[derive(Default)]
+pub struct UpdateCheck {
+    pub available: Vec<ExtensionUpdate>,
+    pub errors: Vec<String>,
+    pub checked: usize,
+}
+
+pub(super) fn engine_compatible(engine: &str) -> bool {
+    // Match the API version advertised by the upstream extension host.
+    let host = semver::Version::new(1, 151, 0);
+    engine.split("||").any(|range| {
+        let range = range.trim();
+        if let Ok(exact) = semver::Version::parse(range) {
+            return exact == host;
+        }
+        semver::VersionReq::parse(range).is_ok_and(|req| req.matches(&host))
+    })
+}
+
+fn compatible_update<'a>(
+    versions: &'a [Value],
+    installed: &str,
+    platform: &str,
+) -> Result<Option<&'a Value>> {
+    let current = semver::Version::parse(installed).context("invalid installed version")?;
+    let (latest, _, build) = versions.iter().filter_map(|build| {
+        let version = semver::Version::parse(build["version"].as_str()?).ok()?;
+        let target = match &build["targetPlatform"] {
+            Value::Null => "universal",
+            value => value.as_str()?,
+        };
+        if !version.pre.is_empty() || (target != platform && target != "universal") {
+            return None;
+        }
+        let props = build["properties"].as_array()?;
+        let property = |key: &str| props.iter().find(|p| p["key"] == key).map(|p| &p["value"]);
+        if property("Microsoft.VisualStudio.Code.PreRelease").is_some_and(|v| {
+            v.as_bool() != Some(false) && !v.as_str().is_some_and(|flag| flag.eq_ignore_ascii_case("false"))
+        }) {
+            return None;
+        }
+        let engine = property("Microsoft.VisualStudio.Code.Engine")?.as_str()?.trim();
+        engine_compatible(engine).then_some((version, target == platform, build))
+    }).max_by(|a, b| a.0.cmp_precedence(&b.0).then(a.1.cmp(&b.1)))
+        .context("no stable build compatible with this platform and VS Code 1.151.0")?;
+    Ok(latest.cmp_precedence(&current).is_gt().then_some(build))
+}
+
+fn query_updates(ids: &[(&InstalledExtensionInfo, bool)]) -> Result<Value> {
+    let mut criteria = vec![json!({"filterType": 8, "value": "Microsoft.VisualStudio.Code"})];
+    criteria.extend(ids.iter().map(|(ext, _)| json!({"filterType": 7, "value": ext.id})));
+    criteria.push(json!({"filterType": 12, "value": "4096"}));
+    let body = json!({
+        "filters": [{"criteria": criteria, "pageNumber": 1, "pageSize": ids.len()}],
+        // Include all versions and their properties, excluding unvalidated extensions.
+        "flags": 1 | 16 | 256
+    });
+    let mut cmd = Command::new(curl_bin());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.args([
+        "-q", "-fsS", "--compressed", "--connect-timeout", "6", "--max-time", "30",
+        "--max-filesize", "33554432", "-H", "Content-Type: application/json", "-H",
+        ACCEPT_HEADER, "--data-binary", &body.to_string(), GALLERY_URL,
+    ]).output().context("could not start curl for Marketplace update check")?;
+    if !output.status.success() {
+        bail!("Marketplace check failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    serde_json::from_slice(&output.stdout).context("invalid Marketplace update response")
+}
+
+fn find_update(data: &Value, ext: &InstalledExtensionInfo, automatic: bool) -> Result<Option<ExtensionUpdate>> {
+    let (publisher, name) = ext.id.split_once('.').context("invalid extension ID")?;
+    let entry = data.pointer("/results/0/extensions").and_then(Value::as_array)
+        .context("missing Marketplace results")?.iter().find(|entry| {
+            entry["publisher"]["publisherName"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(publisher))
+                && entry["extensionName"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(name))
+        }).context("not listed in Marketplace")?;
+    let versions = entry["versions"].as_array().context("missing Marketplace versions")?;
+    let Some(build) = compatible_update(versions, &ext.version, current_target_platform())? else {
+        return Ok(None);
+    };
+    let version = build["version"].as_str().context("missing Marketplace version")?;
+    let mut url = format!("https://marketplace.visualstudio.com/_apis/public/gallery/publishers/{publisher}/vsextensions/{name}/{version}/vspackage");
+    if let Some(target) = build["targetPlatform"].as_str() {
+        url.push_str("?targetPlatform=");
+        url.push_str(target);
+    }
+    Ok(Some(ExtensionUpdate {
+        id: ext.id.clone(), installed_version: ext.version.clone(),
+        version: version.to_owned(), automatic, url,
+    }))
+}
+
+pub(super) fn marketplace_source(dir: &Path) -> Option<bool> {
+    if !dir.symlink_metadata().ok()?.is_dir() || !dir.join("package.json").symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let marker = dir.join(".nakroth-source");
+    match marker.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == "marketplace".len() as u64 && fs::read_to_string(&marker).ok()? == "marketplace" => Some(true),
+        // Older installations lack a source marker and require an explicit manual update.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        _ => None,
+    }
+}
+
+fn update_source(ext: &InstalledExtensionInfo, automatic: bool) -> Option<bool> {
+    let (publisher, name) = ext.id.split_once('.')?;
+    if publisher.eq_ignore_ascii_case("local") || ![publisher, name].iter().all(|s| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) || !ext.folder_name.eq_ignore_ascii_case(&format!("{}-{}", ext.id, ext.version)) {
+        return None;
+    }
+    marketplace_source(&ext.install_dir).filter(|verified| *verified || !automatic)
+}
+
+pub fn check_extension_updates(installed: &[InstalledExtensionInfo], automatic: bool) -> UpdateCheck {
+    let mut report = UpdateCheck::default();
+    let eligible: Vec<_> = installed.iter().filter_map(|ext| {
+        update_source(ext, automatic).map(|verified| (ext, verified))
+    }).collect();
+    for batch in eligible.chunks(12) {
+        let data = match query_updates(batch) {
+            Ok(data) => data,
+            Err(error) => {
+                report.errors.push(format!("{error:#}"));
+                break;
+            }
+        };
+        for &(ext, verified) in batch {
+            match find_update(&data, ext, verified) {
+                Ok(update) => {
+                    report.checked += 1;
+                    report.available.extend(update);
+                }
+                Err(error) => report.errors.push(format!("{}: {error:#}", ext.id)),
+            }
+        }
+    }
+    report
+}
+
 /// Downloads a real `.vsix` package from VS Code Marketplace and unpacks it into `extensions_root`!
 pub fn download_and_install_marketplace_vsix(
     item: &MarketplaceExtensionItem,
@@ -1248,13 +1408,25 @@ pub fn download_and_install_marketplace_vsix(
             item.publisher, item.name, item.version
         )
     });
-    let tmp = std::env::temp_dir().join(format!(
-        "nakroth-dl-{}-{}-{}-{}.vsix",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
-        safe_filename(&item.id),
-        safe_filename(&item.version)
-    ));
+    download_vsix(&url, &item.id, &item.version, extensions_root, None)
+}
+
+pub fn install_extension_update(update: &ExtensionUpdate, root: &Path) -> Result<InstalledVsixExtension> {
+    download_vsix(&update.url, &update.id, &update.version, root, Some((&update.installed_version, update.automatic)))
+}
+
+fn marketplace_url(url: &str) -> bool {
+    let Some((host, _)) = url.strip_prefix("https://").and_then(|rest| rest.split_once('/')) else {
+        return false;
+    };
+    host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && (host == "marketplace.visualstudio.com" || host.ends_with(".vsassets.io") || host.ends_with(".vsmarketplace.net"))
+}
+
+fn download_vsix(url: &str, id: &str, version: &str, extensions_root: &Path, previous: Option<(&str, bool)>) -> Result<InstalledVsixExtension> {
+    anyhow::ensure!(url.starts_with("https://"), "VSIX download requires HTTPS");
+    let temp = tempfile::tempdir()?;
+    let tmp = temp.path().join("download.vsix");
     let mut cmd = Command::new(curl_bin());
     #[cfg(windows)]
     {
@@ -1263,33 +1435,108 @@ pub fn download_and_install_marketplace_vsix(
     }
     let out = cmd
         .args([
-            "-fsSL",
-            "--proto", "=https",
+            "-q", "-fsSL",
+            "--proto", "=https", "--proto-redir", "=https",
             "--compressed",
             "--max-time",
             "60",
             "-o",
             &tmp.to_string_lossy(),
-            &url,
+            "--globoff", "--", url,
         ])
         .output()
         .context("failed to invoke curl to download VSIX")?;
     if !out.status.success() || !tmp.is_file() {
-        let _ = fs::remove_file(&tmp);
         bail!(
             "Failed to download VSIX for {}: {}",
-            item.id,
+            id,
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let res = install_checked_vsix(&tmp, extensions_root, Some((&item.id, &item.version)));
-    let _ = fs::remove_file(&tmp);
-    res
+    install_checked_vsix(&tmp, extensions_root, Some((id, version, marketplace_url(url))), previous)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_choose_newest_stable_compatible_build_by_semver() {
+        let build = |version: &str, platform: &str, engine: &str, preview: bool| json!({
+            "version": version, "targetPlatform": platform,
+            "properties": [
+                {"key":"Microsoft.VisualStudio.Code.Engine", "value": engine},
+                {"key":"Microsoft.VisualStudio.Code.PreRelease", "value": preview.to_string()}
+            ]
+        });
+        let versions = vec![
+            build("5.0.0", "web", "*", false),
+            build("4.0.0", "universal", "^1.180.0", false),
+            build("3.0.0", "universal", "*", true),
+            build("2.0.0-beta", "universal", "*", false),
+            build("1.10.0", "universal", "*", false),
+            build("1.9.0", "win32-x64", "*", false),
+            build("1.10.0", "win32-x64", "^1.100.0", false),
+        ];
+        let chosen = compatible_update(&versions, "1.9.0", "win32-x64").unwrap().unwrap();
+        assert_eq!(chosen["version"], "1.10.0");
+        assert_eq!(chosen["targetPlatform"], "win32-x64");
+        assert_eq!(compatible_update(&versions, "1.9.0", "linux-x64").unwrap().unwrap()["targetPlatform"], "universal");
+        assert!(compatible_update(&versions, "1.10.0", "win32-x64").unwrap().is_none());
+        assert!(compatible_update(&versions, "2.0.0", "win32-x64").unwrap().is_none());
+        assert!(compatible_update(&versions, "latest", "win32-x64").is_err());
+        assert!(compatible_update(&versions[..4], "1.0.0", "win32-x64").is_err());
+    }
+
+    #[test]
+    fn update_selects_new_patch_with_build_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        for version in ["1.0.1", "1.0.2-beta.10", "1.0.2+stable"] {
+            let dir = root.path().join(format!("demo.tool-{version}"));
+            fs::create_dir(&dir).unwrap();
+            let pkg = json!({"publisher":"Demo", "name":"Tool", "version": version});
+            fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+        }
+        let installed = scan_installed_extensions_detailed(root.path());
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].version, "1.0.2+stable");
+        let mut data = json!({"results":[{"extensions":[{
+            "publisher":{"publisherName":"Demo"}, "extensionName":"tool-other",
+            "versions":[{"version":"1.1.0", "properties":[
+                {"key":"Microsoft.VisualStudio.Code.Engine", "value":"^1.80.0"}
+            ]}]
+        }]}]});
+        assert!(find_update(&data, &installed[0], true).is_err());
+        data["results"][0]["extensions"][0]["extensionName"] = json!("Tool");
+        let update = find_update(&data, &installed[0], true).unwrap().unwrap();
+        assert_eq!(update.url, "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/demo/vsextensions/tool/1.1.0/vspackage");
+    }
+
+    #[test]
+    fn update_sources_require_explicit_marketplace_provenance_for_automatic_checks() {
+        assert!(marketplace_url("https://marketplace.visualstudio.com/api/pkg"));
+        assert!(marketplace_url("https://demo.gallerycdn.vsassets.io/pkg"));
+        for url in ["http://marketplace.visualstudio.com/api", "https://open-vsx.org/pkg",
+            "https://example.org?link=.vsassets.io/pkg", "https://marketplace.visualstudio.com.example.org/pkg"] {
+            assert!(!marketplace_url(url));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("demo.tool-1.0.0");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("package.json"), br#"{"publisher":"demo","name":"tool","version":"1.0.0"}"#).unwrap();
+        let installed = scan_installed_extensions_detailed(root.path());
+        let ext = &installed[0];
+        assert_eq!(update_source(ext, false), Some(false));
+        assert_eq!(update_source(ext, true), None);
+        for marker in ["local", "other", "", "marketplace "] {
+            fs::write(dir.join(".nakroth-source"), marker).unwrap();
+            assert_eq!(update_source(ext, true), None);
+            assert_eq!(update_source(ext, false), None);
+        }
+        fs::write(dir.join(".nakroth-source"), "marketplace").unwrap();
+        assert_eq!(update_source(ext, true), Some(true));
+        assert_eq!(update_source(ext, false), Some(true));
+    }
 
     #[test]
     fn installed_scan_ignores_transaction_dirs_and_old_versions() {

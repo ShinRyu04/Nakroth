@@ -9,7 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
-fn build_prelude(panel_id: &str) -> String {
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct WebviewTheme {
+    pub id: String,
+    pub light: bool,
+    pub colors: std::collections::BTreeMap<&'static str, String>,
+}
+
+fn build_prelude(panel_id: &str, theme: Option<&WebviewTheme>) -> String {
+    let initial_theme = serde_json::to_string(&theme).unwrap_or_else(|_| "null".into())
+        .replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
     let safe_id: String = panel_id.chars().filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')).collect();
     format!(
         r#"
@@ -42,18 +51,21 @@ fn build_prelude(panel_id: &str) -> String {
   --vscode-scrollbarSlider-background: #66667080;
 }}
 html, body {{ height: 100%; margin: 0; padding: 0; }}
-body.vscode-dark {{ font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); background: var(--vscode-editor-background); color: var(--vscode-foreground); }}
+body.vscode-dark, body.vscode-light {{ font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); background: var(--vscode-editor-background); color: var(--vscode-foreground); }}
 </style>
 <script>
 (function(){{
-  const STATE_KEY = 'nakroth_wv_state_{safe_id}';
+  const STATE_KEY = 'nakroth_wv_state_{safe_id}:' + window.location.pathname;
   let _state = undefined;
   try {{
-    const raw = localStorage.getItem(STATE_KEY);
+    const raw = sessionStorage.getItem(STATE_KEY);
     if (raw) _state = JSON.parse(raw);
   }} catch (_) {{}}
+  let acquired = false;
   window.acquireVsCodeApi = function() {{
-    return {{
+    if (acquired) throw Error('An instance of the VS Code API has already been acquired');
+    acquired = true;
+    return Object.freeze({{
       postMessage: function(msg) {{
         if (window.chrome?.webview) {{ window.chrome.webview.postMessage({{kind:'message', data:msg}}); return; }}
         fetch('./__nakroth_msg', {{
@@ -65,50 +77,75 @@ body.vscode-dark {{ font-family: var(--vscode-font-family); font-size: var(--vsc
       getState: function() {{ return _state; }},
       setState: function(s) {{
         _state = s;
-        try {{ localStorage.setItem(STATE_KEY, JSON.stringify(s)); }} catch (_) {{}}
+        try {{
+          if (s === undefined) sessionStorage.removeItem(STATE_KEY);
+          else sessionStorage.setItem(STATE_KEY, JSON.stringify(s));
+        }} catch (_) {{}}
         return s;
       }}
-    }};
+    }});
   }};
-  document.addEventListener('DOMContentLoaded', function() {{
-    if (document.body && !document.body.classList.contains('vscode-dark') && !document.body.classList.contains('vscode-light')) {{
-      document.body.classList.add('vscode-dark');
+  let activeTheme = {initial_theme};
+  function applyTheme() {{
+    const root = document.documentElement;
+    const light = !!activeTheme?.light;
+    if (root) {{
+      root.style.colorScheme = light ? 'light' : 'dark';
+      for (const [key, value] of Object.entries(activeTheme?.colors || {{}})) {{
+        if (/^[a-zA-Z0-9-]+$/.test(key) && /^#[a-fA-F0-9]{{6}}$/.test(value)) {{
+          root.style.setProperty('--vscode-' + key, value);
+        }}
+      }}
     }}
-  }});
+    const body = document.body;
+    if (!body) return;
+    const kind = light ? 'vscode-light' : 'vscode-dark';
+    body.classList.remove(light ? 'vscode-dark' : 'vscode-light');
+    body.classList.add(kind);
+    body.dataset.vscodeThemeKind = kind;
+    body.dataset.vscodeThemeId = activeTheme?.id || '';
+  }}
+  applyTheme();
+  document.addEventListener('DOMContentLoaded', applyTheme, {{once:true}});
+  const pending = [];
+  let listening = false;
+  const listen = window.addEventListener.bind(window);
+  const deliver = data => window.postMessage(data, window.location.origin);
+  const flush = () => pending.splice(0).forEach(deliver);
+  window.addEventListener = function(type, handler, opts) {{
+    listen(type, handler, opts);
+    if (type === 'message' && handler && !listening) {{
+      listening = true;
+      flush();
+    }}
+  }};
+  const onmessage = Object.getOwnPropertyDescriptor(window, 'onmessage');
+  if (onmessage?.configurable && onmessage.set) {{
+    Object.defineProperty(window, 'onmessage', {{...onmessage, set(handler) {{
+      onmessage.set.call(this, handler);
+      if (this.onmessage) flush();
+    }}}});
+  }}
+  function receive(batch) {{
+    if (batch.reload) {{ window.location.reload(); return false; }}
+    if (batch.theme) {{ activeTheme = batch.theme; applyTheme(); }}
+    for (const data of batch.messages) {{
+      if (listening || window.onmessage) deliver(data);
+      else if (pending.length < 512) pending.push(data);
+    }}
+    return true;
+  }}
   async function pollHost() {{
     while (true) {{
       try {{
         const res = await fetch('./__nakroth_poll');
-        if (res.ok) {{
-          const items = await res.json();
-          for (const m of items) {{
-            if (m && m.__nakroth_reload) {{
-              window.location.reload();
-              return;
-            }}
-            window.postMessage(m, window.location.origin);
-          }}
-        }}
+        if (res.ok && !receive(await res.json())) return;
       }} catch (_) {{}}
       await new Promise(r => setTimeout(r, 120));
     }}
   }}
   if (window.chrome?.webview) {{
-    const pending = [];
-    let listening = false;
-    const listen = window.addEventListener.bind(window);
-    const deliver = data => window.postMessage(data, window.location.origin);
-    window.addEventListener = function(type, handler, opts) {{
-      listen(type, handler, opts);
-      if (type === 'message' && handler && !listening) {{
-        listening = true;
-        queueMicrotask(() => pending.splice(0).forEach(deliver));
-      }}
-    }};
-    window.chrome.webview.addEventListener('message', e => {{
-      if (listening || window.onmessage) deliver(e.data);
-      else if (pending.length < 512) pending.push(e.data);
-    }});
+    window.chrome.webview.addEventListener('message', e => receive(e.data));
     listen('error', e => {{
       if (e.target instanceof HTMLScriptElement && e.target.src) {{
         window.chrome.webview.postMessage({{kind:'resourceError'}});
@@ -122,12 +159,63 @@ body.vscode-dark {{ font-family: var(--vscode-font-family); font-size: var(--vsc
     )
 }
 
+#[derive(Default, serde::Serialize)]
+pub struct WebviewBatch {
+    pub reload: bool,
+    pub messages: Vec<Value>,
+    pub theme: Option<WebviewTheme>,
+}
+
+#[derive(Default)]
+struct WebviewQueue {
+    current_theme: Option<WebviewTheme>,
+    batch: WebviewBatch,
+}
+
+fn drain_outbound(outbound: &Mutex<WebviewQueue>) -> WebviewBatch {
+    let Ok(mut queue) = outbound.lock() else { return WebviewBatch::default() };
+    // The replacement document must receive messages queued during navigation.
+    if std::mem::take(&mut queue.batch.reload) {
+        return WebviewBatch { reload: true, ..Default::default() };
+    }
+    std::mem::take(&mut queue.batch)
+}
+
+#[derive(Clone, PartialEq)]
+struct PanelOptions {
+    local_resource_roots: Vec<PathBuf>,
+    scripts: bool,
+    forms: bool,
+}
+
+impl PanelOptions {
+    fn from_host(value: &Value, allowed: &[PathBuf]) -> Self {
+        let scripts = value["enableScripts"] == true;
+        let forms = value["enableForms"].as_bool().unwrap_or(scripts);
+        let local_resource_roots = match value.get("localResourceRoots") {
+            None | Some(Value::Null) => allowed.to_vec(),
+            Some(roots) => roots.as_array().into_iter().flatten().take(64).filter_map(|uri| {
+                if uri["scheme"] != "file" || uri["authority"].as_str().is_some_and(|s| !s.is_empty()) { return None; }
+                let raw = uri["fsPath"].as_str().or_else(|| uri["path"].as_str())?;
+                let raw = if cfg!(windows) && raw.starts_with('/') && raw.as_bytes().get(2) == Some(&b':') { &raw[1..] } else { raw };
+                let path = Path::new(raw);
+                if !path.is_absolute() || !allowed.iter().any(|root| within_root(path, root)) { return None; }
+                let canonical = path.canonicalize().ok()?;
+                allowed.iter().any(|root| canonical.starts_with(root)).then_some(canonical)
+            }).collect(),
+        };
+        Self { local_resource_roots, scripts, forms }
+    }
+}
+
 pub struct WebviewBridgeServer {
     pub panel_id: String,
     pub title: String,
     pub url: String,
     html: Arc<Mutex<String>>,
-    outbound_to_webview: Arc<Mutex<Vec<Value>>>,
+    allowed_roots: Vec<PathBuf>,
+    options: Arc<Mutex<PanelOptions>>,
+    outbound_to_webview: Arc<Mutex<WebviewQueue>>,
     inbound_from_webview: Receiver<Value>,
     stop_flag: Arc<AtomicBool>,
     served: Arc<AtomicBool>,
@@ -143,10 +231,12 @@ impl WebviewBridgeServer {
         let url = format!("http://{authority}{prefix}");
         let roots: Vec<_> = roots.iter().filter_map(|path| path.canonicalize().ok()).collect();
 
+        let options = Arc::new(Mutex::new(PanelOptions { local_resource_roots: roots.clone(), scripts: false, forms: false }));
+        let options_bg = options.clone();
         let html = Arc::new(Mutex::new(initial_html));
         let served = Arc::new(AtomicBool::new(false));
         let served_bg = served.clone();
-        let outbound = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let outbound = Arc::new(Mutex::new(WebviewQueue::default()));
         let (tx_in, rx_in) = mpsc::sync_channel::<Value>(256);
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -174,11 +264,8 @@ impl WebviewBridgeServer {
                             };
                             let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                         } else if method == "GET" && target == "__nakroth_poll" {
-                            let drained: Vec<Value> = out_bg
-                                .lock()
-                                .map(|mut g| std::mem::take(&mut *g))
-                                .unwrap_or_default();
-                            let body = serde_json::to_string(&drained).unwrap_or_else(|_| "[]".into());
+                            let drained = drain_outbound(&out_bg);
+                            let body = serde_json::to_string(&drained).unwrap_or_else(|_| r#"{"messages":[]}"#.into());
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
@@ -190,7 +277,8 @@ impl WebviewBridgeServer {
                             let path = percent_decode(&raw.replace('+', "%2B"));
                             #[cfg(not(windows))]
                             let path = format!("/{path}");
-                            if let Some(p) = panel_file(&roots, Path::new(&path)) {
+                            let resource = options_bg.lock().ok().and_then(|opts| panel_file(&opts.local_resource_roots, Path::new(&path)));
+                            if let Some(p) = resource {
                                 serve_local_file(&mut stream, &p, &req);
                             } else {
                                 let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -198,7 +286,8 @@ impl WebviewBridgeServer {
                         } else if let Some(q) = target.strip_prefix("__nakroth_file?path=") {
                             let raw_path = q.split('&').next().unwrap_or(q);
                             let decoded = percent_decode(raw_path);
-                            if let Some(p) = panel_file(&roots, Path::new(&decoded)) {
+                            let resource = options_bg.lock().ok().and_then(|opts| panel_file(&opts.local_resource_roots, Path::new(&decoded)));
+                            if let Some(p) = resource {
                                 serve_local_file(&mut stream, &p, &req);
                             } else {
                                 let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -208,7 +297,9 @@ impl WebviewBridgeServer {
                                 served_bg.store(true, Ordering::Release);
                                 g.clone()
                             }).unwrap_or_default();
-                            let page = inject_prelude(&raw_html, &pid_bg).replace("/__nakroth_file?path=", &format!("{prefix}__nakroth_file?path="));
+                            let theme = out_bg.lock().ok().and_then(|queue| queue.current_theme.clone());
+                            let Ok(options) = options_bg.lock().map(|opts| opts.clone()) else { continue };
+                            let page = inject_themed_prelude(&raw_html, &pid_bg, theme.as_ref(), options.scripts, options.forms).replace("/__nakroth_file?path=", &format!("{prefix}__nakroth_file?path="));
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
                                 page.len(),
@@ -232,11 +323,34 @@ impl WebviewBridgeServer {
             title,
             url,
             html,
+            options,
+            allowed_roots: roots,
             outbound_to_webview: outbound,
             inbound_from_webview: rx_in,
             stop_flag,
             served,
         })
+    }
+
+    pub fn set_options(&self, value: &Value) {
+        let next = PanelOptions::from_host(value, &self.allowed_roots);
+        let Ok(mut options) = self.options.lock() else { return };
+        if *options == next { return; }
+        *options = next;
+        drop(options);
+        if self.served.load(Ordering::Acquire) {
+            if let Ok(mut queue) = self.outbound_to_webview.lock() { queue.batch.reload = true; }
+        }
+    }
+
+    pub fn set_theme(&self, theme: WebviewTheme) {
+        if let Ok(mut queue) = self.outbound_to_webview.lock() {
+            if queue.current_theme.as_ref() == Some(&theme) { return; }
+            if self.served.load(Ordering::Acquire) {
+                queue.batch.theme = Some(theme.clone());
+            }
+            queue.current_theme = Some(theme);
+        }
     }
 
     pub fn set_html(&self, new_html: String) {
@@ -250,24 +364,20 @@ impl WebviewBridgeServer {
             })
             .unwrap_or(false);
         if changed {
-            self.push_host_message(serde_json::json!({ "__nakroth_reload": true }));
+            if let Ok(mut queue) = self.outbound_to_webview.lock() {
+                queue.batch.reload = true;
+            }
         }
     }
 
     pub fn push_host_message(&self, msg: Value) {
-        if let Ok(mut g) = self.outbound_to_webview.lock() {
-            if msg["__nakroth_reload"] == true { g.retain(|v| v["__nakroth_reload"] != true); g.insert(0,msg); return; }
-            if g.len() < 512 { g.push(msg); }
+        if let Ok(mut queue) = self.outbound_to_webview.lock() {
+            if queue.batch.messages.len() < 512 { queue.batch.messages.push(msg); }
         }
     }
 
-    pub fn take_outbound(&self) -> Vec<Value> {
-        let Ok(mut queue) = self.outbound_to_webview.lock() else { return Vec::new() };
-        if let Some(index) = queue.iter().rposition(|item| item["__nakroth_reload"] == true) {
-            queue.drain(..=index);
-            return vec![serde_json::json!({"__nakroth_reload":true})];
-        }
-        std::mem::take(&mut *queue)
+    pub fn take_outbound(&self) -> WebviewBatch {
+        drain_outbound(&self.outbound_to_webview)
     }
 
     pub fn drain_inbound_messages(&self) -> Vec<Value> {
@@ -413,8 +523,12 @@ fn panel_route<'a>(head: &'a str, authority: &str, prefix: &str) -> Option<(&'a 
     (host && (method == "GET" || (method == "POST" && origin && target == "__nakroth_msg"))).then_some((method, target))
 }
 
+fn within_root(path: &Path, root: &Path) -> bool {
+    path.starts_with(root) || root.to_string_lossy().strip_prefix(r"\\?\").is_some_and(|p| path.starts_with(p))
+}
+
 fn panel_file(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() || !roots.iter().any(|root| path.starts_with(root) || root.to_string_lossy().strip_prefix(r"\\?\").is_some_and(|p| path.starts_with(p))) { return None; }
+    if !path.is_absolute() || !roots.iter().any(|root| within_root(path, root)) { return None; }
     let resolved = path.canonicalize().ok()?;
     (resolved.is_file() && roots.iter().any(|root| resolved.starts_with(root))).then_some(resolved)
 }
@@ -474,17 +588,35 @@ impl Drop for WebviewBridgeServer {
 }
 
 pub fn inject_prelude(html: &str, panel_id: &str) -> String {
+    inject_themed_prelude(html, panel_id, None, true, true)
+}
+
+fn inject_themed_prelude(html: &str, panel_id: &str, theme: Option<&WebviewTheme>, scripts: bool, forms: bool) -> String {
     let cleaned = html.replace("file:////__nakroth_file", "/__nakroth_file")
         .replace("file:///__nakroth_file", "/__nakroth_file");
-    let prelude = build_prelude(panel_id);
-    if let Some(idx) = cleaned.to_ascii_lowercase().find("<head>") {
+    let mut prelude = build_prelude(panel_id, theme);
+    if !scripts {
+        prelude.push_str(r#"<meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'">"#);
+    }
+    if !forms {
+        prelude.push_str(r#"<meta http-equiv="Content-Security-Policy" content="form-action 'none'">"#);
+    }
+    let prefix = cleaned.trim_start();
+    let prefix = if prefix.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("<!doctype")) {
+        prefix.split_once('>').map_or(prefix, |(_, tail)| tail.trim_start())
+    } else { prefix };
+    let prefix = if prefix.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("<html")) {
+        prefix.split_once('>').map_or(prefix, |(_, tail)| tail.trim_start())
+    } else { prefix };
+    if prefix.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("<head>")) {
+        let idx = cleaned.len() - prefix.len();
         let mut out = String::with_capacity(cleaned.len() + prelude.len());
         out.push_str(&cleaned[..idx + 6]);
         out.push_str(&prelude);
         out.push_str(&cleaned[idx + 6..]);
         out
     } else {
-        format!("<!doctype html><html><head><meta charset=\"utf-8\">{prelude}</head><body class=\"vscode-dark\">{cleaned}</body></html>")
+        format!("<!doctype html><html><head><meta charset=\"utf-8\">{prelude}</head><body>{cleaned}</body></html>")
     }
 }
 
@@ -558,6 +690,36 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").canonicalize().unwrap();
         assert!(panel_file(std::slice::from_ref(&root), &root.join("lib.rs")).is_some());
         assert!(panel_file(std::slice::from_ref(&root), &root.join("../Cargo.toml")).is_none());
+    }
+
+    #[test]
+    fn nk02_webview_delivers_early_init_to_late_message_handlers_in_order() {
+        let prelude = build_prelude("fixture", None);
+        let script = prelude.split_once("<script>").unwrap().1.split_once("</script>").unwrap().0;
+        let fixture = r#"
+            const assert = require('node:assert/strict');
+            for (const property of [true, false]) {
+                const events = {}, received = [];
+                let incoming, handler;
+                const window = {
+                    location: {origin:'fixture'},
+                    chrome: {webview: {addEventListener(_, fn){incoming=fn}, postMessage(){}}},
+                    addEventListener(type, fn){events[type]=fn},
+                    get onmessage(){return handler}, set onmessage(fn){handler=fn},
+                    postMessage(data){(handler || events.message)({data})}
+                };
+                const document = {addEventListener(){}};
+                /* bridge */
+                events.load();
+                incoming({data:{messages:['init']}});
+                const receive = e => received.push(e.data);
+                if (property) window.onmessage = receive;
+                else window.addEventListener('message', receive);
+                incoming({data:{messages:['next']}});
+                setImmediate(() => assert.deepEqual(received, ['init','next']));
+            }"#;
+        let status = Command::new("node").arg("-e").arg(fixture.replace("/* bridge */", script)).status().unwrap();
+        assert!(status.success());
     }
 
     #[test]

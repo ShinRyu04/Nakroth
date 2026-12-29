@@ -667,6 +667,30 @@ pub fn extract_todo_items_from_tool(
     None
 }
 
+pub fn turn_stop_failed(reason: &str) -> bool {
+    let reason = reason.trim().to_ascii_lowercase();
+    reason == "max_steps" || ["error", "fail", "cancel", "abort", "timeout", "interrupt"]
+        .iter().any(|marker| reason.contains(marker))
+}
+
+pub fn codex_advisory(message: &str) -> bool {
+    let normalized = message.trim().to_ascii_lowercase();
+    let text = normalized.strip_prefix("warning: ").unwrap_or(&normalized);
+    let header = "codex is ignoring 1 unrecognized configuration setting. check for typos or deprecated settings.";
+    let text = text.strip_prefix(header).map(str::trim).unwrap_or(text);
+    let text = text.strip_prefix("user (").and_then(|s| s.split_once("config.toml):"))
+        .filter(|(path, _)| !path.contains(['\r','\n']))
+        .map_or(text, |(_, warning)| warning.trim());
+    if text.contains(['\n', '\r']) || ["failed", "failure", "error", "invalid", "denied", "timed out"]
+        .iter().any(|word| text.contains(word)) {
+        return false;
+    }
+    let key = text.trim_start_matches(['\'', '"', '`']);
+    key.strip_prefix("features.rmcp_client").is_some_and(|suffix| {
+        suffix.trim_start_matches(['\'', '"', '`']).starts_with(" is ignored")
+    }) || text.starts_with("running async sessionend hook synchronously")
+}
+
 /// Parses one JSONL/ACP wire line from Claude Code (`--output-format stream-json --verbose`),
 /// Codex (`exec --json`), OpenCode (`--format json`), or Gemini CLI into strongly-typed `AcpStreamEvent`s.
 pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
@@ -925,15 +949,21 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                     }
                 }
                 "turn/completed" => {
-                    events.push(AcpStreamEvent::ActivityStateChanged(
-                        AgentActivityState::Celebrating,
-                    ));
+                    let reason = params.pointer("/turn/status").and_then(|v| v.as_str()).unwrap_or("end_turn");
+                    let error = params.pointer("/turn/error/message").and_then(|v| v.as_str());
+                    let failed = turn_stop_failed(reason) || error.is_some();
+                    if let Some(message) = error {
+                        events.push(AcpStreamEvent::Error {
+                            code: "codex_turn_failed".into(), message: message.into(),
+                        });
+                    }
+                    events.push(AcpStreamEvent::ActivityStateChanged(if failed {
+                        AgentActivityState::ErrorWarning
+                    } else {
+                        AgentActivityState::Celebrating
+                    }));
                     events.push(AcpStreamEvent::TurnCompleted {
-                        stop_reason: params
-                            .pointer("/turn/status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("end_turn")
-                            .to_string(),
+                        stop_reason: if failed && !turn_stop_failed(reason) { "error" } else { reason }.into(),
                         total_duration_ms: 0,
                     });
                 }
@@ -972,9 +1002,11 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                         });
                     }
                 }
-                events.push(AcpStreamEvent::ActivityStateChanged(
-                    AgentActivityState::Celebrating,
-                ));
+                events.push(AcpStreamEvent::ActivityStateChanged(if turn_stop_failed(stop_reason) {
+                    AgentActivityState::ErrorWarning
+                } else {
+                    AgentActivityState::Celebrating
+                }));
                 events.push(AcpStreamEvent::TurnCompleted {
                     stop_reason: stop_reason.to_string(),
                     total_duration_ms: 0,
@@ -1798,10 +1830,12 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Codex item error")
                             .to_string();
-                        events.push(AcpStreamEvent::Error {
-                            code: "codex_item_error".into(),
-                            message: msg,
-                        });
+                        if status_failed || !codex_advisory(&msg) {
+                            events.push(AcpStreamEvent::Error {
+                                code: "codex_item_error".into(),
+                                message: msg,
+                            });
+                        }
                     }
                     "agent_message" if done => {
                         let txt = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2320,17 +2354,21 @@ pub fn parse_acp_jsonl_line(line: &str) -> Vec<AcpStreamEvent> {
                 .unwrap_or("end_turn")
                 .to_string();
             let is_err_result = val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
-                || matches!(
-                    stop_reason.to_ascii_lowercase().as_str(),
-                    "error" | "failed" | "cancelled" | "canceled" | "error_during_execution"
-                );
+                || turn_stop_failed(&stop_reason);
+            if is_err_result {
+                if let Some(message) = val.pointer("/error/message").or_else(|| val.get("result"))
+                    .and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+                {
+                    events.push(AcpStreamEvent::Error { code: "agent_result".into(), message: message.into() });
+                }
+            }
             events.push(AcpStreamEvent::ActivityStateChanged(if is_err_result {
                 AgentActivityState::ErrorWarning
             } else {
                 AgentActivityState::Celebrating
             }));
             events.push(AcpStreamEvent::TurnCompleted {
-                stop_reason: if is_err_result && stop_reason == "end_turn" {
+                stop_reason: if is_err_result && !turn_stop_failed(&stop_reason) {
                     "error".into()
                 } else {
                     stop_reason
@@ -2571,6 +2609,39 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn nk22_ignore_only_known_advisories_in_item_errors() {
+        for (message, fatal) in [
+            ("'features.rmcp_client' is ignored. This feature is enabled by default.", false),
+            ("Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\nuser (C:/fixture/config.toml): 'features.rmcp_client' is ignored.", false),
+            ("user (C:/fixture/config.toml): 'features.rmcp_client' is ignored.\ninvalid transport", true),
+            ("running async SessionEnd hook synchronously in C:/fixture/hooks.json", false),
+            ("running async SessionEnd hook synchronously", false),
+            ("SessionEnd hook failed: exit code 1", true),
+            ("failed to parse features.rmcp_client", true),
+            ("invalid transport", true),
+        ] {
+            let line = serde_json::json!({"type":"item.completed", "item":{"type":"error", "message":message}});
+            for _ in 0..2 {
+                let events = parse_acp_jsonl_line(&line.to_string());
+                assert_eq!(events.iter().any(|e| matches!(e, AcpStreamEvent::Error { .. })), fatal, "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn nk04_terminal_errors_keep_details() {
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"invalid transport"}}}}"#,
+            r#"{"type":"result","is_error":true,"subtype":"success","result":"invalid transport"}"#,
+        ] {
+            let events = parse_acp_jsonl_line(line);
+            assert!(events.iter().any(|e| matches!(e, AcpStreamEvent::Error { message, .. } if message == "invalid transport")));
+            assert!(events.iter().any(|e| matches!(e, AcpStreamEvent::TurnCompleted { stop_reason, .. } if turn_stop_failed(stop_reason))));
+            assert!(!events.iter().any(|e| matches!(e, AcpStreamEvent::ActivityStateChanged(AgentActivityState::Celebrating))));
+        }
     }
 
     #[test]

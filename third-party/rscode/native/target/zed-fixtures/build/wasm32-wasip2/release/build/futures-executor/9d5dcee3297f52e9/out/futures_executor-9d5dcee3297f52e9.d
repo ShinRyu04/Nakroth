@@ -1,0 +1,9 @@
+D:/Nakroth/App/third-party/rscode/native/target/zed-fixtures/build\wasm32-wasip2\release\build\futures-executor/9d5dcee3297f52e9\out\futures_executor-9d5dcee3297f52e9.d: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\local_pool.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\enter.rs
+
+D:/Nakroth/App/third-party/rscode/native/target/zed-fixtures/build\wasm32-wasip2\release\build\futures-executor/9d5dcee3297f52e9\out\libfutures_executor-9d5dcee3297f52e9.rlib: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\local_pool.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\enter.rs
+
+D:/Nakroth/App/third-party/rscode/native/target/zed-fixtures/build\wasm32-wasip2\release\build\futures-executor/9d5dcee3297f52e9\out\libfutures_executor-9d5dcee3297f52e9.rmeta: C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\lib.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\local_pool.rs C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\enter.rs
+
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\lib.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\local_pool.rs:
+C:\Users\Zyrex\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\futures-executor-0.3.34\src\enter.rs:

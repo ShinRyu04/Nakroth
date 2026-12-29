@@ -1,0 +1,1 @@
+D:\Nakroth\App\crates\nakroth_zed_extensions\../../third-party/rscode/native\target/rscode-fixtures\wasm32-wasip2\release\example_rust.wasm: D:\Nakroth\App\third-party\rscode\extensions\examples\rust\src\lib.rs D:\Nakroth\App\third-party\rscode\registry\sdk\src\lib.rs D:\Nakroth\App\third-party\rscode\registry\sdk\wit\commands.wit

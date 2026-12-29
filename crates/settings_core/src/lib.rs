@@ -75,6 +75,8 @@ pub struct NakrothSettings {
     pub auto_save_delay_ms: u64,
     #[serde(default)]
     pub disabled_js_extensions: Vec<String>,
+    #[serde(default)]
+    pub auto_update_extensions: bool,
     pub tab_size: usize,
     pub minimap_enabled: bool,
     pub sticky_scroll_enabled: bool,
@@ -566,6 +568,7 @@ impl Default for NakrothSettings {
             pin_prompt_enabled: true,
             icon_mix_enabled: false,
             disabled_js_extensions: Vec::new(),
+            auto_update_extensions: false,
             icon_mix_rules: std::collections::BTreeMap::new(),
             discord_rpc_enabled: true,
             discord_rpc_privacy: false,

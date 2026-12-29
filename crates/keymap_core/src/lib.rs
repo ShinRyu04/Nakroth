@@ -258,6 +258,7 @@ const BUILTIN_CHEAT_SHEET_SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Editor", "ctrl-v", "editor::Paste", "Paste From Clipboard"),
     ("Editor", "ctrl-a", "editor::SelectAll", "Select Entire Document"),
     ("Editor", "ctrl-/", "editor::ToggleLineComment", "Toggle Line Comment"),
+    ("Editor", "shift-alt-a", "editor::ToggleBlockComment", "Toggle Block Comment"),
     ("Editor", "ctrl-shift-a", "workspace::StartAiThread", "Start New AI Thread / Inline Edit"),
     ("Editor", "ctrl-enter", "editor::InsertLineBelow", "Insert Line Below"),
     ("Editor", "ctrl-shift-enter", "editor::InsertLineAbove", "Insert Line Above"),

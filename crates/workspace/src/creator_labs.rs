@@ -12,6 +12,39 @@ use crate::creative_ai::{
     wcag_contrast_ratio, ICON_MIX_CATEGORIES,
 };
 use crate::{InputTarget, NakrothRootWindow};
+
+#[derive(Default)]
+pub(super) struct PromptDrafts(std::collections::HashMap<(u8, bool), String>);
+
+impl PromptDrafts {
+    fn switch(&mut self, prompt: &mut String, from: (u8, u8), to: (u8, u8)) {
+        // Mock formats share one dataset topic. Regex has a different input contract.
+        let key = |(lab, tab)| (lab, lab == 10 && tab == 4);
+        if key(from) != key(to) {
+            self.0.insert(key(from), std::mem::take(prompt));
+            *prompt = self.0.remove(&key(to)).unwrap_or_default();
+        }
+    }
+}
+
+impl NakrothRootWindow {
+    pub(super) fn switch_creator_tool(&mut self, lab: u8, tab: u8) {
+        self.creator_prompt_drafts.switch(
+            &mut self.creator_generic_prompt,
+            (self.ai_creator_mode, self.creator_sub_tab),
+            (lab, tab),
+        );
+        self.ai_creator_mode = lab;
+        self.creator_sub_tab = tab;
+        self.creator_status_line.clear();
+        self.creator_model_dropdown_open = false;
+        if matches!(self.input_target, InputTarget::CreatorPrompt | InputTarget::AiIconPrompt | InputTarget::AiThemePrompt) {
+            self.input_target = InputTarget::None;
+            self.input_all_selected = false;
+        }
+        self.v114.creator_cursor = self.creator_generic_prompt.len();
+    }
+}
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::path::Path;
@@ -590,10 +623,7 @@ pub fn render_creator_mode(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
                         if this.ai_creator_mode != idx {
-                            this.ai_creator_mode = idx;
-                            this.creator_sub_tab = 0;
-                            this.creator_status_line.clear();
-                            this.creator_model_dropdown_open = false;
+                            this.switch_creator_tool(idx, 0);
                         }
                         cx.notify();
                     }),
@@ -834,7 +864,7 @@ pub fn render_creator_mode(
                                 .text_size(px(10.5))
                                 .text_color(if ws.ai_creator_mode == 15 { t.text_primary } else { t.text_secondary })
                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
-                                    this.ai_creator_mode = 15;
+                                    this.switch_creator_tool(15, 0);
                                     cx.notify();
                                 }))
                                 .child(i18n::tr("↺ Rollback")),
@@ -1409,7 +1439,7 @@ fn render_mini_ide_preview(th: &theme_core::NakrothTheme) -> Div {
                                 .flex_1()
                                 .p(px(10.0))
                                 .gap(px(4.0))
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                 .text_size(px(10.5))
                                 .child(div().text_color(th.syntax.comment).child("// Live syntax & surface contrast"))
                                 .child(
@@ -1449,7 +1479,7 @@ fn render_mini_ide_preview(th: &theme_core::NakrothTheme) -> Div {
                                 .border_color(th.border_hairline)
                                 .justify_between()
                                 .items_center()
-                                .child(div().font_family("JetBrains Mono").text_size(px(9.5)).text_color(th.text_muted).child("TERMINAL ANSI"))
+                                .child(div().font_family(crate::resolved_mono_font("JetBrains Mono")).text_size(px(9.5)).text_color(th.text_muted).child("TERMINAL ANSI"))
                                 .child(ansi_strip),
                         ),
                 ),
@@ -1835,7 +1865,7 @@ fn render_code_preview_card(
                 .bg(t.bg_editor)
                 .border_1()
                 .border_color(t.border_hairline)
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .text_size(px(10.5))
                 .text_color(t.text_secondary)
                 .child(code),
@@ -1957,7 +1987,7 @@ fn render_lab_palette_tokens(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoo
                 .w(px(82.0)).p(px(6.0)).gap(px(4.0)).rounded(px(6.0)).bg(t.bg_editor).border_1().border_color(t.border_hairline)
                 .child(div().w_full().h(px(26.0)).rounded(px(4.0)).bg(col))
                 .child(div().text_size(px(10.0)).text_color(t.text_primary).child(lbl))
-                .child(div().font_family("JetBrains Mono").text_size(px(9.0)).text_color(t.text_muted).child(hex.to_string())),
+                .child(div().font_family(crate::resolved_mono_font("JetBrains Mono")).text_size(px(9.0)).text_color(t.text_muted).child(hex.to_string())),
         );
     }
 
@@ -2150,7 +2180,7 @@ fn render_lab_mock_regex(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
             h_flex().gap(px(5.0)).flex_wrap().children([(0u8, "Mock JSON"), (1, "Mock CSV"), (2, "Mock SQL"), (3, "Mock TS"), (4, "Live Regex Tester")].into_iter().map(|(mi, ml)| {
                 let act = ws.creator_sub_tab == mi;
                 div().h(px(25.0)).px(px(9.0)).rounded(px(5.0)).bg(if act { accent_soft } else { t.bg_editor }).border_1().border_color(if act { accent } else { t.border_hairline }).cursor_pointer().flex().items_center().text_size(px(10.0)).text_color(t.text_primary)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| { this.creator_sub_tab = mi; cx.notify(); }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| { this.switch_creator_tool(10, mi); cx.notify(); }))
                     .child(ml)
             })),
         )
@@ -2168,7 +2198,7 @@ fn render_lab_mock_regex(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWin
                 presets = presets.child(
                     div().px(px(8.0)).py(px(3.0)).rounded(px(4.0)).bg(t.bg_editor).border_1().border_color(t.border_hairline)
                         .cursor_pointer().hover(|s| s.border_color(accent)).text_size(px(9.5)).text_color(t.text_secondary)
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| { this.creator_generic_prompt = ps.clone(); cx.notify(); }))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| { this.creator_generic_prompt = ps.clone(); this.v114.creator_cursor = ps.len(); cx.notify(); }))
                         .child(lbl),
                 );
             }
@@ -2677,6 +2707,26 @@ fn render_lab_vault(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>)
 mod tests {
     use crate::creative_ai::{synthesize_brand_logo_kit, wcag_contrast_ratio};
     use super::{evaluate_live_regex, format_svg_pretty, generate_api_schema_4in1, generate_mock_dataset, CREATOR_LABS};
+
+    #[::core::prelude::v1::test]
+    fn regex_diagram_and_dataset_drafts_are_isolated() {
+        let mut drafts = super::PromptDrafts::default();
+        let mut text = "orders".to_string();
+        drafts.switch(&mut text, (10, 0), (10, 2));
+        assert_eq!(text, "orders");
+        drafts.switch(&mut text, (10, 2), (10, 4));
+        assert!(text.is_empty());
+        text.push_str(r"\d+");
+        drafts.switch(&mut text, (10, 4), (7, 0));
+        assert!(text.is_empty());
+        text.push_str("A -> B");
+        drafts.switch(&mut text, (7, 0), (10, 0));
+        assert_eq!(text, "orders");
+        drafts.switch(&mut text, (10, 0), (10, 4));
+        assert_eq!(text, r"\d+");
+        drafts.switch(&mut text, (10, 4), (7, 0));
+        assert_eq!(text, "A -> B");
+    }
 
     #[::core::prelude::v1::test]
     fn api_schema_4in1_and_mock_and_regex_and_wcag_work() {

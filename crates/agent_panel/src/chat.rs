@@ -132,6 +132,8 @@ pub struct AgentThread {
     /// turn-total usage for CLIs like Codex that only report usage on `turn.completed`).
     #[serde(skip)]
     pub turn_tool_calls: usize,
+    #[serde(skip)]
+    turn_failed: bool,
 }
 
 fn now_epoch_secs() -> u64 {
@@ -171,6 +173,7 @@ impl AgentThread {
             thinking_started_at: None,
             saw_step_usage_this_turn: false,
             turn_tool_calls: 0,
+            turn_failed: false,
         }
     }
 
@@ -275,6 +278,7 @@ impl AgentThread {
     }
 
     pub fn push_user_message(&mut self, text: impl Into<String>) {
+        self.turn_failed = false;
         let content = text.into();
         if self.blocks.is_empty() && !content.trim().is_empty() {
             self.title = content.trim().chars().take(28).collect();
@@ -361,6 +365,10 @@ impl AgentThread {
             }
         }
         recent.join("\n\n")
+    }
+
+    pub fn current_turn_failed(&self) -> bool {
+        self.turn_failed
     }
 
     /// Stateless reducer applying any `AcpStreamEvent` to the live transcript & mascot.
@@ -669,13 +677,10 @@ impl AgentThread {
                     .thinking_started_at
                     .take()
                     .map(|st| (st.elapsed().as_millis() as u64).max(100));
-                let sr = stop_reason.to_ascii_lowercase();
-                let is_err_stop = sr.contains("error")
-                    || sr.contains("fail")
-                    || sr.contains("cancel")
-                    || sr.contains("abort")
-                    || sr.contains("timeout")
-                    || sr == "max_steps";
+                let has_error = self.current_turn_failed();
+                let is_err_stop = has_error || acp_client::turn_stop_failed(&stop_reason);
+                self.turn_failed = is_err_stop;
+                let mut interrupted = false;
                 for b in self.blocks.iter_mut().rev() {
                     match b {
                         TranscriptBlock::UserBubble { .. } => break,
@@ -697,6 +702,7 @@ impl AgentThread {
                             summary,
                             ..
                         } if !*completed => {
+                            interrupted = true;
                             *completed = true;
                             *is_error = true;
                             if summary == "Running..." {
@@ -710,6 +716,11 @@ impl AgentThread {
                         _ => {}
                     }
                 }
+                if is_err_stop && !has_error && !interrupted {
+                    self.apply_event(AcpStreamEvent::Error {
+                        code: "turn".into(), message: format!("Agent stopped ({stop_reason})"),
+                    }, animator);
+                }
                 if is_err_stop {
                     animator.set_state(AgentActivityState::ErrorWarning);
                 } else {
@@ -717,6 +728,10 @@ impl AgentThread {
                 }
             }
             AcpStreamEvent::Error { code, message } => {
+                self.turn_failed = true;
+                if self.attention == ThreadAttentionState::Working {
+                    self.attention = ThreadAttentionState::Read;
+                }
                 animator.set_state(AgentActivityState::ErrorWarning);
                 self.blocks.push(TranscriptBlock::ToolCard {
                     call_id: format!("stream-error-{}", self.blocks.len()),
@@ -727,7 +742,7 @@ impl AgentThread {
                     is_error: true,
                     summary: format!("{code}: {message}"),
                     full_output: message,
-                    expanded: false,
+                    expanded: true,
                     diff_hunks: None,
                 });
             }
@@ -1074,6 +1089,33 @@ pub fn render_right_ai_panel(
 #[cfg(test)]
 mod tests {
     use super::{AgentThread, TranscriptBlock};
+
+    #[test]
+    fn nk04_stream_error_survives_completion_until_next_turn() {
+        use super::{AcpStreamEvent, AgentActivityState, MascotAnimator, ThreadAttentionState};
+        let mut thread = AgentThread::new("nk04", "Agent", "Editor");
+        let mut animator = MascotAnimator::default();
+        thread.push_user_message("first");
+        thread.mark_working();
+        thread.apply_event(AcpStreamEvent::Error {
+            code: "cli".into(), message: "invalid transport for mcp_servers.zephyr".into(),
+        }, &mut animator);
+        assert_ne!(thread.attention, ThreadAttentionState::Working);
+        thread.apply_event(AcpStreamEvent::TurnCompleted {
+            stop_reason: "end_turn".into(), total_duration_ms: 1,
+        }, &mut animator);
+        assert!(thread.current_turn_failed());
+        assert_eq!(animator.state, AgentActivityState::ErrorWarning);
+        assert!(matches!(thread.blocks.last(), Some(TranscriptBlock::ToolCard {
+            expanded: true, full_output, ..
+        }) if full_output.contains("mcp_servers.zephyr")));
+        thread.push_user_message("retry");
+        assert!(!thread.current_turn_failed());
+        thread.apply_event(AcpStreamEvent::TurnCompleted {
+            stop_reason: "failed".into(), total_duration_ms: 1,
+        }, &mut animator);
+        assert!(thread.current_turn_failed());
+    }
 
     #[test]
     fn provider_handoff_preserves_earlier_instructions_and_long_messages() {

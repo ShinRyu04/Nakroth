@@ -1,17 +1,26 @@
 // Adapted for Nakroth from rokartur/rscode ca46d3a, native/crates/exthost/src/session.rs.
 // Apache-2.0. See third-party/rscode for copyright and license notices.
 mod actors_core;
+mod workbench;
 mod github;
 mod power;
 mod actors_views;
 mod editor;
+mod document_diff;
+pub(crate) use document_diff::legacy_diff;
 mod frame;
 #[cfg(windows)]
 mod pipe;
 mod proxy_ids;
 mod rpc;
 mod views;
+mod trust;
+mod tasks;
+mod debug;
+mod terminals;
 mod workspace;
+#[cfg(windows)]
+pub(crate) use workspace::extension_secret;
 
 use crate::node_host::NodeHostEvent as Event;
 use anyhow::{anyhow, ensure, Result};
@@ -51,6 +60,7 @@ fn init_data(
     state: &Path,
     folder: &Value,
     extensions: &[(String, PathBuf, PathBuf)],
+    locale:&str,
 ) -> Result<Value> {
     let mut all = Vec::new();
     let mut identifiers = Vec::new();
@@ -64,6 +74,7 @@ fn init_data(
             entry.as_ref() == Some(main),
             "invalid extension entry for {id}"
         );
+        crate::runtime::localize_manifest(&mut pkg, dir, locale);
         let lower = id.to_lowercase();
         let identifier = json!({"value":id,"_lower":lower});
         pkg["id"] = json!(id);
@@ -78,6 +89,7 @@ fn init_data(
         ] {
             pkg[key] = json!(false);
         }
+        pkg["isBuiltin"] = json!(crate::is_builtin(dir));
         pkg["targetPlatform"] = json!("undefined");
         if let Some(obj) = pkg.as_object_mut() {
             obj.remove("enabledApiProposals");
@@ -93,7 +105,7 @@ fn init_data(
     Ok(
         json!({"version":"1.151.0", "quality":null, "parentPid":std::process::id(),
         "environment":{"isExtensionDevelopmentDebug":false,"appName":"Nakroth","appHost":"desktop",
-            "appRoot":uri(app), "appLanguage":"en", "isExtensionTelemetryLoggingOnly":false, "appUriScheme":"nakroth",
+            "appRoot":uri(app), "appLanguage":locale, "isExtensionTelemetryLoggingOnly":false, "appUriScheme":"nakroth",
             "globalStorageHome":uri(&state.join("globalStorage")), "workspaceStorageHome":uri(&state.join("workspaceStorage")),"extensionLogLevel":[]},
         "workspace":identity,"extensions":{"versionId":1,"allExtensions":all,"activationEvents":events,"myExtensions":identifiers},
         "telemetryInfo":{"sessionId":"", "machineId":"", "sqmId":"", "devDeviceId":"", "firstSessionDate":""},
@@ -112,6 +124,8 @@ fn runtime_entry() -> Result<PathBuf> {
     [
         base.join(rel),
         base.join("resources").join(rel),
+        #[cfg(target_os="macos")]
+        base.join("../Resources").join(rel),
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(rel),
@@ -121,6 +135,7 @@ fn runtime_entry() -> Result<PathBuf> {
     .ok_or_else(|| anyhow!("VS Code extension runtime was not found"))
 }
 
+#[cfg(test)]
 pub(super) fn spawn(
     cache: &Path,
     root: &Path,
@@ -128,6 +143,10 @@ pub(super) fn spawn(
     commands: mpsc::Receiver<Value>,
     events: mpsc::SyncSender<Event>,
 ) -> Result<Child> {
+    spawn_localized(cache,root,extensions,commands,events,"en",false,crate::runtime::VsixLanguageRuntime::default().language_ids(), Value::Null, Default::default())
+}
+
+pub(super) fn spawn_localized(cache:&Path,root:&Path,extensions:&[(String,PathBuf,PathBuf)],commands:mpsc::Receiver<Value>,events:mpsc::SyncSender<Event>,locale:&str,light:bool,language_ids:Vec<String>, syntax_colors:Value, zed_extensions:crate::zed::Catalog) -> Result<Child> {
     let entry = runtime_entry()?;
     let app = entry.parent().ok_or_else(|| anyhow!("invalid host path"))?;
     let state = cache.join("vscode-host");
@@ -135,7 +154,7 @@ pub(super) fn spawn(
         std::fs::create_dir_all(state.join(part))?;
     }
     let folder = workspace(root);
-    let init = init_data(app, &state, &folder, extensions)?;
+    let init = init_data(app, &state, &folder, extensions, locale)?;
     let files = workspace::Services::new(root, state, extensions)?;
     #[cfg(windows)]
     let socket = PathBuf::from(pipe::random_ipc_handle());
@@ -196,8 +215,11 @@ pub(super) fn spawn(
                 };
                 drop(listener);
                 let mut session = Session::new(stream, events.clone(), files);
-                session.start(init, folder)?;
-                session.serve(commands)
+                session.zed_extensions = zed_extensions;
+                session.workbench.syntax_colors = syntax_colors;
+                session.editor.language_ids.extend(language_ids);
+                let queued = session.start(init, folder, light, &commands)?;
+                session.serve(commands, queued)
             })();
             #[cfg(unix)]
             let _ = std::fs::remove_file(socket);
@@ -224,9 +246,15 @@ struct Session {
     sequence: u32,
     events: mpsc::SyncSender<Event>,
     commands: std::collections::HashSet<String>,
-    activating: HashMap<u32, String>,
+    activating: HashMap<u32, (String, Vec<Value>)>,
     editor: editor::Editors,
     views: views::Views,
+    trust: trust::WorkspaceTrust,
+    zed_extensions: crate::zed::Catalog,
+    tasks: tasks::Tasks,
+    debug: debug::DebugService,
+    terminals: terminals::Terminals,
+    workbench: workbench::Workbench,
     registry: actors_views::Registries,
     files: workspace::Services,
     clipboard: String,
@@ -247,6 +275,12 @@ impl Session {
             activating: Default::default(),
             editor: Default::default(),
             views: Default::default(),
+            trust: Default::default(),
+            zed_extensions: Default::default(),
+            tasks: Default::default(),
+            debug: Default::default(),
+            terminals: Default::default(),
+            workbench: Default::default(),
             registry: Default::default(),
         }
     }
@@ -319,12 +353,17 @@ impl Session {
             rpc_id: (index + 1) as u8,
             method: method.to_owned(),
             args: args.into_iter().map(Arg::from_value).collect(),
-            cancellable: proxy == "ExtHostLanguageFeatures" && method.starts_with("$provide"),
+            cancellable: (proxy == "ExtHostDecorations" && method == "$provideDecorations")
+                || (proxy == "ExtHostTreeViews" && matches!(method, "$handleDrag" | "$handleDrop" | "$resolve"))
+                || (proxy == "ExtHostDebugService" && matches!(method, "$provideDebugConfigurations" | "$resolveDebugConfiguration" | "$resolveDebugConfigurationWithSubstitutedVariables"))
+                || (proxy == "ExtHostLanguageFeatures" && method.starts_with("$provide"))
+                || (proxy == "ExtHostWebviewViews" && method == "$resolveWebviewView"),
         }))?;
         Ok(self.sequence)
     }
 
-    fn start(&mut self, init: Value, folder: Value) -> Result<()> {
+    fn start(&mut self, init: Value, folder: Value, light: bool, commands: &mpsc::Receiver<Value>) -> Result<Vec<Value>> {
+        let mut queued = Vec::new();
         self.stream
             .set_read_timeout(Some(Duration::from_secs(12)))?;
         ensure!(
@@ -336,10 +375,18 @@ impl Session {
             self.receive()?.as_deref() == Some(&[1][..]),
             "missing Initialized handshake"
         );
+        for pkg in init["extensions"]["allExtensions"].as_array().into_iter().flatten() {
+            self.editor.language_ids.extend(pkg["contributes"]["languages"].as_array().into_iter().flatten()
+                .filter_map(|l| l["id"].as_str().map(str::to_owned)));
+        }
+        self.request("ExtHostLanguages", "$acceptLanguageIds", vec![json!(self.editor.language_ids)])?;
+        let config=self.files.configuration(&init);
+        self.workbench.defaults=config["defaults"].clone();
+        self.workbench.configure_watchers(&config);
         self.request(
             "ExtHostConfiguration",
             "$initializeConfiguration",
-            vec![self.files.configuration(&init)],
+            vec![config],
         )?;
         self.request(
             "ExtHostWorkspace",
@@ -368,6 +415,7 @@ impl Session {
             self.request("ExtHostTerminalService", "$initEnvironmentVariableCollections", vec![self.files.terminal_env.serialized()])?;
             self.emit(Event::TerminalEnvironment { root: self.files.root().into(), collections: self.files.terminal_env.clone() });
         }
+        self.request("ExtHostTheming","$onColorThemeChange",vec![json!(if light {"light"} else {"dark"})])?;
         let start = self.request("ExtHostExtensionService","$startExtensionHost",vec![json!({"versionId":1,"toRemove":[],"toAdd":[],"addActivationEvents":{},"myToRemove":[],"myToAdd":[]})])?;
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         self.stream
@@ -380,6 +428,18 @@ impl Session {
                 std::time::Instant::now() < deadline,
                 "extension host start timed out"
             );
+            // Activation may itself await consent. Preserve document/command ordering until Ready.
+            for input in commands.try_iter().take(32) {
+                match input["type"].as_str() {
+                    Some("terminal_status") => self.terminal_status(&input)?,
+                    _ if self.debug_input(&input)? => {}
+                    Some("task_status" | "quick_pick_response" | "input_box_response" | "cancel_progress" | "webview_message" | "save_result" | "dialog_response" | "tab_operations" | "tab_close_response") => {
+                        if !self.workbench_input(&input)? { self.view_message(input)?; }
+                    }
+                    Some("shutdown") => anyhow::bail!("host stopped during activation"),
+                    _ => queued.push(input),
+                }
+            }
             let Some(data) = self.receive()? else {
                 continue;
             };
@@ -396,7 +456,7 @@ impl Session {
         }
         self.stream.set_read_timeout(None)?;
         self.emit(Event::Ready);
-        Ok(())
+        Ok(queued)
     }
 
     fn emit(&self, event: Event) {
@@ -427,13 +487,30 @@ impl Session {
                         _ => Value::Null,
                     })
                     .collect();
+                if proxy == "MainThreadLanguages" && method == "$computeFullSyntaxHighlighting" {
+                    let colors = self.workbench.syntax_colors.clone();
+                    return self.files.queue_text_job(req, move || {
+                        let source = args.first().and_then(Value::as_str).ok_or_else(|| anyhow!("Expected source text"))?;
+                        let language = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                        crate::syntax::highlight(source, language, &colors).map(Reply::Json)
+                    });
+                }
+                if proxy == "MainThreadTextEditors" && method == "$getDiffInformation" {
+                    let job = args.first().and_then(Value::as_str).and_then(|id| self.editor.saved_diff(id));
+                    return self.files.queue_document_diff(req, job);
+                }
+                if proxy == "MainThreadDocumentDiff" && method == "$computeDocumentDiff" {
+                    let job = document_diff::Comparison::new(&self.editor, &args);
+                    return self.files.queue_document_diff(req, job);
+                }
+                if self.virtual_request(req, proxy, &method, &args)? { return Ok(()); }
                 if matches!(
                     (proxy, method.as_str()),
                     ("MainThreadDocuments", "$tryOpenDocument")
                         | ("MainThreadTextEditors", "$tryShowTextDocument")
                 ) {
                     let response = match self
-                        .document_request(&method, args.first().unwrap_or(&Value::Null))
+                        .document_request(&method, args.first().unwrap_or(&Value::Null), args.get(1))
                     {
                         Ok(value) => Message::ReplyOk { req, value },
                         Err(error) => Message::ReplyErr {
@@ -446,6 +523,24 @@ impl Session {
                     self.send(rpc::encode(&response))?;
                     return Ok(());
                 }
+                if proxy == "MainThreadTextEditors" && method == "$trySetOptions" {
+                    self.set_editor_options(&args)?;
+                    return self.send(rpc::encode(&Message::ReplyOk {req, value: Reply::Empty}));
+                }
+                if proxy == "MainThreadLanguages" && method == "$changeLanguage" {
+                    let reply = match self.change_document_language(&args) {
+                        Ok(()) => Message::ReplyOk { req, value: Reply::Empty },
+                        Err(error) => Message::ReplyErr { req, error: Some(json!({"$isError":true,"name":"Error","message":error.to_string(),"stack":""})) },
+                    };
+                    return self.send(rpc::encode(&reply));
+                }
+                if proxy == "MainThreadDebugService" { return self.debug_request(req, &method, &args); }
+                if proxy == "MainThreadTask" && self.task_request(req, &method, &args)? { return Ok(()); }
+                if self.view_teardown(proxy, &method, &args)? {
+                    self.send(rpc::encode(&Message::ReplyOk { req, value: Reply::Empty }))?;
+                    return Ok(());
+                }
+                if self.workbench_request(req,proxy,&method,&args)? {return Ok(());}
                 if self.views.hold(req, proxy, &method, &args, &self.events) {
                     return Ok(());
                 }
@@ -478,15 +573,20 @@ impl Session {
                     Reply::Json(data) | Reply::JsonWithBuffers { json: data, .. } => data,
                     _ => Value::Null,
                 };
+                if self.debug_reply(req, &result, false)? { return Ok(()); }
+                if self.virtual_reply(req, &result)? { return Ok(()); }
+                if self.terminal_start_reply(req, result.is_object())? { return Ok(()); }
+                if self.task_start_reply(req, false)? || self.task_reply(req, &result)? { return Ok(()); }
+                if self.workbench_reply(req,&result,false)? {return Ok(());}
                 self.view_resolved(req, false);
                 self.view_activated(req)?;
                 self.editor_response(req, result)?;
-                if let Some(command) = self.activating.remove(&req) {
+                if let Some((command, args)) = self.activating.remove(&req) {
                     if self.commands.contains(&command) {
                         self.request(
                             "ExtHostCommands",
                             "$executeContributedCommand",
-                            vec![json!(command)],
+                            args,
                         )?;
                     } else {
                         self.emit(Event::Log {
@@ -496,8 +596,22 @@ impl Session {
                     }
                 }
             }
-            Message::Cancel { req } => self.files.cancel(req),
+            Message::Cancel { req } => {
+                self.cancel_debug(req)?;
+                self.cancel_task_request(req);
+                self.trust.cancel(req);
+                self.workbench.cancel_request(req);
+                self.files.cancel(req);
+                if self.views.cancel_prompt(req) {
+                    self.send(rpc::encode(&Message::ReplyOk { req, value: Reply::Json(Value::Null) }))?;
+                }
+            }
             Message::ReplyErr { req, error } => {
+                if self.debug_reply(req, &Value::Null, true)? { return Ok(()); }
+                if self.virtual_reply(req, &Value::Null)? { return Ok(()); }
+                if self.terminal_start_reply(req, true)? { return Ok(()); }
+                if self.task_start_reply(req, true)? || self.task_reply(req, &Value::Null)? { return Ok(()); }
+                if self.workbench_reply(req,&Value::Null,true)? {return Ok(());}
                 self.activating.remove(&req);
                 self.view_resolved(req, true);
                 self.editor_response(req, Value::Null)?;
@@ -527,10 +641,16 @@ impl Session {
             ("MainThreadCommands", "$executeCommand") => {
                 let target = &arg(1)[0];
                 match text(0).as_str() {
+                    "setContext" | "_setContext" => self.emit(Event::ContextKey {
+                        key: target.as_str().unwrap_or_default().into(), value: arg(1)[1].clone(),
+                    }),
+                    cmd if cmd.starts_with("workbench.view.extension.") || cmd.ends_with(".focus") => {
+                        self.emit(Event::FocusView { command: cmd.to_owned() });
+                    }
                     "workbench.action.openSettings" => self.emit(Event::OpenSettings {
                         query: target.as_str().unwrap_or_default().into(),
                     }),
-                    "vscode.open" | "vscode.openWith" => {
+                    "vscode.open" | "vscode.openWith" | "_workbench.open" | "_workbench.openWith" => {
                         if let Some(path) = editor::file_path(target) {
                             self.emit(Event::OpenFile { path });
                         }
@@ -550,16 +670,7 @@ impl Session {
             ("MainThreadClipboard", "$readText") => {
                 return Reply::Json(Value::String(self.clipboard.clone()))
             }
-            ("MainThreadDocuments", "$trySaveDocument") => {
-                if let Some(path) = editor::file_path(arg(0)) {
-                    self.emit(Event::OpenFile { path });
-                }
-                return Reply::Json(json!(false));
-            }
-            ("MainThreadTerminalService", "$sendText") => self.emit(Event::TerminalCommand {
-                name: arg(0).to_string(),
-                text: text(1),
-            }),
+
             ("MainThreadWindow", "$openUri") => {
                 let uri = text(1);
                 let allowed = (uri.starts_with("https://") || uri.starts_with("http://"))
@@ -586,6 +697,8 @@ impl Session {
                 self.emit(Event::Activated {
                     id: arg(0)["value"].as_str().unwrap_or_default().to_owned(),
                     ok: method == "$onDidActivateExtension",
+                    activation_ms: arg(1).as_u64().and_then(|load| load.checked_add(arg(2).as_u64()?))
+                        .and_then(|total| total.checked_add(arg(3).as_u64()?)),
                     error: arg(1)["message"].as_str().map(str::to_owned),
                 });
             }
@@ -610,7 +723,7 @@ impl Session {
         Reply::Empty
     }
 
-    fn serve(&mut self, commands: mpsc::Receiver<Value>) -> Result<()> {
+    fn serve(&mut self, commands: mpsc::Receiver<Value>, queued: Vec<Value>) -> Result<()> {
         // Like RSCode's Inbox, one wakeup source serves the socket, editor and completed searches.
         enum Input {
             Command(Value),
@@ -633,7 +746,7 @@ impl Session {
         std::thread::Builder::new()
             .name("nakroth-host-commands".into())
             .spawn(move || {
-                for command in commands {
+                for command in queued.into_iter().chain(commands) {
                     if inputs.send(Input::Command(command)).is_err() {
                         return;
                     }
@@ -699,7 +812,9 @@ impl Session {
                 Input::Closed => return Ok(()),
                 Input::Command(msg) => msg,
             };
+            if self.debug_input(&msg)? || self.workbench_input(&msg)? {continue;}
             match msg["type"].as_str().unwrap_or_default() {
+                "terminal_status" => self.terminal_status(&msg)?,
                 "shutdown" => return self.send(vec![3]),
                 "edits_applied" => {
                     if let Some(req) = msg["request_id"]
@@ -714,9 +829,9 @@ impl Session {
                 }
                 "execute_command" => {
                     let command = msg["command"].as_str().unwrap_or_default();
+                    let mut args = vec![json!(command)];
+                    args.extend(msg["args"].as_array().into_iter().flatten().cloned());
                     if self.commands.contains(command) {
-                        let mut args = vec![json!(command)];
-                        args.extend(msg["args"].as_array().into_iter().flatten().cloned());
                         self.request("ExtHostCommands", "$executeContributedCommand", args)?;
                     } else {
                         let id = self.request(
@@ -724,7 +839,7 @@ impl Session {
                             "$activateByEvent",
                             vec![json!(format!("onCommand:{command}")), json!(0)],
                         )?;
-                        self.activating.insert(id, command.into());
+                        self.activating.insert(id, (command.into(), args));
                     }
                 }
                 "open_webview_view"
@@ -900,9 +1015,11 @@ exports.activate=ctx=>{
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut owner = String::new();
         let mut page = String::new();
+        let mut options = Value::Null;
         while std::time::Instant::now() < deadline {
             match out.recv_timeout(Duration::from_millis(500)) {
                 Ok(Event::WebviewOpen {owner:found,..}) => owner = found,
+                Ok(Event::WebviewMeta {field, value, ..}) if field == "options" => options = value,
                 Ok(Event::WebviewHtml {html,..}) if !html.is_empty() => { page = html; break; }
                 Ok(Event::Log {message,..}) => assert!(!message.contains("@vscode/spdlog")),
                 Ok(Event::Activated {ok:false,..}) => break,
@@ -915,6 +1032,7 @@ exports.activate=ctx=>{
         assert!(owner.eq_ignore_ascii_case(&id), "extension did not own the view");
         assert!(!page.is_empty(), "no HTML delivered by the provider");
         let server = crate::webview_host::WebviewBridgeServer::start("installed".into(),id,page,uuid::Uuid::new_v4().simple().to_string(),vec![ext]).unwrap();
+        server.set_options(&options);
         let html = panel_get(&server.url, "");
         let mut assets = std::collections::BTreeSet::new();
         for fragment in html.split("./__nakroth_asset/").skip(1) {
@@ -945,7 +1063,14 @@ exports.activate=ctx=>{
         server.push_host_message(json!({"init":true}));
         server.set_html(html);
         let page = panel_get(&server.url, "");
-        assert_eq!(server.take_outbound(), [json!({"init":true})]);
+        assert_eq!(server.take_outbound().messages, [json!({"init":true})]);
+        server.set_html("<p>new</p>".into());
+        let payload = json!({"__nakroth_reload":true});
+        server.push_host_message(payload.clone());
+        assert!(server.take_outbound().reload);
+        let next = server.take_outbound();
+        assert!(!next.reload);
+        assert_eq!(next.messages, [payload]);
         let src = page.split("src=\"./").nth(1).unwrap().split('"').next().unwrap();
         let folder = src.rsplit_once('/').unwrap().0;
         assert!(panel_get(&server.url, src).ends_with("import './math.js'"));
@@ -971,16 +1096,23 @@ exports.activate=ctx=>{
         while !matches!(out.recv_timeout(Duration::from_secs(12)).unwrap(), Event::Ready) && start.elapsed().as_secs() < 12 {}
         input.send(json!({"type":"execute_command","command":"test.actors"})).unwrap();
         let mut seen_html = String::new();
+        let mut options = Value::Null;
 
         let mut result = String::new();
         while start.elapsed().as_secs() < 15 && !(seen_html.contains("__nakroth_asset/") && !result.is_empty()) {
             match out.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::FileDialog {request, save, ..}) => {
+                    assert!(save);
+                    input.send(json!({"type":"dialog_response","request_id":request,"paths":[]})).unwrap();
+                }
+                Ok(Event::WebviewMeta {field, value, ..}) if field == "options" => options = value,
                 Ok(Event::WebviewHtml { html, .. }) => {
                     seen_html = html.clone();
 
                     let server = crate::webview_host::WebviewBridgeServer::start(
                         "probe".into(), "Demo".into(), html,
                         uuid::Uuid::new_v4().simple().to_string(), vec![root.clone()]).unwrap();
+                    server.set_options(&options);
                     let page = panel_get(&server.url, "");
                     assert!(page.contains("window.acquireVsCodeApi"));
                     let src = page.split("src=\"./").nth(1).unwrap().split('"').next().unwrap();
@@ -992,7 +1124,7 @@ exports.activate=ctx=>{
                 _ => {}
             }
         }
-        assert!(result.starts_with("panel:true|dialog:"), "actors failed: {result}");
+        assert_eq!(result, "panel:true|dialog:true");
         assert!(seen_html.contains("__nakroth_asset/"), "resource url not rewritten");
         drop(input);
         let _ = child.kill(); let _ = child.wait();

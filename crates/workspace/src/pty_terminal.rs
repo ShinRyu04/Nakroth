@@ -558,7 +558,9 @@ impl PtyWriter {
 pub struct InteractivePtySession {
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<PtyWriter>,
-    child: Box<dyn Child + Send + Sync>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    pub(super) extension_id: Option<u32>,
+    extension_input: Option<String>,
     rx_raw: mpsc::Receiver<Vec<u8>>,
     parser: vt100::Parser,
     flow: Arc<OutputFlow>,
@@ -605,25 +607,28 @@ impl InteractivePtySession {
         initial_cmd: Option<&str>,
         scrollback_len: usize,
     ) -> Result<Self> {
-        Self::spawn_with_todo_root(shell_profile, cwd, cols, rows, initial_cmd, scrollback_len, cwd)
-    }
-
-    pub fn spawn_with_todo_root(
-        shell_profile: &str,
-        cwd: &str,
-        cols: u16,
-        rows: u16,
-        initial_cmd: Option<&str>,
-        scrollback_len: usize,
-        todo_root: &str,
-    ) -> Result<Self> {
-        Self::spawn_configured(&Default::default(), todo_root, shell_profile, cwd, cols, rows, initial_cmd, scrollback_len)
+        Self::spawn_configured(&Default::default(), shell_profile, cwd, cols, rows, initial_cmd, scrollback_len)
     }
 
     pub(super) fn spawn_configured(
-        env: &vsix_ext::environment_collection::EnvironmentCollections, todo_root: &str,
+        env: &vsix_ext::environment_collection::EnvironmentCollections,
         shell_profile: &str, cwd: &str, cols: u16, rows: u16,
         initial_cmd: Option<&str>, scrollback_len: usize,
+    ) -> Result<Self> {
+        let (mut cmd, is_ssh) = build_shell_command(shell_profile);
+        let shell = ShellState::configure(&mut cmd, shell_profile);
+        Self::spawn_command(cmd, is_ssh, shell, env, shell_profile, cwd, cols, rows, initial_cmd, scrollback_len)
+    }
+
+    pub(super) fn spawn_extension(program: &str, args: &[String], cwd: &str, cols: u16, rows: u16, scrollback: usize) -> Result<Self> {
+        let mut cmd = CommandBuilder::new(program);
+        for arg in args { cmd.arg(arg); }
+        Self::spawn_command(cmd, false, ShellState::default(), &Default::default(), program, cwd, cols, rows, None, scrollback)
+    }
+
+    fn spawn_command(mut cmd: CommandBuilder, is_ssh: bool, shell: ShellState,
+        env: &vsix_ext::environment_collection::EnvironmentCollections,
+        shell_profile: &str, cwd: &str, cols: u16, rows: u16, initial_cmd: Option<&str>, scrollback_len: usize,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
         let rows = rows.max(6);
@@ -638,8 +643,6 @@ impl InteractivePtySession {
             .openpty(size)
             .context("failed to allocate native PTY pair")?;
 
-        let (mut cmd, is_ssh) = build_shell_command(shell_profile);
-        let shell = ShellState::configure(&mut cmd, shell_profile);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Nakroth");
@@ -651,9 +654,6 @@ impl InteractivePtySession {
         cmd.env("LANG", "en_US.UTF-8");
 
         let cwd_trimmed = cwd.trim();
-        if !todo_root.trim().is_empty() {
-            cmd.env("NAKROTH_TODOS_PATH", agent_skills::todos::todos_path(Path::new(todo_root)).as_os_str());
-        }
         if !cwd_trimmed.is_empty() && Path::new(cwd_trimmed).is_dir() {
             cmd.cwd(cwd_trimmed);
             if !is_ssh {
@@ -718,20 +718,36 @@ impl InteractivePtySession {
             writer.send(format!("{init}\r").as_bytes(), false)?;
         }
 
+        let mut session = Self::screen(cols, rows, scrollback_len, rx_raw);
+        session.master = Some(pair.master);
+        session.writer = Some(writer);
+        session.child = Some(child);
+        session.flow = flow;
+        session.running = running;
+        session.shell = shell;
+        session.launch_command = shell_profile.to_owned();
+        Ok(session)
+    }
+
+    pub(super) fn extension_pty(cols: u16, rows: u16, scrollback: usize) -> Self {
+        let mut session = Self::screen(cols, rows, scrollback, mpsc::channel().1);
+        session.extension_input = Some(String::new());
+        session
+    }
+
+    fn screen(cols: u16, rows: u16, scrollback_len: usize, rx_raw: mpsc::Receiver<Vec<u8>>) -> Self {
         let clamped_sb = scrollback_len.clamp(200, 15_000);
-        Ok(Self {
-            master: Some(pair.master),
-            writer: Some(writer),
-            child,
+        Self {
+            master: None, writer: None, child: None, extension_id: None, extension_input: None,
             rx_raw,
             parser: vt100::Parser::new(rows, cols, clamped_sb),
-            flow, shell, history_len: 0,
+            flow: Default::default(), shell: Default::default(), history_len: 0,
             keyboard: KittyKeyboardState::default(),
             cols,
             rows,
             scrollback_limit: clamped_sb,
             scrollback_offset: 0,
-            running,
+            running: Arc::new(AtomicBool::new(true)),
             draining_output: false,
             osc_title: None,
             osc_cwd: None,
@@ -740,17 +756,41 @@ impl InteractivePtySession {
             sync_update_active: false,
             sync_started_at: None,
             stable_frame_cache: Vec::new(),
-            launch_command: shell_profile.to_string(),
-        })
+            launch_command: String::new(),
+        }
+    }
+
+    pub(super) fn extension_output(&mut self, text: &str) {
+        if self.extension_input.is_some() {
+            // Virtual output may paint the screen but must never drive shell or clipboard integration.
+            self.parser.process(text.as_bytes());
+            self.refresh_history();
+        }
+    }
+
+    pub(super) fn take_extension_input(&mut self) -> Option<String> {
+        self.extension_input.as_mut().filter(|s| !s.is_empty()).map(std::mem::take)
+    }
+
+    pub(super) fn exit_code(&mut self) -> Option<i32> {
+        self.child.as_mut()?.try_wait().ok()??.exit_code().try_into().ok()
     }
 
     /// Writes live input bytes (raw keystrokes, arrow escapes, `\r`, `\x03`) into the PTY.
     pub fn write_input(&mut self, data: &str) -> Result<()> {
+        if let Some(input) = &mut self.extension_input {
+            anyhow::ensure!(input.len() + data.len() <= 65536, "extension terminal input queue full");
+            input.push_str(data);
+            return Ok(());
+        }
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| anyhow!("PTY session writer is closed"))?;
         writer.send(data.as_bytes(), false)?;
+        if data.contains(['\r', '\n']) && !self.shell.integration.executing() {
+            self.shell.node_output = None;
+        }
         if self.scrollback_offset > 0 {
             self.set_scrollback(0);
         }
@@ -825,6 +865,10 @@ impl InteractivePtySession {
         self.parser.screen_mut().set_scrollback(offset);
         self.scrollback_offset = self.parser.screen().scrollback();
     }
+
+    pub fn process_id(&self) -> Option<u32> { self.child.as_ref()?.process_id() }
+
+    pub fn history_usage(&self) -> (usize, usize) { (self.history_len, self.scrollback_limit) }
 
     pub fn scrollback(&self) -> usize {
         self.scrollback_offset
@@ -1212,8 +1256,10 @@ impl InteractivePtySession {
         self.flow.close();
         self.running.store(false, Ordering::SeqCst);
         self.writer.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.master.take();
     }
 }
@@ -1447,10 +1493,27 @@ mod tests {
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> { None }
     }
 
+    #[test]
+    fn extension_terminal_virtual_screen_never_spawns_or_drives_clipboard() {
+        let mut session = InteractivePtySession::extension_pty(80, 20, 500);
+        assert_eq!(session.process_id(), None);
+        session.extension_output("hello\x1b]52;c;b2s=\x07");
+        assert!(session.visible_text().contains("hello"));
+        assert!(session.take_osc52_clipboard().is_none());
+        session.write_input("abc\r").unwrap();
+        assert_eq!(session.take_extension_input().as_deref(), Some("abc\r"));
+        assert!(session.take_extension_input().is_none());
+        assert!(session.write_input(&"x".repeat(65537)).is_err());
+        let (mut native, _) = frame_session();
+        native.extension_output("ignored");
+        assert!(!native.visible_text().contains("ignored"));
+        assert_eq!(native.exit_code(), Some(0));
+    }
+
     fn frame_session() -> (InteractivePtySession, mpsc::Sender<Vec<u8>>) {
         let (tx, rx_raw) = mpsc::channel();
         (InteractivePtySession {
-            master: None, writer: None, child: Box::new(FinishedChild), rx_raw,
+            master: None, writer: None, child: Some(Box::new(FinishedChild)), rx_raw, extension_id: None, extension_input: None,
             flow: Default::default(), shell: Default::default(), history_len: 0,
             parser: vt100::Parser::new(6, 40, 200), keyboard: KittyKeyboardState::default(),
             cols: 40, rows: 6, scrollback_limit: 200, scrollback_offset: 0,
@@ -1459,6 +1522,27 @@ mod tests {
             sync_update_active: false, sync_started_at: None, stable_frame_cache: Vec::new(),
             launch_command: String::new(),
         }, tx)
+    }
+
+    #[test]
+    fn nk12_interactive_node_diagnostics_span_frames_and_stop_at_prompt() {
+        let (mut pty, tx) = frame_session();
+        pty.begin_node_output();
+        tx.send(b"\x1b]633;A\x07> \x1b]633;B\x07\x1b]633;C\x07\r\nD:\\work\\app.js:4\r\nfoo()\r\n^\r\n\r\n\x1b[31mReferenceEr".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert!(pty.take_node_problem().is_none());
+        tx.send(b"ror: foo is not defined\x1b[0m\r\n\x1b]633;D;1\x07".to_vec()).unwrap();
+        pty.poll_bytes();
+        let problem = pty.take_node_problem().unwrap();
+        assert_eq!(problem.message, "ReferenceError: foo is not defined");
+        assert_eq!(problem.line, 4);
+        pty.begin_node_output();
+        tx.send(b"\x1b]633;A\x07> \x1b]633;B\x07\x1b]633;C\x07ok\r\n\x1b]633;D;0\x07other.js:2\r\nx\r\n^\r\nError: later command\r\n".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert!(pty.take_node_problem().is_none());
+        tx.send(b"other.js:2\r\nx\r\n^\r\nError: unrelated\r\n".to_vec()).unwrap();
+        pty.poll_bytes();
+        assert!(pty.take_node_problem().is_none());
     }
 
     #[test]

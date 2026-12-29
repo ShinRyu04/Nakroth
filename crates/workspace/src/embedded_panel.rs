@@ -15,29 +15,76 @@ use webview2_com::{
 use webview_windows::core::{HSTRING, PCWSTR, PWSTR};
 use webview_windows::Win32::Foundation::{E_POINTER, HWND, RECT};
 
+/// GPUI's composition target paints above child HWNDs. Use its other Direct3D
+/// presentation path so native WebView2 controls are visible and clickable.
+pub fn configure_windowed_webviews() {
+    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
+        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EmbeddedPanel {
     controller: RefCell<Option<ICoreWebView2Controller>>,
     frame: Cell<Option<RECT>>,
     visible: Cell<bool>,
     started: Cell<bool>,
+    layout_pending: Cell<bool>,
     ready: Cell<bool>,
     announced: Cell<Option<bool>>,
     error_reported: Cell<bool>,
+    waiting_since: Cell<Option<std::time::Instant>>,
+    was_ready: Cell<bool>,
     inbound: RefCell<std::collections::VecDeque<serde_json::Value>>,
     pub error: RefCell<Option<String>>,
 }
 
 impl EmbeddedPanel {
-    pub fn error_changed(&self) -> bool {
-        self.error.borrow().is_some() && !self.error_reported.replace(true)
+    pub fn poll_state(&self, visible: bool) -> bool {
+        let ready = self.ready.get();
+        let changed = self.was_ready.replace(ready) != ready;
+        if !visible || ready || self.layout_pending.get() || self.error.borrow().is_some() {
+            self.waiting_since.set(None);
+        } else if let Some(start) = self.waiting_since.get() {
+            if start.elapsed() >= std::time::Duration::from_secs(15) {
+                let reason = if self.started.get() { "WebView2 did not finish loading." }
+                    else { "The extension did not supply a visible view." };
+                self.fail(reason.into());
+            }
+        } else {
+            self.waiting_since.set(Some(std::time::Instant::now()));
+        }
+        let failed = self.error.borrow().is_some();
+        if failed { self.hide(); }
+        changed || (failed && !self.error_reported.replace(true))
+    }
+
+    pub fn is_ready(&self) -> bool { self.ready.get() }
+
+    #[cfg(test)]
+    pub(crate) fn visible_bounds(&self) -> Option<RECT> {
+        let controller = self.controller.borrow();
+        let controller = controller.as_ref()?;
+        let mut visible = webview_windows::core::BOOL::default();
+        let mut bounds = RECT::default();
+        // SAFETY: the GPUI probe reads the live controller on its owning thread.
+        unsafe {
+            controller.IsVisible(&mut visible).unwrap();
+            controller.Bounds(&mut bounds).unwrap();
+        }
+        visible.as_bool().then_some(bounds)
+    }
+
+    pub fn fail(&self, message: String) {
+        self.ready.set(false);
+        if self.error.borrow().is_none() { *self.error.borrow_mut() = Some(message); }
     }
 
     pub fn hide(&self) {
         if self.visible.replace(false) {
             if let Some(controller) = self.controller.borrow().as_ref() {
                 // SAFETY: WebView2 objects are retained and used only on the GPUI UI thread.
-                let _ = unsafe { controller.SetIsVisible(false) };
+                if let Err(error) = unsafe { controller.SetIsVisible(false) } { self.fail(error.to_string()); }
             }
         }
     }
@@ -53,19 +100,25 @@ impl EmbeddedPanel {
             bottom: top + physical(bounds.size.height),
         };
         if frame.right <= left || frame.bottom <= top {
+            self.layout_pending.set(true);
+            self.waiting_since.set(None);
             self.hide();
             return;
         }
+        if self.layout_pending.replace(false) { self.waiting_since.set(None); }
         let moved = self.frame.replace(Some(frame)) != Some(frame);
         let reveal = !self.visible.replace(true);
         if let Some(controller) = self.controller.borrow().as_ref() {
             // SAFETY: bounds are physical pixels relative to the owning GPUI HWND.
             unsafe {
                 if moved {
-                    let _ = controller.SetBounds(frame);
+                    if let Err(error) = controller.SetBounds(frame).and_then(|_|controller.NotifyParentWindowPositionChanged()) {
+                        self.fail(error.to_string());
+                        return;
+                    }
                 }
                 if reveal {
-                    let _ = controller.SetIsVisible(true);
+                    if let Err(error) = controller.SetIsVisible(true) { self.fail(error.to_string()); }
                 }
             }
             return;
@@ -140,8 +193,9 @@ impl EmbeddedPanel {
         &self,
         host: &vsix_ext::node_host::NodeExtensionHost,
         server: &vsix_ext::webview_host::WebviewBridgeServer,
+        visible: bool,
     ) {
-        let visible = self.visible.get();
+        // A provider can wait for view visibility before supplying the first HTML.
         if self.announced.replace(Some(visible)) != Some(visible) {
             host.webview_visibility(&server.panel_id, visible);
         }
@@ -153,7 +207,7 @@ impl EmbeddedPanel {
             host.post_webview_message(&server.panel_id, message);
         }
         drop(incoming);
-        if !self.ready.get() {
+        if !self.ready.get() || self.error.borrow().is_some() {
             return;
         }
         let Some(controller) = self.controller.borrow().clone() else {
@@ -164,13 +218,20 @@ impl EmbeddedPanel {
             let Ok(webview) = controller.CoreWebView2() else {
                 return;
             };
-            for message in server.take_outbound() {
-                if message["__nakroth_reload"] == true {
-                    self.ready.set(false);
-                    let _ = webview.Reload();
-                    return;
+            let batch = server.take_outbound();
+            if batch.reload {
+                self.ready.set(false);
+                if let Err(e) = webview.Reload() { self.fail(e.to_string()); }
+                return;
+            }
+            if batch.theme.is_some() || !batch.messages.is_empty() {
+                let json = match serde_json::to_string(&batch) {
+                    Ok(json) => json,
+                    Err(error) => { self.fail(error.to_string()); return; }
+                };
+                if let Err(e) = webview.PostWebMessageAsJson(&HSTRING::from(json)) {
+                    self.fail(format!("WebView2 message delivery failed. {e}"));
                 }
-                let _ = webview.PostWebMessageAsJson(&HSTRING::from(message.to_string()));
             }
         }
     }
@@ -195,6 +256,34 @@ impl EmbeddedPanel {
                 })),
                 &mut token,
             )?;
+            let weak = Rc::downgrade(self);
+            webview.add_NavigationCompleted(&webview2_com::NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                if let (Some(panel), Some(args)) = (weak.upgrade(), args) {
+                    let mut succeeded = webview_windows::core::BOOL::default();
+                    args.IsSuccess(&mut succeeded)?;
+                    if !succeeded.as_bool() {
+                        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+                        let mut status = Default::default();
+                        args.WebErrorStatus(&mut status)?;
+                        if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                            panel.fail(format!("Navigation failed (WebView2 status {}).", status.0));
+                        }
+                    }
+                }
+                Ok(())
+            })), &mut token)?;
+            let weak = Rc::downgrade(self);
+            webview.add_ProcessFailed(&webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED};
+                if let (Some(panel), Some(args)) = (weak.upgrade(), args) {
+                    let mut kind = Default::default();
+                    args.ProcessFailedKind(&mut kind)?;
+                    if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                        panel.fail("The WebView2 renderer exited.".into());
+                    }
+                }
+                Ok(())
+            })), &mut token)?;
             let expected = url.to_owned();
             let weak = Rc::downgrade(self);
             webview.add_WebMessageReceived(
@@ -215,10 +304,9 @@ impl EmbeddedPanel {
                     }
                     if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text) {
                         if body["kind"] == "resourceError" {
-                            *panel.error.borrow_mut() = Some("An extension script failed to load. Close the tab and reopen the extension to retry.".into());
-                            panel.hide();
+                            panel.fail("An extension script failed to load.".into());
                         }
-                        if body["kind"] == "ready" {
+                        if body["kind"] == "ready" && panel.error.borrow().is_none() {
                             panel.ready.set(true);
                         }
                         if body["kind"] == "message" && panel.inbound.borrow().len() < 256 {
@@ -255,6 +343,9 @@ impl EmbeddedPanel {
 }
 
 #[cfg(test)]
+mod gpui_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -262,6 +353,31 @@ mod tests {
     use vsix_ext::webview_host::WebviewBridgeServer;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::WindowsAndMessaging::*;
+
+    #[test]
+    fn zero_sized_panel_waits_for_layout_before_counting_timeout() {
+        let panel=EmbeddedPanel::default();
+        panel.layout_pending.set(true);
+        panel.waiting_since.set(Some(Instant::now()-Duration::from_secs(21)));
+        assert!(!panel.poll_state(true));
+        assert!(panel.error.borrow().is_none() && panel.waiting_since.get().is_none());
+        panel.layout_pending.set(false);
+        panel.poll_state(true);
+        assert!(panel.waiting_since.get().is_some());
+    }
+
+    #[test]
+    fn nk40_wait_is_bounded_and_only_counts_visible_time() {
+        let p = EmbeddedPanel::default();
+        assert!(!p.poll_state(true));
+        p.waiting_since.set(Some(Instant::now()-Duration::from_secs(16)));
+        assert!(!p.poll_state(false));
+        assert!(!p.poll_state(true));
+        p.waiting_since.set(Some(Instant::now()-Duration::from_secs(16)));
+        assert!(p.poll_state(true));
+        assert!(p.error.borrow().is_some());
+        assert!(!p.poll_state(true));
+    }
 
     #[test]
     fn installed_panel_renders_controls_in_webview2() {
@@ -300,6 +416,9 @@ mod tests {
                             assert!(owner.eq_ignore_ascii_case(&id));
                             server = Some(WebviewBridgeServer::start(panel_id,title,String::new(),uuid::Uuid::new_v4().simple().to_string(),vec![ext.clone()]).unwrap());
                         }
+                        NodeHostEvent::WebviewMeta { panel_id, field, value } if field == "options" => {
+                            if let Some(srv) = server.as_ref().filter(|srv| srv.panel_id == panel_id) { srv.set_options(&value); }
+                        }
                         NodeHostEvent::WebviewHtml {html,..} => {
                             let srv = server.as_ref().unwrap();
                             srv.set_html(html);
@@ -326,7 +445,7 @@ mod tests {
                         _ => {}
                     }
                 }
-                if let Some(s) = &server { panel.forward(&host, s); }
+                if let Some(s) = &server { panel.forward(&host, s, true); }
                 assert!(host.is_alive(), "extension host exited");
                 assert!(panel.error.borrow().is_none(), "{:?}", panel.error.borrow());
                 if last_probe.elapsed().as_millis() > 300 && panel.ready.get() {

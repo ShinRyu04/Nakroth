@@ -1,8 +1,12 @@
 mod activation_events;
+mod zed_manifest;
+pub mod zed;
 mod upstream_host;
+mod syntax;
 pub mod snippet;
 pub mod environment_collection;
 pub mod debugger;
+pub mod decorations;
 pub mod launch;
 pub mod icon_theme;
 pub mod market;
@@ -101,6 +105,39 @@ fn valid_vsix_manifest_component(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
 }
 
+pub fn builtin_root() -> Option<PathBuf> {
+    let rel="third-party/rscode/builtin";
+    let exe=std::env::current_exe().ok()?;
+    let base=exe.parent()?;
+    [base.join(rel),base.join("resources").join(rel),
+        #[cfg(target_os="macos")]
+        base.join("../Resources").join(rel),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)]
+        .into_iter().find(|p| p.join("rscode-theme/package.json").is_file())
+}
+
+pub fn is_builtin(dir:&Path)->bool {
+    dir.parent().and_then(Path::file_name).is_some_and(|s|s=="builtin") &&
+        dir.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|s|s=="rscode")
+}
+
+pub(crate) fn catalog_dirs(root:&Path)->Vec<PathBuf> {
+    let users=installed_extension_dirs(root);
+    let Some(base)=builtin_root() else {return users};
+    let identity=|dir:&Path| -> Option<String> {
+        let m:Value=serde_json::from_slice(&fs::read(dir.join("package.json")).ok()?).ok()?;
+        Some(format!("{}.{}",m["publisher"].as_str()?,m["name"].as_str()?).to_ascii_lowercase())
+    };
+    let overrides=users.iter().filter_map(|dir|identity(dir)).collect::<std::collections::HashSet<_>>();
+    let mut dirs=Vec::new();
+    for name in ["apache","blood","zed-support","dotenv-intellisense","intl-peek","liquid-glass","rscode-theme","language-pack-id","language-pack-nb","language-pack-vi"] {
+        let dir=base.join(name);
+        if identity(&dir).is_some_and(|key|!overrides.contains(&key)) {dirs.push(dir);}
+    }
+    dirs.extend(users);
+    dirs
+}
+
 /// Returns one complete installation per extension ID, choosing the newest numeric version.
 /// Interrupted install/replace directories must never become active extensions.
 pub(crate) fn installed_extension_dirs(root: &Path) -> Vec<PathBuf> {
@@ -111,22 +148,19 @@ pub(crate) fn installed_extension_dirs(root: &Path) -> Vec<PathBuf> {
         if !dir.is_dir() || entry.file_name().to_string_lossy().starts_with(".nakroth-") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(dir.join("package.json")) else { continue };
-        let Ok(pkg) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(pkg) = zed_manifest::manifest(&dir, false) else { continue };
         let publisher = pkg.get("publisher").and_then(Value::as_str).unwrap_or("local");
         let name = pkg.get("name").and_then(Value::as_str).unwrap_or("ext");
         let version = pkg.get("version").and_then(Value::as_str).unwrap_or("0.0.0");
         let id = format!("{publisher}.{name}").to_ascii_lowercase();
-        let numeric = |v: &str| v.split(['.', '-']).take(3)
-            .map(|s| s.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-        let replace = chosen.get(&id).is_none_or(|(old, _)| {
-            let new_core = numeric(version);
-            let old_core = numeric(old);
-            new_core > old_core || (new_core == old_core && {
-                let new_stable = !version.contains('-');
-                let old_stable = !old.contains('-');
-                new_stable > old_stable || (new_stable == old_stable && version > old.as_str())
-            })
+        let replace = chosen.get(&id).is_none_or(|(old, old_dir)| {
+            let order = match (semver::Version::parse(version), semver::Version::parse(old)) {
+                (Ok(new), Ok(old)) => new.cmp_precedence(&old),
+                (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                (Err(_), Err(_)) => version.cmp(old),
+            };
+            order.then_with(|| dir.cmp(old_dir)).is_gt()
         });
         if replace { chosen.insert(id, (version.to_string(), dir)); }
     }
@@ -138,7 +172,7 @@ pub(crate) fn installed_extension_dirs(root: &Path) -> Vec<PathBuf> {
 /// Extracts a local `.vsix` package (ZIP with `extension/package.json`) into `extensions_root`
 /// and parses `contributes` natively in Rust without Node.js!
 pub fn install_local_vsix(vsix_path: &Path, extensions_root: &Path) -> Result<InstalledVsixExtension> {
-    install_checked_vsix(vsix_path, extensions_root, None)
+    install_checked_vsix(vsix_path, extensions_root, None, None)
 }
 
 fn resolve_main(dir: &Path, main: &str) -> Option<PathBuf> {
@@ -156,7 +190,14 @@ fn resolve_main(dir: &Path, main: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file() && p.canonicalize().is_ok_and(|actual| actual.starts_with(&root)))
 }
 
-fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Option<(&str, &str)>) -> Result<InstalledVsixExtension> {
+fn lock_extension_changes(root: &Path) -> Result<File> {
+    let lock = File::options().read(true).write(true).create(true).truncate(false)
+        .open(root.join(".nakroth-install.lock"))?;
+    lock.try_lock().context("Could not lock extension directory for changes")?;
+    Ok(lock)
+}
+
+fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Option<(&str, &str, bool)>, previous: Option<(&str, bool)>) -> Result<InstalledVsixExtension> {
     let f = File::open(vsix_path).with_context(|| format!("failed to open {}", vsix_path.display()))?;
     let mut archive = zip::ZipArchive::new(f)?;
 
@@ -178,11 +219,19 @@ fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Opti
         anyhow::bail!("VSIX manifest contains an invalid publisher, name, or version");
     }
     let id = format!("{publisher}.{name}");
-    if let Some((expected_id, expected_version)) = expected {
-        anyhow::ensure!(id.eq_ignore_ascii_case(expected_id), "Downloaded extension ID does not match {expected_id}");
+    if let Some((expected_id, expected_version, _)) = expected {
+        anyhow::ensure!(pkg_json["publisher"].is_string() && pkg_json["name"].is_string()
+            && pkg_json["version"].is_string() && id.eq_ignore_ascii_case(expected_id),
+            "Downloaded extension ID or version is missing or does not match {expected_id}");
         anyhow::ensure!(expected_version == "latest" || version == expected_version, "Downloaded extension version does not match {expected_version}");
     }
     let install_dir = extensions_root.join(format!("{id}-{version}"));
+    if let Some((previous, _)) = previous {
+        let engine = pkg_json["engines"]["vscode"].as_str().context("Missing VS Code engine requirement")?;
+        anyhow::ensure!(market::engine_compatible(engine), "Incompatible VS Code engine: {engine}");
+        let target = semver::Version::parse(&version)?;
+        anyhow::ensure!(target.pre.is_empty() && target.cmp_precedence(&semver::Version::parse(previous)?).is_gt(), "Update is not a newer stable version");
+    }
     fs::create_dir_all(extensions_root)?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -191,7 +240,7 @@ fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Opti
     let backup_dir = extensions_root.join(format!(".nakroth-backup-{id}-{nonce}"));
     fs::create_dir(&staging_dir)?;
 
-    let extraction = (|| -> Result<()> {
+    let extraction = (|| -> Result<File> {
         let mut total = 0u64;
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
@@ -216,17 +265,36 @@ fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Opti
                 std::io::copy(&mut file, &mut out)?;
             }
         }
+        let origin = match expected {
+            Some((_, _, true)) => "marketplace",
+            Some(_) => "other",
+            None => "local",
+        };
+        fs::write(staging_dir.join(".nakroth-source"), origin)?;
         if let Some(main) = pkg_json.get("main") {
             let entry = main.as_str().context("Invalid JS entry point")?;
             anyhow::ensure!(resolve_main(&staging_dir, entry).is_some(), "Missing or invalid JS entry point: {entry}");
         }
-        Ok(())
+        let lock = lock_extension_changes(extensions_root)?;
+        if let Some((previous, require_marketplace)) = previous {
+            let folder = format!("{id}-{previous}");
+            let dir = installed_extension_dirs(extensions_root).into_iter().find(|dir| {
+                dir.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&folder))
+            }).context("Installed version changed, check for updates again")?;
+            let current: Value = serde_json::from_slice(&fs::read(dir.join("package.json"))?)?;
+            let source = market::marketplace_source(&dir);
+            anyhow::ensure!(current["version"] == previous
+                && current["publisher"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&publisher))
+                && current["name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&name))
+                && source == Some(require_marketplace)
+                && !install_dir.try_exists()?, "Installation changed, check for updates again");
+        }
+        Ok(lock)
     })();
-    if let Err(error) = extraction {
+    let _lock = extraction.inspect_err(|_| {
         let _ = fs::remove_dir_all(&staging_dir);
-        return Err(error);
-    }
-    let had_previous = install_dir.exists();
+    })?;
+    let had_previous = previous.is_none() && install_dir.exists();
     if had_previous {
         if let Err(error) = fs::rename(&install_dir, &backup_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -235,7 +303,10 @@ fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Opti
     }
     if let Err(error) = fs::rename(&staging_dir, &install_dir) {
         if had_previous {
-            let _ = fs::rename(&backup_dir, &install_dir);
+            if let Err(restore) = fs::rename(&backup_dir, &install_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                anyhow::bail!("Install failed: {error}. Could not restore {}: {restore}", backup_dir.display());
+            }
         }
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(error.into());
@@ -288,6 +359,7 @@ fn install_checked_vsix(vsix_path: &Path, extensions_root: &Path, expected: Opti
 }
 
 pub fn remove_installed_versions(root: &Path, id: &str) -> Result<()> {
+    let _lock = lock_extension_changes(root)?;
     let mut found = false;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -308,6 +380,8 @@ pub fn remove_installed_versions(root: &Path, id: &str) -> Result<()> {
 
 pub fn uninstall_extension(ext: &InstalledVsixExtension) -> Result<()> {
     if ext.install_dir.exists() {
+        let root = ext.install_dir.parent().context("Missing extension root")?;
+        let _lock = lock_extension_changes(root)?;
         fs::remove_dir_all(&ext.install_dir)?;
     }
     Ok(())
@@ -335,6 +409,63 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn update_preserves_previous_files_and_rejects_stale_or_incompatible_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let previous = root.path().join("demo.tool-1.0.0");
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join("package.json"), br#"{"publisher":"demo","name":"tool","version":"1.0.0"}"#).unwrap();
+        fs::write(previous.join("data"), "preserved").unwrap();
+        let archive_path = root.path().join("update.vsix");
+        let install = |engine: &str, from: &str| {
+            let mut archive = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+            archive.start_file("extension/package.json", zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(json!({"publisher":"demo","name":"tool","version":"1.1.0","engines":{"vscode":engine}}).to_string().as_bytes()).unwrap();
+            archive.finish().unwrap();
+            install_checked_vsix(&archive_path, root.path(), Some(("demo.tool", "1.1.0", true)), Some((from, true)))
+        };
+        assert!(install("^1.999.0", "1.0.0").is_err());
+        assert!(install("*", "0.9.0").is_err());
+        assert!(install("*", "1.0.0").is_err());
+        fs::write(previous.join(".nakroth-source"), "local").unwrap();
+        assert!(install("*", "1.0.0").is_err());
+        fs::write(previous.join(".nakroth-source"), "marketplace").unwrap();
+        let updated = install("*", "1.0.0").unwrap();
+        assert_eq!(fs::read_to_string(previous.join("data")).unwrap(), "preserved");
+        assert_eq!(fs::read_to_string(updated.install_dir.join(".nakroth-source")).unwrap(), "marketplace");
+        assert_eq!(installed_extension_dirs(root.path()), vec![updated.install_dir]);
+    }
+
+    #[test]
+    fn update_rejects_changed_source_and_invalid_identity_before_publish() {
+        let root = tempfile::tempdir().unwrap();
+        let previous = root.path().join("demo.tool-1.0.0");
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join("package.json"), br#"{"publisher":"demo","name":"tool","version":"1.0.0"}"#).unwrap();
+        fs::write(previous.join(".nakroth-source"), "marketplace").unwrap();
+        let archive_path = root.path().join("update.vsix");
+        let install = |manifest: Value, verified: bool| {
+            let mut zip = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+            zip.start_file("extension/package.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(manifest.to_string().as_bytes()).unwrap();
+            zip.finish().unwrap();
+            install_checked_vsix(&archive_path, root.path(), Some(("demo.tool", "1.1.0", true)), Some(("1.0.0", verified)))
+        };
+        let valid = json!({"publisher":"Demo","name":"Tool","version":"1.1.0","engines":{"vscode":"*"}});
+        assert!(install(valid.clone(), false).is_err());
+        for (key, value) in [("publisher", "other"), ("name", "tool-alt"), ("version", "1.2.0"), ("main", "./missing.js")] {
+            let mut broken = valid.clone();
+            broken[key] = json!(value);
+            assert!(install(broken, true).is_err());
+        }
+        let lock = lock_extension_changes(root.path()).unwrap();
+        assert!(install(valid.clone(), true).is_err());
+        drop(lock);
+        assert_eq!(installed_extension_dirs(root.path()), vec![previous]);
+        assert!(!fs::read_dir(root.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".nakroth-staging-")));
+        assert!(install(valid, true).is_ok());
+    }
 
     #[test]
     fn broken_js_installation_never_replaces_the_previous_version() {

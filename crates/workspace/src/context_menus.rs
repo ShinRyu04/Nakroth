@@ -23,6 +23,72 @@ pub enum ActiveContextMenu {
     },
 }
 
+#[cfg(test)]
+#[test]
+fn nk07_delete_requires_matching_confirmation_inside_workspace() {
+    let target = (PathBuf::from("project/src"), true);
+    let root = std::path::Path::new("project");
+    assert!(!delete_target_matches(root, None, &target));
+    assert!(!delete_target_matches(root, Some(&(target.0.clone(), false)), &target));
+    assert!(!delete_target_matches(root, Some(&("project/other".into(), true)), &target));
+    assert!(delete_target_matches(root, Some(&target), &target));
+    for path in ["project", "project/../other", "project2/src"] {
+        let invalid = (PathBuf::from(path), true);
+        assert!(!delete_target_matches(root, Some(&invalid), &invalid));
+    }
+}
+
+fn delete_target_matches(root: &std::path::Path, pending: Option<&(PathBuf, bool)>, target: &(PathBuf, bool)) -> bool {
+    pending == Some(target) && target.0.strip_prefix(root).is_ok_and(|relative| {
+        !relative.as_os_str().is_empty() && relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    })
+}
+
+pub(super) fn render_delete_confirmation(
+    ws: &NakrothRootWindow,
+    target: &(PathBuf, bool),
+    cx: &mut Context<NakrothRootWindow>,
+) -> Div {
+    let t = &ws.theme;
+    let target = target.clone();
+    let message = if target.1 { "Permanently delete this folder and all its contents?" }
+        else { "Permanently delete this file?" };
+    div().absolute().inset_0().bg(gpui::rgba(0x00000099)).flex().items_center().justify_center().occlude()
+        .child(v_flex().w(px(440.0)).p(px(18.0)).gap(px(12.0)).rounded(px(10.0)).bg(t.bg_popover)
+            .child(div().text_color(t.text_primary).child(message))
+            .child(div().text_size(px(12.0)).text_color(t.text_secondary).child(target.0.display().to_string()))
+            .child(h_flex().w_full().justify_end().gap(px(8.0))
+                .child(div().px(px(12.0)).py(px(6.0)).rounded(px(6.0)).bg(t.bg_elevated)
+                    .text_color(t.text_primary).cursor_pointer().child("Cancel")
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pending_delete = None;
+                        cx.notify();
+                    })))
+                .child(div().px(px(12.0)).py(px(6.0)).rounded(px(6.0)).bg(t.bg_elevated)
+                    .text_color(t.accent_danger).cursor_pointer().child("Delete Permanently")
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let root = std::path::Path::new(&this.project_path);
+                        if !delete_target_matches(root, this.pending_delete.as_ref(), &target) { return; }
+                        this.pending_delete = None;
+                        let (path, is_dir) = &target;
+                        let result = if *is_dir { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+                        let message = match result {
+                            Ok(()) => format!("Deleted {}", path.display()),
+                            Err(e) => format!("Could not delete {}: {e}", path.display()),
+                        };
+                        let _ = this.explorer.refresh();
+                        for idx in (0..this.open_tabs.len()).rev() {
+                            if crate::v113_features::watch_affects(&this.open_tabs[idx].path, path) {
+                                this.reconcile_disk(idx, false);
+                            }
+                        }
+                        this.ai_done_toast = Some((message, std::time::Instant::now()));
+                        cx.notify();
+                    })))))
+}
+
 pub fn render_context_menu_overlay(
     ws: &NakrothRootWindow,
     menu: &ActiveContextMenu,
@@ -264,18 +330,7 @@ pub fn render_context_menu_overlay(
                     "Del",
                     true,
                     Box::new(move |this, _cx| {
-                        let ok = if dir_flag {
-                            std::fs::remove_dir_all(&p_del).is_ok()
-                        } else {
-                            std::fs::remove_file(&p_del).is_ok()
-                        };
-                        if ok {
-                            let _ = this.explorer.refresh();
-                            this.ai_done_toast = Some((
-                                format!("Deleted {}", p_del.file_name().and_then(|n| n.to_str()).unwrap_or("")),
-                                std::time::Instant::now(),
-                            ));
-                        }
+                        this.pending_delete = Some((p_del.clone(), dir_flag));
                     }),
                 ));
         }

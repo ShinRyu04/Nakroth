@@ -20,6 +20,7 @@ pub fn render_left_rail(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
         .pb(px(10.0))
         .items_center()
         .gap(px(4.0));
+    bottom_icons = bottom_icons.children(ws.rail_extensions(cx));
     for &(act, tooltip, svg_path) in LeftRailActivity::all_bottom_icons() {
         let no_standalone = ws.standalone_page == crate::StandalonePage::None;
         let active = match act {
@@ -98,7 +99,6 @@ pub fn render_left_rail(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                             if this.settings_open {
                                 this.settings_open = false;
                             } else {
-                                this.refresh_agents_mcp_and_skills();
                                 this.open_settings_tab(SettingsTab::General);
                             }
                         }
@@ -108,7 +108,7 @@ pub fn render_left_rail(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                                 this.standalone_page = crate::StandalonePage::None;
                             } else {
                                 this.standalone_page = crate::StandalonePage::Extensions;
-                                this.refresh_installed_extensions();
+                                this.refresh_extension_catalog();
                                 if this.marketplace_items.is_empty() && !this.ext_loading {
                                     this.fetch_marketplace_async(cx);
                                 }

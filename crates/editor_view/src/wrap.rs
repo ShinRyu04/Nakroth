@@ -101,6 +101,14 @@ fn advance(glyph: &str, col: usize, tab: usize) -> usize {
     if glyph == "\t" { tab.max(1) - col % tab.max(1) } else { glyph.width() }
 }
 
+pub fn grapheme_cells(text: &str, tab: usize) -> impl Iterator<Item = (usize, &str, Range<usize>)> {
+    text.grapheme_indices(true).scan(0, move |col, (byte, glyph)| {
+        let start = *col;
+        *col += advance(glyph, start, tab);
+        Some((byte, glyph, start..*col))
+    })
+}
+
 pub fn display_width(text: &str, tab: usize) -> usize {
     if text.is_ascii() && !text.contains('\t') { return text.len(); }
     text.graphemes(true).fold(0, |n, g| n + advance(g, n, tab))
@@ -117,8 +125,93 @@ pub fn byte_at_cell(text: &str, target: usize, tab: usize) -> usize {
     text.len()
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
+pub struct InlineSpan {
+    pub id: usize,
+    pub display: Range<usize>,
+    source: Range<usize>,
+    // Only replacement text needs interior caret positions. Insertions have one source anchor.
+    boundaries: Vec<(usize, usize)>,
+}
+
+#[derive(Debug)]
+pub struct ProjectedLine {
+    pub text: String,
+    pub spans: Vec<InlineSpan>,
+}
+
+impl ProjectedLine {
+    pub fn new(source: &str, mut edits: Vec<(Range<usize>, &str, usize)>) -> Self {
+        edits.sort_by_key(|(range, _, _)| (range.start, range.end));
+        let mut text = String::with_capacity(source.len());
+        let mut spans = Vec::with_capacity(edits.len());
+        let mut cursor = 0;
+        for (range, label, id) in edits {
+            let Some(original) = source.get(range.clone()) else { continue };
+            if range.start < cursor || label.is_empty() { continue; }
+            text.push_str(&source[cursor..range.start]);
+            let start = text.len();
+            text.push_str(label);
+            let mut boundaries = Vec::new();
+            if !original.is_empty() {
+                let glyphs: Vec<_> = label.grapheme_indices(true).map(|(i, _)| i).collect();
+                let count = original.graphemes(true).count();
+                for (i, (byte, _)) in original.grapheme_indices(true).enumerate() {
+                    let col = i * glyphs.len() / count;
+                    if boundaries.last().is_none_or(|&(_, x)| x != start + glyphs[col]) {
+                        boundaries.push((range.start + byte, start + glyphs[col]));
+                    }
+                }
+                boundaries.push((range.end, text.len()));
+            }
+            cursor = range.end;
+            spans.push(InlineSpan { id, display: start..text.len(), source: range, boundaries });
+        }
+        text.push_str(&source[cursor..]);
+        Self { text, spans }
+    }
+
+    pub fn display_byte(&self, byte: usize) -> usize {
+        let count = self.spans.partition_point(|s| s.source.end < byte || (s.source.end == byte && !s.source.is_empty()));
+        if let Some(span) = self.spans.get(count).filter(|s| s.source.contains(&byte)) {
+            let i = span.boundaries.partition_point(|&(b, _)| b <= byte);
+            return span.boundaries[i - 1].1;
+        }
+        if count == 0 { return byte; }
+        let prev = &self.spans[count - 1];
+        prev.display.end + (byte - prev.source.end)
+    }
+
+    pub fn display_range(&self, range: Range<usize>) -> Range<usize> {
+        let mut start = self.display_byte(range.start);
+        if !range.is_empty() {
+            let end = self.spans.partition_point(|s| s.source.end <= range.start);
+            if let Some(span) = self.spans[..end].last().filter(|s| s.source.start == range.start) {
+                start = span.display.end;
+            }
+        }
+        start..self.display_byte(range.end)
+    }
+
+    pub fn source_byte(&self, byte: usize) -> usize {
+        let count = self.spans.partition_point(|s| s.display.end <= byte);
+        if let Some(span) = self.spans.get(count).filter(|s| s.display.contains(&byte)) {
+            if span.source.is_empty() { return span.source.start; }
+            let i = span.boundaries.partition_point(|&(_, x)| x <= byte);
+            let (left, x) = span.boundaries[i - 1];
+            let (right, y) = span.boundaries[i];
+            return if byte - x < y - byte { left } else { right };
+        }
+        if count == 0 { return byte; }
+        let prev = &self.spans[count - 1];
+        prev.source.end + (byte - prev.display.end)
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Layout {
+    projections: Arc<std::collections::BTreeMap<usize, ProjectedLine>>,
+    pub projected_width: usize,
     starts: Arc<[usize]>,
     pub total: usize,
     pub cols: usize,
@@ -128,7 +221,7 @@ pub struct Layout {
 impl Layout {
     pub fn new(buffer: &TextBuffer, cols: usize, tab: usize) -> Self {
         if cols == 0 {
-            return Self { starts: Arc::default(), total: buffer.len_lines(), cols, tab };
+            return Self { total: buffer.len_lines(), cols, tab, ..Self::default() };
         }
         let mut starts = Vec::with_capacity(buffer.len_lines()+1);
         let mut total = 0;
@@ -148,7 +241,31 @@ impl Layout {
             };
         }
         starts.push(total);
-        Self { starts: starts.into(), total, cols, tab }
+        Self { starts: starts.into(), total, cols, tab, ..Self::default() }
+    }
+
+    pub fn project(&mut self, lines: std::collections::BTreeMap<usize, ProjectedLine>, buffer: &TextBuffer) {
+        if lines.is_empty() { return; }
+        self.projected_width = lines.values().map(|line| display_width(&line.text, self.tab)).max().unwrap_or(0);
+        if self.cols != 0 {
+            let starts = Arc::make_mut(&mut self.starts);
+            let mut cursor = 0;
+            let mut delta = 0isize;
+            for (&row, line) in lines.range(..buffer.len_lines()) {
+                let count = LineWrapper::with_tab(&line.text, self.cols, self.tab).visual_line_count();
+                let previous = starts[row + 1] - starts[row];
+                for start in &mut starts[cursor..=row] { *start = start.saturating_add_signed(delta); }
+                cursor = row + 1;
+                delta += count as isize - previous as isize;
+            }
+            for start in &mut starts[cursor..] { *start = start.saturating_add_signed(delta); }
+            self.total = self.total.saturating_add_signed(delta);
+        }
+        self.projections = Arc::new(lines);
+    }
+
+    pub fn projection(&self, row: usize) -> Option<&ProjectedLine> {
+        self.projections.get(&row)
     }
 
     pub fn top(&self, row: usize) -> usize {
@@ -166,20 +283,27 @@ impl Layout {
     }
 
     pub fn position(&self, buffer: &TextBuffer, pt: editor_core::Point) -> (usize, usize) {
-        let text = buffer.line_text(pt.row);
-        let (local,col) = self.segments(&text).visual_position(pt.column);
+        let (local, col) = if let Some(line) = self.projection(pt.row) {
+            self.segments(&line.text).visual_position(line.display_byte(pt.column))
+        } else {
+            self.segments(&buffer.line_text(pt.row)).visual_position(pt.column)
+        };
         (self.top(pt.row) + local, col)
     }
 
     pub fn hit(&self, buffer: &TextBuffer, visual: usize, col: usize) -> editor_core::Point {
         let row = self.source_row(visual);
-        let line = self.segments(&buffer.line_text(row));
+        let projected = self.projection(row);
+        let line = match projected {
+            Some(line) => self.segments(&line.text),
+            None => self.segments(&buffer.line_text(row)),
+        };
         let part = visual.saturating_sub(self.top(row)).min(line.visual_line_count()-1);
         let mut column = line.logical_byte(part, col);
         if part+1 < line.visual_line_count() && column == line.ranges[part].end {
             column = line.line[..column].grapheme_indices(true).next_back().map_or(0, |(i,_)| i);
         }
-        editor_core::Point { row, column }
+        editor_core::Point { row, column: projected.map_or(column, |p| p.source_byte(column)) }
     }
 
     pub fn reveal(&self, viewport: &mut super::ViewportMetrics, (row,col): (usize,usize), visible: usize,
@@ -249,6 +373,32 @@ mod tests {
             ("main.rs", "pub fn ensure_editor_cursor_visible(&mut self) { let viewport = self.open_tabs.get_mut(idx).map(|tab| &mut tab.viewport); if let Some(v) = viewport { v.scroll_offset_x = caret_x; } }"),
             ("script.py", "def build_wrapped_segments(line: str, max_cols: int, preserve_indent: bool = True) -> list[str]:\n    return [part for part in split_inclusive(line, ' ') if part]"),
         ]
+    }
+
+    #[test]
+    fn inline_replacements_wrap_and_map_clicks_to_original_graphemes() {
+        let source = "😀abc\t界";
+        let buffer = TextBuffer::from_str(BufferId(4), &format!("{source}\nnext"));
+        for cols in [0, 6, 12] {
+            let projection = ProjectedLine::new(source, vec![(4..7, "long e\u{301} translation", 0), (7..7, "!", 1)]);
+            assert_eq!(projection.text, "😀long e\u{301} translation!\t界");
+            assert_eq!(&projection.text[projection.display_range(4..7)], "long e\u{301} translation");
+            assert_eq!(&projection.text[projection.display_range(7..8)], "\t");
+            assert_eq!(projection.display_byte(7), "😀long e\u{301} translation".len());
+            let mut layout = Layout::new(&buffer, cols, 4);
+            layout.project([(0, projection)].into(), &buffer);
+            let visible = &layout.projection(0).unwrap().text;
+            assert_eq!(layout.top(1), layout.segments(visible).visual_line_count());
+            assert_eq!(layout.total, layout.top(1) + 1);
+            assert_eq!(layout.source_row(layout.top(1)), 1);
+            for column in [0, 4, 5, 6, 7, 8, source.len()] {
+                let point = editor_core::Point { row: 0, column };
+                let (row, col) = layout.position(&buffer, point);
+                assert_eq!(layout.hit(&buffer, row, col), point);
+            }
+            assert_eq!(layout.projected_width, display_width(visible, 4));
+            assert_eq!(buffer.line_text(0), source);
+        }
     }
 
     #[test]

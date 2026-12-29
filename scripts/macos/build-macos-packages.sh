@@ -28,6 +28,7 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 install -m 755 "${ROOT}/target/release/nakroth" "${APP_BUNDLE}/Contents/MacOS/nakroth"
+cp -R "${ROOT}/third-party" "${APP_BUNDLE}/Contents/Resources/third-party"
 install -m 755 "${ROOT}/target/release/nakroth-cli" "${APP_BUNDLE}/Contents/MacOS/nakroth-cli"
 install -m 755 "${ROOT}/target/release/nakroth-remote-server" "${APP_BUNDLE}/Contents/MacOS/nakroth-remote-server"
 

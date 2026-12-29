@@ -71,7 +71,7 @@ impl LanguageId {
             "sql" => Self::Sql,
             "sh" | "bash" | "zsh" => Self::Bash,
             "ps1" | "psm1" | "powershell" => Self::PowerShell,
-            "md" | "markdown" => Self::Markdown,
+            "md" | "mdx" | "markdown" => Self::Markdown,
             "flux" => Self::Flux,
             _ => Self::PlainText,
         }

@@ -11,7 +11,6 @@ pub(super) struct Registries {
     pub serializers: HashMap<String, Value>,
     pub notebooks: HashMap<u64, String>,
     pub custom_editors: HashMap<String, String>,
-    pub debug_factories: HashMap<u64, String>,
 }
 
 impl Session {
@@ -45,15 +44,39 @@ impl Session {
                     } else { state[method] = get(1); }
                 }
             }
+            ("MainThreadTreeViews", "$resolveDropFileData") => {
+                let Some(resource) = self.workbench.dropped_file(&text(0), &text(1), &text(2)) else {
+                    self.wb_error(req, "Drop item unavailable")?;
+                    return Ok(true);
+                };
+                return self.files.dispatch(req, "MainThreadFileSystem", "$readFile", &[Arg::Json(resource.clone())]);
+            }
             ("MainThreadTreeViews", "$registerTreeViewDataProvider" | "$registerTreeDataProvider") => {
                 self.registry.trees.insert(text(0), json!({"options":get(1)}));
+                let seq = self.request("ExtHostTreeViews", "$hasResolve", vec![get(0)])?;
+                self.workbench.resolve_support.insert(seq, text(0));
+                self.emit(Event::Tree { view:text(0), parent:None, data:json!({"event":"$options", "options":get(1)}) });
             }
             ("MainThreadTreeViews", "$setChildren" | "$setMessage" | "$setTitle" | "$setBadge" | "$refresh" | "$collapse" | "$reveal") => {
+                if matches!(method, "$refresh" | "$collapse") {
+                    self.cancel_tree_resolutions(&text(0))?;
+                    self.cancel_tree_drags(&text(0))?;
+                    self.workbench.invalidate_tree(&text(0), None);
+                }
                 if let Some(tree) = self.registry.trees.get_mut(&text(0)) {
                     tree[method] = get(if method == "$setChildren" { 2 } else { 1 });
+                    self.emit(Event::Tree { view: text(0),parent:None,data:json!({"event":method,"payload":get(1),"options":get(2)}) });
                 }
             }
-            ("MainThreadTreeViews", "$disposeTree" | "$unregisterTreeDataProvider") => { self.registry.trees.remove(&text(0)); }
+            ("MainThreadTreeViews", "$disposeTree" | "$unregisterTreeDataProvider") => {
+                self.workbench.invalidate_tree(&text(0), None);
+                self.cancel_tree_drags(&text(0))?;
+                self.cancel_tree_resolutions(&text(0))?;
+                let view = text(0);
+                self.workbench.resolve_support.retain(|_, id| *id != view);
+                self.registry.trees.remove(&view);
+                self.emit(Event::Tree { view: text(0), parent: None, data: json!({"event":"$disposeTree"}) });
+            }
             ("MainThreadNotebook", "$registerNotebookSerializer") => {
                 if let Some(handle) = get(0).as_u64() { self.registry.notebooks.insert(handle,text(2)); }
             }
@@ -86,20 +109,12 @@ impl Session {
             ("MainThreadTesting", "$updateController" | "$publishDiff" | "$updateTestCollection" | "$appendTestResults" | "$setSelectedTests" | "$diffTests") => {
                 if let Some(controller) = self.registry.test_controllers.get_mut(&text(0)) { controller[method] = get(1); }
             }
-            ("MainThreadTask", "$executeTask") => reply = Reply::Json(json!({ "success": false })),
-            ("MainThreadTask", "$customExecutionComplete") => {}
-            ("MainThreadDebugService", "$registerDebugAdapterDescriptorFactory") => {
-                if let Some(handle) = get(1).as_u64() { self.registry.debug_factories.insert(handle, text(0)); }
+            ("MainThreadDecorations", "$registerDecorationProvider" | "$unregisterDecorationProvider" | "$onDidChange") => {
+                if let Some(handle) = get(0).as_u64() {
+                    self.file_provider_event(handle, method, &get(1))?;
+                }
             }
-            ("MainThreadDebugService", "$unregisterDebugAdapterDescriptorFactory") => {
-                if let Some(handle) = get(0).as_u64() { self.registry.debug_factories.remove(&handle); }
-            }
-            ("MainThreadDebugService", "$acceptDAMessage" | "$startDebugging" | "$registerDebugConfigurationProvider") => {}
-            ("MainThreadDecorations", "$registerDecorations" | "$unregisterDecorations") => {}
-            ("MainThreadDocumentContentProviders", "$registerTextContentProvider" | "$unregisterTextContentProvider" | "$onVirtualDocumentChange") => {}
-            ("MainThreadDocumentDiff", "$computeDocumentDiff") => reply = Reply::Json(json!([])),
             ("MainThreadEditorInsets", "$createEditorInsets") => {}
-            ("MainThreadEditorTabs", "$moveTab" | "$closeTab" | "$closeGroup") => {}
             ("MainThreadTimeline", "$registerTimelineProvider" | "$unregisterTimelineProvider") => {}
             ("MainThreadComments", "$registerCommentController" | "$unregisterCommentController" | "$updateCommentThread" | "$updateComments") => {}
             ("MainThreadQuickDiff", "$registerQuickDiffProvider" | "$createQuickDiffProvider") => {
@@ -113,9 +128,8 @@ impl Session {
             ("MainThreadQuickDiff", "$setQuickDiffProviderVisible") => {
                 if let Some(provider) = get(0).as_u64().and_then(|k| self.registry.quick_diff.get_mut(&k)) { provider["visible"] = get(1); }
             }
-            ("MainThreadFileSystemEventService", "$confirmParticipantEdits") => reply = Reply::Json(json!(true)),
             ("MainThreadTerminalShellIntegration", "$executeCommand") => {
-                self.emit(Event::TerminalCommand { name: text(0), text: text(1) });
+                self.terminal_request(method, get(0), get(1), true)?;
             }
             ("MainThreadTerminalService", "$setEnvironmentVariableCollection") => {
                 let entries = get(2);
@@ -123,14 +137,14 @@ impl Session {
                 self.files.save_terminal_env()?;
                 self.emit(Event::TerminalEnvironment { root: self.files.root().into(), collections: self.files.terminal_env.clone() });
             }
-            ("MainThreadTerminalService", "$createTerminal") => {
-                self.emit(Event::TerminalCommand { name: text(1), text: String::new() });
+            ("MainThreadTerminalService", "$createTerminal" | "$sendText" | "$show" | "$hide" | "$dispose"
+                | "$sendProcessData" | "$sendProcessExit" | "$sendProcessProperty" | "$sendProcessReady") => {
+                if !self.task_terminal(method, &get(0), &get(1))? {
+                    self.terminal_request(method, get(0), get(1), get(2) == true)?;
+                }
             }
-            ("MainThreadTerminalService", "$show" | "$hide" | "$dispose" | "$sendProcessData" | "$sendProcessProperty" | "$sendProcessReady" | "$sendProcessExit" | "$startSendingDataEvents" | "$stopSendingDataEvents" | "$startSendingCommandEvents" | "$stopSendingCommandEvents" | "$registerCompletionProvider" | "$unregisterCompletionProvider" | "$startLinkProvider" | "$stopLinkProvider" | "$registerProfileProvider" | "$unregisterProfileProvider") => {}
-            ("MainThreadLanguageFeatures", "$setLanguageConfiguration" | "$emitFoldingRangeEvent" | "$emitDocumentSemanticTokensEvent" | "$emitInlayHintsEvent" | "$emitCodeLensEvent" | "$emitInlineCompletionsChange" | "$emitInlineCompletionModelInfoChange" | "$resolvePasteFileData") => {}
-            ("MainThreadTextEditors", "$registerTextEditorDecorationType" | "$removeTextEditorDecorationType" | "$tryShowEditor" | "$tryHideEditor" | "$getDiffInformation" | "$trySetOptions" | "$trySetDecorations" | "$trySetDecorationsFast") => {
-                if method == "$getDiffInformation" { reply = Reply::Json(json!([])); }
-            }
+            ("MainThreadTerminalService", "$startSendingDataEvents" | "$stopSendingDataEvents" | "$startSendingCommandEvents" | "$stopSendingCommandEvents" | "$registerCompletionProvider" | "$unregisterCompletionProvider" | "$startLinkProvider" | "$stopLinkProvider" | "$registerProfileProvider" | "$unregisterProfileProvider") => {}
+            ("MainThreadLanguageFeatures", "$emitFoldingRangeEvent" | "$emitDocumentSemanticTokensEvent" | "$emitInlayHintsEvent" | "$emitCodeLensEvent" | "$emitInlineCompletionsChange" | "$emitInlineCompletionModelInfoChange" | "$resolvePasteFileData") => {}
             ("MainThreadWindow", "$openUri") => {
                 let uri = text(1);
                 let ok = uri.starts_with("https://") || uri.starts_with("http://");

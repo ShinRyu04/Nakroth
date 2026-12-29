@@ -202,9 +202,7 @@ pub fn render_left_sidebar(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
-                        let _ = this.explorer.refresh();
-                        this.refresh_git_state();
-                        this.refresh_tests_and_tasks();
+                        this.refresh_workspace_files();
                         cx.notify();
                     }),
                 )
@@ -563,6 +561,8 @@ fn render_explorer_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                     Rgba { a: 0.0, ..t.bg_panel }
                 };
 
+                let decoration = ws.file_decoration(&row.path, is_dir);
+                let text_col = decoration.and_then(|badge| crate::editor_decorations::color(&badge.color, t)).unwrap_or(text_col);
                 let path_ctx = row.path.clone();
                 let mut item = h_flex()
                     .h(px(ws.density_row_h(26.0)))
@@ -628,6 +628,13 @@ fn render_explorer_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
                             .child(row.name.clone()),
                     );
 
+                if let Some(badge) = decoration {
+                    let label = div().id(gpui::SharedString::from(format!("file-badge-{}", row.path.display())))
+                        .text_color(text_col).text_size(px(11.)).flex_shrink_0()
+                        .child(if badge.text.is_empty() { "\u{2022}".to_owned() } else { badge.text.clone() })
+                        .when(!badge.tooltip.is_empty(), |el| el.tooltip(ws.extension_tip(badge.tooltip.clone())));
+                    item = item.child(label);
+                }
                 if ws.is_path_dirty_git(&row.path) {
                     item = item.child(div().size(px(6.0)).rounded(px(3.0)).bg(t.accent_secondary));
                 }
@@ -3047,11 +3054,11 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                                     cx.listener(|this, _ev, _win, cx| {
                                         this.ext_tab_installed = true;
                                         this.ext_scroll = 0;
-                                        this.refresh_installed_extensions();
+                                        this.refresh_extension_catalog();
                                         cx.notify();
                                     }),
                                 )
-                                .child(format!("Installed ({})", ws.installed_ext_infos.len())),
+                                .child(format!("{} ({})",crate::extension_ui::extension_label("Installed"), ws.installed_ext_infos.len())),
                         ),
                 )
                 .child(
@@ -3567,7 +3574,49 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
             })
             .collect();
 
-        let mut inst_inner = v_flex().w_full().pb(px(24.0));
+        let state = &ws.extension_updates;
+        let busy = state.checking || state.installing || ws.ext_installing_id.is_some();
+        let button = |label: String| {
+            div().px(px(6.0)).py(px(3.0)).rounded(px(4.0)).text_size(px(11.0))
+                .text_color(t.text_primary).bg(t.bg_elevated).border_1().border_color(t.border_subtle)
+                .cursor_pointer().hover(|s| s.border_color(palette.primary)).child(label)
+        };
+        let mut actions = h_flex().flex_wrap().gap(px(5.0)).items_center();
+        if !busy {
+            actions = actions.child(button(crate::extension_ui::extension_label("Check updates")).on_mouse_down(
+                MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.check_installed_updates(false, cx);
+                    cx.notify();
+                }),
+            ));
+            if state.available.iter().any(|u| ws.installed_ext_infos.iter().any(|ext| ext.id == u.id && ext.version == u.installed_version)) {
+                actions = actions.child(button(crate::extension_ui::extension_label("Update all")).on_mouse_down(
+                    MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.apply_extension_updates(None, cx);
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        let enabled = if ws.settings.auto_update_extensions { "On" } else { "Off" };
+        actions = actions.child(button(format!("{} · {enabled}",crate::extension_ui::extension_label("Auto-update"))).on_mouse_down(
+            MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.toggle_extension_auto_update();
+                cx.notify();
+            }),
+        ));
+        let mut summary = v_flex().mx(px(10.0)).gap(px(4.0)).text_size(px(11.0))
+            .text_color(t.text_secondary).child(actions);
+        if !state.status.is_empty() {
+            summary = summary.child(state.status.clone());
+        }
+        if state.available.iter().any(|u| !u.automatic) {
+            summary = summary.child("Older installs require a manual update from Marketplace before auto-update applies.");
+        }
+        for error in &state.errors {
+            summary = summary.child(div().text_color(t.accent_danger).child(error.clone()));
+        }
+        let mut inst_inner = v_flex().w_full().pb(px(24.0)).child(summary);
         if filtered.is_empty() {
             inst_inner = inst_inner.child(
                 div()
@@ -3633,6 +3682,17 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                     .find(|m| m.id.eq_ignore_ascii_case(&ext.id))
                     .is_some_and(|m| !m.js_disabled && !m.webview_views.is_empty());
                 let mut action_btns = v_flex().gap(px(4.0)).items_end().flex_shrink_0();
+                if !busy {
+                    if let Some(update) = state.available.iter().find(|u| u.id == ext.id && u.installed_version == ext.version) {
+                        let id = update.id.clone();
+                        action_btns = action_btns.child(button(format!("{} {}",crate::extension_ui::extension_label("Update"), update.version))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.apply_extension_updates(Some(&id), cx);
+                                cx.notify();
+                            })));
+                    }
+                }
                 if has_webview_view {
                     let ext_id_v = ext.id.clone();
                     action_btns = action_btns.child(
@@ -3673,7 +3733,7 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _win, cx| {
                                     cx.stop_propagation();
-                                    if let Ok(raw) = std::fs::read_to_string(&th_path) {
+                                    if let Ok(raw) = crate::extension_ui::read_extension_theme(&th_path) {
                                         if let Ok(mut parsed) = theme_core::parse_external_theme_jsonc(&raw) {
                                             if parsed.name.trim().is_empty() {
                                                 parsed.name = th_lbl.clone();
@@ -3725,6 +3785,9 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                             .child(if is_active_icons { "Icons Active" } else { "Use Icons" }),
                     );
                 }
+                if vsix_ext::is_builtin(&ext.install_dir) {
+                    action_btns=action_btns.child(div().text_size(px(11.)).text_color(t.text_secondary).child(crate::extension_ui::extension_label("Built-in")));
+                } else {
                 action_btns = action_btns.child(
                     div()
                         .px(px(6.0))
@@ -3744,6 +3807,7 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                         )
                         .child(i18n::tr("Uninstall")),
                 );
+                }
 
                 let contrib_meta = if !ext.contributed_icon_themes.is_empty() {
                     format!(
@@ -4084,11 +4148,9 @@ fn render_inbox_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>
 
                     // Show status dot ONLY when actively working / waiting / unread (zero visual spam on idle rows)
                     let status_dot: Option<Rgba> = match th.attention {
+                        _ if ws.thread_running(&p_path, false, &th.id) => Some(t.accent_emerald),
                         agent_panel::chat::ThreadAttentionState::WaitingForUser => Some(t.accent_secondary),
                         agent_panel::chat::ThreadAttentionState::Unread => Some(p_pal.primary),
-                        agent_panel::chat::ThreadAttentionState::Working if active && ws.mascot_agent_running => {
-                            Some(t.accent_emerald)
-                        }
                         _ => {
                             if th.to_check {
                                 Some(t.accent_secondary)
@@ -4705,6 +4767,7 @@ fn render_settings_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
         (Locale::Vi, "VI"),
         (Locale::Th, "TH"),
         (Locale::Ja, "JA"),
+        (Locale::Nb, "NB"),
     ] {
         let active = i18n::current_locale() == loc;
         langs = langs.child(
@@ -4809,7 +4872,7 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                     .flex()
                     .items_center()
                     .cursor_text()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                     .text_size(px(11.0))
                     .text_color(if val.is_empty() { t.text_muted } else { t.text_primary })
                     .on_mouse_down(
@@ -5158,7 +5221,7 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(10.5))
                             .text_color(t.text_muted)
                             .child(sub),
@@ -5235,7 +5298,7 @@ fn render_remote_vps_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWi
                     .items_center()
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(10.5))
                             .text_color(palette.primary)
                             .overflow_hidden()

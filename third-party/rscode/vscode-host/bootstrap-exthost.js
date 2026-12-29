@@ -110324,7 +110324,14 @@ var init_extHostTreeViews = __esm(() => {
       const treeDataTransfer = DataTransfer2.toDataTransfer(treeDataTransferDTO, async (dataItemIndex) => {
         return (await this._proxy.$resolveDropFileData(destinationViewId, requestId, dataItemIndex)).buffer;
       });
-      if (sourceViewId === destinationViewId && sourceTreeItemHandles) {
+      // Nakroth sends the operation in the DTO because RPC appends the token last.
+      if (treeDataTransferDTO.operationUuid) {
+        const original = await this._treeDragAndDropService.removeDragOperationTransfer(treeDataTransferDTO.operationUuid);
+        original?.forEach((item, mime) => {
+          if (treeDataTransfer.get(mime)) treeDataTransfer.set(mime, item);
+        });
+        if (token.isCancellationRequested) return;
+      } else if (sourceViewId === destinationViewId && sourceTreeItemHandles) {
         await this._addAdditionalTransferItems(treeDataTransfer, treeView, sourceTreeItemHandles, token, operationUuid);
       }
       return treeView.onDrop(treeDataTransfer, targetItemHandle, token);

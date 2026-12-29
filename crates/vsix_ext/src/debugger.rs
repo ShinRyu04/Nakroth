@@ -182,6 +182,26 @@ pub enum DapEvent {
     },
 }
 
+fn adapter_error(body: &Value) -> Option<String> {
+    let error = &body["error"];
+    let format = error["format"].as_str()?.trim();
+    if format.is_empty() { return None; }
+    let mut message = String::new();
+    let mut rest = format;
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        let Some((name, suffix)) = tail.split_once('}') else { break };
+        message.push_str(prefix);
+        if let Some(value) = error["variables"][name].as_str() {
+            message.push_str(value);
+        } else {
+            message.push_str(&format!("{{{name}}}"));
+        }
+        rest = suffix;
+    }
+    message.push_str(rest);
+    Some(message)
+}
+
 /// Converts a decoded DAP JSON message (`event` or `response`) into a typed `DapEvent`.
 pub fn parse_dap_message(msg: &Value) -> Option<DapEvent> {
     match msg.get("type").and_then(|v| v.as_str())? {
@@ -193,11 +213,9 @@ pub fn parse_dap_message(msg: &Value) -> Option<DapEvent> {
                 .unwrap_or_default()
                 .to_string();
             let success = msg.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
-            let message = msg
-                .get("message")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
             let body = msg.get("body").cloned().unwrap_or(Value::Null);
+            let message = msg["message"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned);
+            let message = if success { message } else { adapter_error(&body).or(message) };
             Some(DapEvent::Response {
                 request_seq,
                 command,
@@ -252,12 +270,14 @@ pub fn parse_dap_message(msg: &Value) -> Option<DapEvent> {
     }
 }
 
-/// Pure-std stdio Debug Adapter Protocol client using `Content-Length` framing and a
-/// background reader thread.
+enum Transport {
+    Stdio { child: Option<std::process::Child>, stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>> },
+    Hosted(Box<dyn Fn(Value) -> anyhow::Result<()> + Send>),
+}
+
 pub struct DapStdioClient {
-    child: Option<std::process::Child>,
+    transport: Transport,
     attached: bool,
-    stdin: std::sync::Arc<std::sync::Mutex<std::process::ChildStdin>>,
     rx: std::sync::mpsc::Receiver<DapEvent>,
     next_seq: u64,
     active_thread_id: i64,
@@ -280,7 +300,9 @@ impl DapStdioClient {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped())
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -303,11 +325,30 @@ impl DapStdioClient {
             .ok_or_else(|| anyhow::anyhow!("DAP adapter stdout unavailable"))?;
 
         let (tx, rx) = mpsc::channel();
+        let (stderr_done, drained) = mpsc::channel();
+        if let Some(mut stderr) = child.stderr.take() {
+            let errors = tx.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0; 4096];
+                let mut remaining = 8192;
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 { break; }
+                    let len = n.min(remaining);
+                    if len > 0 {
+                        remaining -= len;
+                        let output = String::from_utf8_lossy(&chunk[..len]).into_owned();
+                        let _ = errors.send(DapEvent::Output { category: "stderr".into(), output });
+                    }
+                }
+                let _ = stderr_done.send(());
+            });
+        }
         std::thread::Builder::new()
             .name("nakroth-dap-reader".into())
             .spawn(move || {
                 let mut buf = Vec::with_capacity(8192);
                 let mut chunk = [0u8; 4096];
+                let mut startup_complete = false;
                 'reader: loop {
                     match stdout.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
@@ -324,19 +365,39 @@ impl DapStdioClient {
                                 };
                                 buf.drain(..consumed);
                                 if let Some(ev) = parse_dap_message(&msg) {
+                                    startup_complete |= match &ev {
+                                        DapEvent::Response { command, .. } => matches!(command.as_str(), "launch" | "attach"),
+                                        DapEvent::Terminated | DapEvent::Exited { .. } | DapEvent::Stopped { .. } => true,
+                                        _ => false,
+                                    };
                                     let _ = tx.send(ev);
                                 }
                             }
                         }
                     }
                 }
+                // On startup failure stderr may arrive just after stdout closes.
+                let _ = drained.recv_timeout(std::time::Duration::from_millis(200));
+                if !startup_complete {
+                    let _ = tx.send(DapEvent::Output {
+                        category: "stderr".into(),
+                        output: "Debug adapter closed before completing launch or attach.".into(),
+                    });
+                }
                 let _ = tx.send(DapEvent::Terminated);
             })?;
 
-        Ok(Self {
-            child: Some(child),
+        Ok(Self::new(Transport::Stdio { child: Some(child), stdin: Arc::new(Mutex::new(stdin)) }, rx))
+    }
+
+    pub(crate) fn hosted(rx: std::sync::mpsc::Receiver<DapEvent>, send: impl Fn(Value) -> anyhow::Result<()> + Send + 'static) -> Self {
+        Self::new(Transport::Hosted(Box::new(send)), rx)
+    }
+
+    fn new(transport: Transport, rx: std::sync::mpsc::Receiver<DapEvent>) -> Self {
+        Self {
+            transport,
             attached: false,
-            stdin: Arc::new(Mutex::new(stdin)),
             rx,
             next_seq: 1,
             active_thread_id: 1,
@@ -344,7 +405,7 @@ impl DapStdioClient {
             supports_configuration_done: false,
             pending_breakpoints: Default::default(),
             configuration_requested: false,
-        })
+        }
     }
 
     pub fn begin_launch(&mut self, config: Value) -> anyhow::Result<()> {
@@ -471,9 +532,18 @@ impl DapStdioClient {
     pub fn poll_events(&mut self) -> Vec<DapEvent> {
         let mut out = Vec::new();
         for _ in 0..256 {
-            let Ok(ev) = self.rx.try_recv() else { break };
+            let ev = match self.rx.try_recv() {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) if matches!(self.transport, Transport::Hosted(_)) => {
+                    out.push(DapEvent::Terminated);
+                    break;
+                }
+                Err(_) => break,
+            };
             if let Err(err) = self.observe_event(&ev) {
                 out.push(DapEvent::Output { category: "stderr".into(), output: format!("Configuration failed: {err}") });
+                out.push(DapEvent::Terminated);
+                break;
             }
             out.push(ev);
         }
@@ -494,10 +564,12 @@ impl DapStdioClient {
             "command": command,
             "arguments": arguments
         });
+        let stdin = match &self.transport {
+            Transport::Hosted(send) => { send(payload)?; return Ok(seq); }
+            Transport::Stdio { stdin, .. } => stdin,
+        };
         let frame = encode_dap_message(&payload);
-        let mut guard = self
-            .stdin
-            .lock()
+        let mut guard = stdin.lock()
             .map_err(|_| anyhow::anyhow!("DAP stdin mutex poisoned"))?;
         guard.write_all(&frame)?;
         guard.flush()?;
@@ -507,11 +579,17 @@ impl DapStdioClient {
 
 impl Drop for DapStdioClient {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
+        let message = json!({"type":"request", "seq":self.next_seq,
+            "command":"disconnect", "arguments":self.disconnect_args()});
+        let (mut child, stdin) = match &mut self.transport {
+            Transport::Hosted(send) => { let _ = send(message); return; }
+            Transport::Stdio { child, stdin } => {
+                let Some(child) = child.take() else { return };
+                (child, std::sync::Arc::clone(stdin))
+            }
+        };
         if matches!(child.try_wait(), Ok(Some(_))) { return; }
-        let frame = encode_dap_message(&json!({"type":"request", "seq":self.next_seq,
-            "command":"disconnect", "arguments":self.disconnect_args()}));
-        let stdin = std::sync::Arc::clone(&self.stdin);
+        let frame = encode_dap_message(&message);
         std::thread::spawn(move || {
             use std::io::Write;
             if let Ok(mut writer) = stdin.lock() { let _ = writer.write_all(&frame); }
@@ -531,6 +609,29 @@ impl Drop for DapStdioClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nk05_launch_failure_includes_structured_adapter_error() {
+        let response = json!({"type":"response", "command":"launch", "success":false,
+            "body":{"error":{"format":"Cannot launch {file}", "variables":{"file":"app.js"}}}});
+        assert!(matches!(parse_dap_message(&response),
+            Some(DapEvent::Response { success: false, message: Some(m), .. }) if m == "Cannot launch app.js"));
+    }
+
+    #[test]
+    fn nk05_silent_adapter_exit_reports_failed_startup() {
+        let dap = DapStdioClient::start("node", &["-e", "process.exitCode=1"]).unwrap();
+        let event = dap.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, DapEvent::Output { output, .. } if output.contains("before completing")));
+    }
+
+    #[test]
+    fn nk05_early_adapter_exit_reports_stderr() {
+        let dap = DapStdioClient::start("node", &["-e", "console.error('fixture launch failure'); process.exitCode=1"]).unwrap();
+        let event = dap.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, DapEvent::Output { category, output }
+            if category == "stderr" && output.contains("fixture launch failure")));
+    }
 
     #[test]
     fn attach_sends_attach_and_detaches_without_terminating_target() {

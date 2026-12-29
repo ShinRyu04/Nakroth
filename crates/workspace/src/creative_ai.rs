@@ -1274,21 +1274,21 @@ pub fn render_ai_theme_creator_card(
                 .child(
                     div()
                         .ml(px(4.0))
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
                         .text_size(px(10.5))
                         .text_color(preview_th.syntax.keyword)
                         .child("fn"),
                 )
                 .child(
                     div()
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
                         .text_size(px(10.5))
                         .text_color(preview_th.syntax.function)
                         .child("create_theme"),
                 )
                 .child(
                     div()
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
                         .text_size(px(10.5))
                         .text_color(preview_th.syntax.string)
                         .child(format!("\"{}\"", preview_th.name)),

@@ -1013,6 +1013,12 @@ pub fn is_stale_session_error(line: &str) -> bool {
 /// RMCP transport workers, or skill loaders (e.g. `2026-11-27T04:03:16.339863Z ERROR codex_core::...`).
 pub fn is_codex_tracing_noise(line: &str) -> bool {
     let l = line.trim();
+    if l.starts_with('{') {
+        return false;
+    }
+    if acp_client::codex_advisory(l) {
+        return true;
+    }
     if l.is_empty() {
         return true;
     }
@@ -1989,6 +1995,64 @@ impl PersistentCliProtocol {
     }
 }
 
+#[derive(Default)]
+pub struct CliTurn {
+    stop: Option<(String, u64)>,
+    has_output: bool,
+    saw_error: bool,
+}
+
+fn fatal_config_line(line: &str) -> bool {
+    let line = line.trim().to_ascii_lowercase();
+    line.starts_with("error loading config") || line.starts_with("error: invalid transport")
+        || line.starts_with("error: failed to load config") || line == "invalid transport"
+}
+
+impl CliTurn {
+    fn output_finished(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    // One-shot CLIs may emit a final JSON frame before stderr and the process exit arrive.
+    pub fn should_forward(&mut self, event: &AcpStreamEvent) -> bool {
+        match event {
+            AcpStreamEvent::ActivityStateChanged(acp_client::AgentActivityState::Celebrating) => return false,
+            AcpStreamEvent::TurnCompleted { stop_reason, total_duration_ms } => {
+                if self.stop.is_none() || acp_client::turn_stop_failed(stop_reason) {
+                    self.stop = Some((stop_reason.clone(), *total_duration_ms));
+                }
+                return false;
+            }
+            AcpStreamEvent::Error { .. } => self.saw_error = true,
+            AcpStreamEvent::MessageDelta { text_delta, .. } => self.has_output |= !text_delta.trim().is_empty(),
+            AcpStreamEvent::ToolCallStarted { .. } => self.has_output = true,
+            _ => {}
+        }
+        true
+    }
+
+    pub fn finish(self, exit: i32, stderr: &str) -> (Option<String>, AcpStreamEvent) {
+        let empty = self.stop.is_none() && !self.has_output;
+        let (mut reason, total_duration_ms) = self.stop.unwrap_or_else(|| ("end_turn".into(), 0));
+        let failed_stop = acp_client::turn_stop_failed(&reason);
+        let detail = if !stderr.trim().is_empty()
+            && (exit != 0 || failed_stop || !self.has_output || stderr.lines().any(fatal_config_line))
+        {
+            Some(stderr.trim().to_string())
+        } else if !self.saw_error && !failed_stop && exit != 0 {
+            Some(format!("Agent process exited with code {exit}"))
+        } else if empty && !self.saw_error {
+            Some("Agent exited without a response".into())
+        } else {
+            None
+        };
+        if !failed_stop && (exit != 0 || self.saw_error || detail.is_some()) {
+            reason = "error".into();
+        }
+        (detail, AcpStreamEvent::TurnCompleted { stop_reason: reason, total_duration_ms })
+    }
+}
+
 /// Long-lived stdio driver for Codex / OpenCode / OMP-Pi / Gemini / Cursor with session reuse
 /// and ACP JSON-RPC permission response capability.
 /// - `OmpPiRpc`: keeps ONE persistent `omp --mode rpc` / `pi --mode rpc` process alive across turns.
@@ -2023,6 +2087,9 @@ pub struct PersistentProtocolWorker {
     stale_session_hit: Arc<AtomicBool>,
     sqlite_locked_hit: Arc<AtomicBool>,
     sqlite_retry_at: Option<std::time::Instant>,
+    exec_exit_tx: Option<mpsc::Sender<i32>>,
+    exec_exited_at: Option<std::time::Instant>,
+    output_finished: Arc<AtomicBool>,
     last_prompt: String,
     retried_stale_session: bool,
     sqlite_retry_count: u8,
@@ -2067,6 +2134,9 @@ impl PersistentProtocolWorker {
             stale_session_hit: Arc::new(AtomicBool::new(false)),
             sqlite_locked_hit: Arc::new(AtomicBool::new(false)),
             sqlite_retry_at: None,
+            exec_exit_tx: None,
+            exec_exited_at: None,
+            output_finished: Default::default(),
             last_prompt: String::new(),
             retried_stale_session: false,
             sqlite_retry_count: 0,
@@ -2949,8 +3019,9 @@ impl PersistentProtocolWorker {
                 alive_out.store(false, Ordering::SeqCst);
                 let was_active = turn_active_out.swap(false, Ordering::SeqCst);
                 if (was_active || !turn_finished_emitted) && !stale_out.load(Ordering::SeqCst) {
+                    let _ = tx_out.send(Err("Agent stream closed before turn completion".into()));
                     let _ = tx_out.send(Ok(AcpStreamEvent::TurnCompleted {
-                        stop_reason: "end_turn".into(),
+                        stop_reason: "error".into(),
                         total_duration_ms: 0,
                     }));
                 }
@@ -3074,17 +3145,9 @@ impl PersistentProtocolWorker {
                     args.push("-c".into());
                     args.push(format!("model_reasoning_effort=\"{eff}\""));
                 }
-                for srv in &self.disabled_mcp_servers {
-                    let clean: String = srv
-                        .trim()
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                        .collect();
-                    if !clean.is_empty() {
-                        args.push("-c".into());
-                        args.push(format!("mcp_servers.{clean}.enabled=false"));
-                    }
-                }
+                args.extend(acp_client::sync::codex_disabled_mcp_args(
+                    Path::new(&self.cwd), &self.disabled_mcp_servers,
+                ));
                 args.push("-".into());
             }
         } else if self.protocol == PersistentCliProtocol::OpenCodeSession && self.autopilot {
@@ -3155,7 +3218,10 @@ impl PersistentProtocolWorker {
         self.stdin = stdin.map(|s| Arc::new(Mutex::new(s)));
         self.child = Some(child);
 
-        let emitted_stdout = Arc::new(AtomicBool::new(false));
+        let (exit_tx, exit_rx) = mpsc::channel();
+        self.exec_exit_tx = Some(exit_tx);
+        self.output_finished = Default::default();
+        let output_finished = self.output_finished.clone();
         let buffered_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         let err_handle = stderr.map(|err| {
@@ -3197,12 +3263,10 @@ impl PersistentProtocolWorker {
             let act_out = Arc::clone(&self.last_activity_ms);
             let stale_out = Arc::clone(&self.stale_session_hit);
             let sqlite_out = Arc::clone(&self.sqlite_locked_hit);
-            let emitted_out = Arc::clone(&emitted_stdout);
             let buf_out = Arc::clone(&buffered_stderr);
             thread::spawn(move || {
                 let reader = BufReader::new(out);
-                let mut turn_completed_emitted = false;
-                let mut saw_error_event = false;
+                let mut turn = CliTurn::default();
                 for line in reader.lines().map_while(Result::ok) {
                     act_out.store(now_epoch_ms(), Ordering::Relaxed);
                     let trimmed = line.trim();
@@ -3216,36 +3280,19 @@ impl PersistentProtocolWorker {
                     let events = parse_acp_jsonl_line(trimmed);
                     if events.is_empty() {
                         if !trimmed.starts_with('{') {
-                            emitted_out.store(true, Ordering::SeqCst);
+                            turn.has_output = true;
                             let _ = tx_out.send(Ok(AcpStreamEvent::MessageDelta {
                                 message_id: "proto-line".into(),
                                 text_delta: format!("{trimmed}\n"),
                             }));
                         }
                     } else {
-                        for mut ev in events {
-                            if matches!(
-                                ev,
-                                AcpStreamEvent::MessageDelta { .. }
-                                    | AcpStreamEvent::ToolCallStarted { .. }
-                                    | AcpStreamEvent::ThinkingDelta { .. }
-                                    | AcpStreamEvent::Error { .. }
-                            ) {
-                                emitted_out.store(true, Ordering::SeqCst);
+                        for ev in events {
+                            let forward = turn.should_forward(&ev);
+                            if turn.output_finished() && !forward {
+                                output_finished.store(true, Ordering::Relaxed);
                             }
-                            if matches!(ev, AcpStreamEvent::Error { .. }) {
-                                saw_error_event = true;
-                            }
-                            if let AcpStreamEvent::TurnCompleted { ref mut stop_reason, .. } = ev {
-                                if turn_completed_emitted {
-                                    continue;
-                                }
-                                if saw_error_event && stop_reason == "end_turn" {
-                                    *stop_reason = "error".into();
-                                }
-                                turn_completed_emitted = true;
-                            }
-                            if tx_out.send(Ok(ev)).is_err() {
+                            if forward && tx_out.send(Ok(ev)).is_err() {
                                 alive_out.store(false, Ordering::SeqCst);
                                 return;
                             }
@@ -3255,30 +3302,14 @@ impl PersistentProtocolWorker {
                 if let Some(h) = err_handle {
                     let _ = h.join();
                 }
-                alive_out.store(false, Ordering::SeqCst);
+                let Ok(exit) = exit_rx.recv() else { return };
                 if !stale_out.load(Ordering::SeqCst) && !sqlite_out.load(Ordering::SeqCst) {
-                    let mut surfaced_stderr_err = false;
-                    // Only surface buffered stderr when the turn produced ZERO assistant output
-                    // so internal CLI warnings/logs NEVER pollute a clean assistant reply.
-                    if !emitted_out.load(Ordering::SeqCst) {
-                        if let Ok(g) = buf_out.lock() {
-                            if !g.is_empty() {
-                                surfaced_stderr_err = true;
-                                let formatted = format!(
-                                    "> **CLI error:**\n> {}\n",
-                                    g.join("\n> ")
-                                );
-                                let _ = tx_out.send(Err(formatted));
-                            }
-                        }
+                    let stderr = buf_out.lock().map(|lines| lines.join("\n")).unwrap_or_default();
+                    let (detail, completion) = turn.finish(exit, &stderr);
+                    if let Some(message) = detail {
+                        let _ = tx_out.send(Err(message));
                     }
-                    if !turn_completed_emitted {
-                        let failed = saw_error_event || surfaced_stderr_err;
-                        let _ = tx_out.send(Ok(AcpStreamEvent::TurnCompleted {
-                            stop_reason: if failed { "error".into() } else { "end_turn".into() },
-                            total_duration_ms: 0,
-                        }));
-                    }
+                    let _ = tx_out.send(Ok(completion));
                 }
             });
         } else if let Some(h) = err_handle {
@@ -3374,6 +3405,9 @@ impl PersistentProtocolWorker {
                             self.session_id = Some(session_id.clone());
                         }
                     }
+                    if self.child.is_none() && matches!(ev, Ok(AcpStreamEvent::TurnCompleted { .. })) {
+                        self.alive.store(false, Ordering::SeqCst);
+                    }
                     out.push(ev);
                 }
                 Err(_) => break,
@@ -3423,12 +3457,32 @@ impl PersistentProtocolWorker {
             out.retain(|item| !matches!(item, Ok(AcpStreamEvent::TurnCompleted { .. })));
             self.sqlite_retry_at = Some(std::time::Instant::now() + Duration::from_millis(delay_ms));
         }
-        if self.alive.load(Ordering::SeqCst) {
-            if let Some(child) = self.child.as_mut() {
-                if let Ok(Some(_)) = child.try_wait() {
+        if let Some(child) = self.child.as_mut().filter(|_| self.alive.load(Ordering::SeqCst)) {
+            let status = child.try_wait();
+            if !matches!(status, Ok(None)) {
+                if let Some(tx) = self.exec_exit_tx.take() {
+                    if let Some(child) = self.child.take() {
+                        if status.is_err() {
+                            reap_child_nonblocking(child, self._tree_guard.take());
+                        }
+                    }
+                    // Descendants can hold the pipes open after the launcher exits.
+                    self._tree_guard.take();
+                    self.exec_exited_at = Some(std::time::Instant::now());
+                    let _ = tx.send(status.ok().flatten().and_then(|s| s.code()).unwrap_or(-1));
+                } else {
                     self.alive.store(false, Ordering::SeqCst);
                 }
             }
+        }
+        // A descendant can keep stdout or stderr open even after the launcher exits.
+        // Allow queued frames to drain, then end the turn with an explicit failure.
+        if out.is_empty() && self.alive.load(Ordering::SeqCst)
+            && self.exec_exited_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+            self.exec_exited_at = None;
+            self.alive.store(false, Ordering::SeqCst);
+            out.push(Err("Agent exited but the output stream did not close. Check the agent's hooks and child processes.".into()));
+            out.push(Ok(AcpStreamEvent::TurnCompleted { stop_reason: "error".into(), total_duration_ms: 0 }));
         }
         coalesce_stream_events(out)
     }
@@ -3442,7 +3496,7 @@ impl PersistentProtocolWorker {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        self.alive.load(Ordering::SeqCst) || self.sqlite_retry_at.is_some()
     }
 
     pub fn idle_ms(&self) -> u64 {
@@ -3453,7 +3507,13 @@ impl PersistentProtocolWorker {
         self.pid
     }
 
+    pub fn waiting_for_exit(&self) -> bool {
+        self.output_finished.load(Ordering::Relaxed) && self.is_alive()
+    }
+
     pub fn kill_active_turn(&mut self) {
+        self.exec_exit_tx.take();
+        self.exec_exited_at = None;
         self.alive.store(false, Ordering::SeqCst);
         self.acp_mode = false;
         if let Ok(mut g) = self.acp_session_id.lock() {
@@ -3483,6 +3543,20 @@ pub enum FleetWorkerEvent {
     Finished { task_id: String, exit_code: i32 },
 }
 
+pub fn fleet_failure_message(exit_code: i32, tail: &str) -> String {
+    let detail: String = tail.trim().chars().take(600).collect();
+    let mut message = if exit_code == -1 {
+        "Fleet worker failed".to_string()
+    } else {
+        format!("Fleet worker exited with code {exit_code}")
+    };
+    if !detail.is_empty() {
+        message.push_str(": ");
+        message.push_str(&detail);
+    }
+    message
+}
+
 pub struct FleetWorkerRunner {
     tx: mpsc::Sender<FleetWorkerEvent>,
     rx: mpsc::Receiver<FleetWorkerEvent>,
@@ -3493,6 +3567,15 @@ pub struct FleetWorkerRunner {
 }
 
 impl FleetWorkerRunner {
+    pub(super) fn metrics(&self) -> Vec<(String, u32, u64, bool)> {
+        self.active_runs.keys().map(|id| {
+            let pid = self.workers.get(id).and_then(|(child, _)| {
+                child.try_lock().ok()?.as_ref().map(Child::id)
+            }).unwrap_or_default();
+            ("Fleet".into(), pid, 0, true)
+        }).collect()
+    }
+
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
@@ -3514,7 +3597,7 @@ impl FleetWorkerRunner {
         cwd: String,
         prompt: String,
     ) {
-        self.spawn_cli_worker_with_env(task_id, bin_path, cwd, prompt, None, &[]);
+        self.spawn_cli_worker_with_env(task_id, bin_path, cwd, prompt, None, &[], &[]);
     }
 
     /// Spawns a background CLI worker supporting ALL Nakroth CLI agents, optional model flag,
@@ -3527,6 +3610,7 @@ impl FleetWorkerRunner {
         prompt: String,
         model: Option<&str>,
         extra_env: &[(String, String)],
+        disabled_mcp: &[String],
     ) {
         self.kill_worker(&task_id);
         self.next_run_id = self.next_run_id.wrapping_add(1);
@@ -3556,7 +3640,8 @@ impl FleetWorkerRunner {
                         cmd.args(["-c", &format!("model_context_window={window}")]);
                     }
                 }
-                cmd.args(["--approve-for-me", &prompt]);
+                cmd.args(acp_client::sync::codex_disabled_mcp_args(Path::new(&cwd), disabled_mcp));
+                cmd.args(["--approve-for-me", "-"]);
             }
             "opencode" => {
                 cmd.arg("run");
@@ -3634,7 +3719,8 @@ impl FleetWorkerRunner {
             cmd.current_dir(cwd_trimmed);
         }
 
-        cmd.stdin(Stdio::null())
+        let codex = stem == "codex";
+        cmd.stdin(if codex { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -3654,6 +3740,7 @@ impl FleetWorkerRunner {
         };
 
         let tree_guard = ProcessTreeGuard::attach(&child);
+        let writer = child.stdin.take().map(|mut input| thread::spawn(move || input.write_all(prompt.as_bytes())));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let child_handle = Arc::new(Mutex::new(Some(child)));
@@ -3665,7 +3752,9 @@ impl FleetWorkerRunner {
         let out_thread = stdout.map(|out| {
             thread::spawn(move || {
                 let reader = BufReader::new(out);
+                let mut has_output = false;
                 for line in reader.lines().map_while(Result::ok) {
+                    has_output |= !line.trim().is_empty();
                     if tx_out
                         .send(FleetWorkerEvent::OutputLine {
                             task_id: id_out.clone(),
@@ -3676,6 +3765,7 @@ impl FleetWorkerRunner {
                         break;
                     }
                 }
+                has_output
             })
         });
 
@@ -3684,10 +3774,12 @@ impl FleetWorkerRunner {
         let err_thread = stderr.map(|err| {
             thread::spawn(move || {
                 let reader = BufReader::new(err);
+                let mut config_failed = false;
                 for line in reader.lines().map_while(Result::ok) {
                     if is_benign_cli_stderr(line.trim()) || is_bun_stacktrace_noise(line.trim()) {
                         continue;
                     }
+                    config_failed |= codex && fatal_config_line(&line);
                     if tx_err
                         .send(FleetWorkerEvent::OutputLine {
                             task_id: id_err.clone(),
@@ -3698,23 +3790,36 @@ impl FleetWorkerRunner {
                         break;
                     }
                 }
+                config_failed
             })
         });
 
         let tx_done = self.tx.clone();
         thread::spawn(move || {
-            if let Some(h) = out_thread {
-                let _ = h.join();
-            }
-            if let Some(h) = err_thread {
-                let _ = h.join();
-            }
+            let has_output = out_thread.and_then(|h| h.join().ok()).unwrap_or(false);
+            let config_failed = err_thread.and_then(|h| h.join().ok()).unwrap_or(false);
             let exit_code = match child_handle.lock() {
                 Ok(mut guard) => match guard.take() {
                     Some(mut c) => c.wait().ok().and_then(|status| status.code()).unwrap_or(-1),
                     None => -1,
                 },
                 Err(_) => -1,
+            };
+            let send_failed = writer.is_some_and(|writer| !matches!(writer.join(), Ok(Ok(()))));
+            let exit_code = if send_failed && exit_code == 0 {
+                let _ = tx_done.send(FleetWorkerEvent::OutputLine {
+                    task_id: task_id.clone(), line: "Fleet could not write the complete prompt to stdin".into(),
+                });
+                -1
+            } else if config_failed && exit_code == 0 {
+                -1
+            } else if codex && exit_code == 0 && !has_output {
+                let _ = tx_done.send(FleetWorkerEvent::OutputLine {
+                    task_id: task_id.clone(), line: "Codex returned no response".into(),
+                });
+                -1
+            } else {
+                exit_code
             };
             let _ = tx_done.send(FleetWorkerEvent::Finished { task_id, exit_code });
         });
@@ -4217,6 +4322,14 @@ impl Drop for FleetWorkerRunner {
 #[cfg(test)]
 mod fleet_runner_tests {
     use super::{FleetWorkerEvent, FleetWorkerRunner};
+
+    #[test]
+    fn nk03_fleet_detail() {
+        let detail = super::fleet_failure_message(1, "Error: invalid transport\nfor key mcp_servers.zephyr");
+        assert!(detail.contains("invalid transport"));
+        assert!(detail.contains("mcp_servers.zephyr"));
+        assert_eq!(super::fleet_failure_message(2, ""), "Fleet worker exited with code 2");
+    }
 
     #[test]
     fn ignores_events_from_replaced_or_stopped_runs() {
@@ -5121,6 +5234,63 @@ mod tests {
         assert_eq!(results[0].added_todos, vec!["Plan today's work"]);
         assert!(!root.join("should-not-exist.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nk21_orphaned_pipe_only_times_out_after_process_exit() {
+        let mut worker = PersistentProtocolWorker::new(PersistentCliProtocol::CodexAppServer,
+            PathBuf::from("unused-fixture"), String::new(), None, None);
+        worker.alive.store(true, Ordering::SeqCst);
+        assert!(worker.poll_events().is_empty());
+        worker.exec_exited_at=Some(std::time::Instant::now()-Duration::from_secs(6));
+        let events=worker.poll_events();
+        assert!(matches!(events.last(), Some(Ok(AcpStreamEvent::TurnCompleted { stop_reason, .. })) if stop_reason=="error"));
+        assert!(!worker.is_alive());
+        assert!(worker.poll_events().is_empty());
+    }
+
+    #[test]
+    fn nk21_terminal_output_is_distinct_from_exit_success() {
+        let mut turn = CliTurn::default();
+        assert!(!turn.output_finished());
+        turn.should_forward(&AcpStreamEvent::MessageDelta { message_id: "m".into(), text_delta: "answer".into() });
+        assert!(!turn.output_finished());
+        turn.should_forward(&AcpStreamEvent::TurnCompleted { stop_reason: "end_turn".into(), total_duration_ms: 1 });
+        assert!(turn.output_finished());
+        let (detail, end) = turn.finish(2, "SessionEnd hook failed");
+        assert_eq!(detail.as_deref(), Some("SessionEnd hook failed"));
+        assert!(matches!(end, AcpStreamEvent::TurnCompleted { stop_reason, .. } if stop_reason == "error"));
+    }
+
+    #[test]
+    fn nk04_fatal_transport() {
+        let stderr = "Error loading config: invalid transport\nfor key mcp_servers.zephyr";
+        let turn = CliTurn { has_output: true, ..Default::default() };
+        let (detail, end) = turn.finish(0, stderr);
+        assert_eq!(detail.as_deref(), Some(stderr));
+        assert!(matches!(end, AcpStreamEvent::TurnCompleted { stop_reason, .. } if stop_reason == "error"));
+        assert!(!fatal_config_line("warning: invalid transport for optional server"));
+    }
+
+    #[test]
+    fn nk03_exit_status() {
+        let mut turn = CliTurn::default();
+        assert!(turn.should_forward(&AcpStreamEvent::MessageDelta {
+            message_id: "partial".into(), text_delta: "working".into(),
+        }));
+        assert!(!turn.should_forward(&AcpStreamEvent::TurnCompleted {
+            stop_reason: "end_turn".into(), total_duration_ms: 42,
+        }));
+        let (detail, end) = turn.finish(1, "invalid transport\nfor key mcp_servers.zephyr");
+        assert!(detail.unwrap().contains("mcp_servers.zephyr"));
+        assert!(matches!(end, AcpStreamEvent::TurnCompleted { stop_reason, total_duration_ms: 42 } if stop_reason == "error"));
+        assert!(CliTurn::default().finish(0, "").0.is_some());
+        let mut turn = CliTurn::default();
+        turn.should_forward(&AcpStreamEvent::Error { code: "agent".into(), message: "failed".into() });
+        assert!(matches!(turn.finish(0, "").1, AcpStreamEvent::TurnCompleted { stop_reason, .. } if stop_reason == "error"));
+        let mut turn = CliTurn::default();
+        turn.should_forward(&AcpStreamEvent::MessageDelta { message_id: "ok".into(), text_delta: "done".into() });
+        assert!(matches!(turn.finish(0, "diagnostic"), (None, AcpStreamEvent::TurnCompleted { stop_reason, .. }) if stop_reason == "end_turn"));
     }
 
     #[test]

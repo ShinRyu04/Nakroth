@@ -1964,8 +1964,10 @@ fn render_focused_task_chat_pane(
         feed = feed.child(msg_card);
     }
 
-    if task.phase == TaskPhase::Working && !task.output_lines.is_empty() {
-        let live_tail = task.output_lines[task.output_lines.len().saturating_sub(14)..].join("\n");
+    let tail = &task.output_lines[task.output_lines.len().saturating_sub(14)..];
+    let current_run = tail.rsplit(String::is_empty).next().unwrap_or_default();
+    if task.phase == TaskPhase::Working && !current_run.is_empty() {
+        let live_tail = current_run.join("\n");
         feed = feed.child(
             v_flex()
                 .w_full()
@@ -3140,7 +3142,7 @@ fn render_fleet_changes_pane(
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .bg(elev_bg)
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(9.5))
                             .text_color(t.text_secondary)
                             .child(format!("{}", task.changed_files.len())),
@@ -3300,14 +3302,14 @@ fn render_fleet_changes_pane(
                             div()
                                 .w(px(26.0))
                                 .flex_shrink_0()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                 .text_size(px(9.5))
                                 .text_color(t.text_muted)
                                 .child(format!("{}", ln + 1)),
                         )
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                 .text_size(px(10.5))
                                 .whitespace_nowrap()
                                 .text_color(txt_col)
@@ -3372,7 +3374,7 @@ fn render_fleet_changes_pane(
                         .py(px(1.0))
                         .rounded(px(4.0))
                         .bg(elev_bg)
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::resolved_mono_font("JetBrains Mono"))
                         .text_size(px(9.5))
                         .text_color(t.text_secondary)
                         .child(format!("{}", ws.git_changes.len())),
@@ -3498,7 +3500,7 @@ fn render_fleet_changes_pane(
                         div()
                             .w(px(14.0))
                             .flex_shrink_0()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(10.0))
                             .text_color(col)
                             .child(badge),
@@ -3579,7 +3581,7 @@ fn render_fleet_changes_pane(
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .text_size(px(10.5))
                 .text_color(t.text_primary)
                 .child(
@@ -3660,14 +3662,14 @@ fn render_fleet_changes_pane(
                         div()
                             .w(px(26.0))
                             .flex_shrink_0()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(9.5))
                             .text_color(t.text_muted)
                             .child(format!("{}", ln + 1)),
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(10.5))
                             .whitespace_nowrap()
                             .text_color(txt_col)

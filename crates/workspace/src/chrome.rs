@@ -7,17 +7,34 @@ use ui::h_flex;
 
 // Adapted for Nakroth from rokartur/rscode ca46d3a, native/crates/app/src/workbench/title_bar_style.rs.
 // Apache-2.0. See third-party/rscode for copyright and license notices.
-use gpui::{AnyWindowHandle, DispatchPhase, MouseMoveEvent, MouseUpEvent, Pixels, Point};
-use std::cell::Cell;
-use std::rc::Rc;
+#[cfg(not(windows))]
+use gpui::{DispatchPhase, MouseMoveEvent, MouseUpEvent};
 
-pub(super) type TitleBarPress = Rc<Cell<Option<(AnyWindowHandle, Point<Pixels>)>>>;
+#[cfg(not(windows))]
+pub(super) type TitleBarPress = std::rc::Rc<std::cell::Cell<Option<(gpui::AnyWindowHandle, gpui::Point<gpui::Pixels>)>>>;
 
-fn exceeds_threshold(dx: Pixels, dy: Pixels) -> bool {
+#[cfg(any(test, not(windows)))]
+fn exceeds_threshold(dx: gpui::Pixels, dy: gpui::Pixels) -> bool {
     dx.abs() > px(8.) || dy.abs() > px(8.)
 }
 
-fn drag_region(bar: Div, press: &TitleBarPress) -> Div {
+#[cfg(windows)]
+fn drag_region(bar: Div, _ws: &NakrothRootWindow) -> Div {
+    // Keep the focusable root from preventing DefWindowProc's HTCAPTION move,
+    // including drag-to-restore and Snap. Each interactive child occludes this hitbox.
+    bar.occlude()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |event, window, cx| {
+            if event.click_count == 2 && !window.is_fullscreen() {
+                cx.stop_propagation();
+                toggle_zoom(window);
+            }
+        })
+}
+
+#[cfg(not(windows))]
+fn drag_region(bar: Div, ws: &NakrothRootWindow) -> Div {
+    let press = &ws.title_bar_press;
     let tracked = press.clone();
     let tracker = gpui::canvas(|_, _, _| (), move |_, _, window, _| {
         let released = tracked.clone();
@@ -32,8 +49,6 @@ fn drag_region(bar: Div, press: &TitleBarPress) -> Div {
             let delta = event.position - origin;
             if exceeds_threshold(delta.x, delta.y) {
                 tracked.set(None);
-                #[cfg(windows)]
-                if begin_caption_drag(window) { return; }
                 window.start_window_move();
             }
         });
@@ -67,26 +82,6 @@ fn caption_hwnd(window: &gpui::Window) -> Option<*mut std::ffi::c_void> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
     Some(handle.hwnd.get() as *mut std::ffi::c_void)
-}
-
-#[cfg(windows)]
-fn begin_caption_drag(window: &gpui::Window) -> bool {
-    use std::ffi::c_void;
-    #[link(name = "user32")]
-    extern "system" {
-        fn ReleaseCapture() -> i32;
-        fn GetMessagePos() -> u32;
-        fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
-    }
-    const WM_SYSCOMMAND: u32 = 0x0112;
-    const SC_MOVE_CAPTION: usize = 0xf010 | 2;
-    // SAFETY: this HWND belongs to the pressed window. Posting avoids
-    // re-entering GPUI's window state while its mouse callback is still borrowed.
-    unsafe {
-        let Some(hwnd) = caption_hwnd(window) else { return false };
-        ReleaseCapture();
-        PostMessageW(hwnd, WM_SYSCOMMAND, SC_MOVE_CAPTION, GetMessagePos() as isize) != 0
-    }
 }
 
 #[cfg(windows)]
@@ -273,7 +268,7 @@ pub fn render_topbar(
         );
     }
 
-    h_flex()
+    let bar = h_flex()
         .h(px(38.0))
         .w_full()
         .min_w_0()
@@ -282,7 +277,6 @@ pub fn render_topbar(
         .bg(bar_bg)
         .border_b_1()
         .border_color(border_tinted)
-        .window_control_area(WindowControlArea::Drag)
         .child(
             // Left cluster: Project Selector + Clean Segmented Mode Pill + Git Branch
             h_flex()
@@ -395,10 +389,7 @@ pub fn render_topbar(
                         ),
                 ),
         )
-        .child(
-            drag_region(div().flex_1().min_w(px(88.0)).h_full()
-                .window_control_area(WindowControlArea::Drag), &ws.title_bar_press),
-        )
+        .child(div().flex_1().min_w(px(88.0)).h_full())
         .child(
             // Right cluster: Optional Update Pill, Notification Bell, 3 Dock Toggles, Search, Windows 11 Controls
             h_flex()
@@ -585,6 +576,7 @@ pub fn render_topbar(
                                 .justify_center()
                                 .items_center()
                                 .occlude().cursor_pointer()
+                                .window_control_area(WindowControlArea::Max)
                                 .hover(|s| s.bg(hover_bg))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -636,5 +628,6 @@ pub fn render_topbar(
                                 ),
                         ),
                 ),
-        )
+        );
+    drag_region(bar, ws)
 }

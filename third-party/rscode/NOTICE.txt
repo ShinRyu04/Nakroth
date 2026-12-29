@@ -3,6 +3,12 @@ Copyright (c) 2026 - present Artur Rok
 
 Licensed under the Apache License, Version 2.0 (LICENSE.txt).
 
+Nakroth adapts Zed manifest processing, component version detection and host
+command metadata from rokartur/rscode 01d0bc7c37148f344f2b9993c92e3807ee362325
+(native/crates/exthost/src/zed_manifest, native/crates/zed_extensions/src/engine.rs,
+native/crates/app/src/workbench/zed_code.rs). The Zed API compiled into Blood is
+Copyright 2022 - 2025 Zed Industries, Inc., Apache-2.0. See builtin/NOTICE.txt.
+
 RSCode is derived from Visual Studio Code, whose code it keeps under the MIT License below.
 
 Visual Studio Code

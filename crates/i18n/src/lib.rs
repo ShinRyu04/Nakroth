@@ -23,6 +23,7 @@ pub enum Locale {
     Vi,
     Th,
     Ja,
+    Nb,
 }
 
 impl Locale {
@@ -34,6 +35,7 @@ impl Locale {
             Locale::Vi => "vi",
             Locale::Th => "th",
             Locale::Ja => "ja",
+            Locale::Nb => "nb",
         }
     }
 
@@ -47,6 +49,8 @@ impl Locale {
             Locale::Vi
         } else if lower.starts_with("th") || lower.contains("thai") {
             Locale::Th
+        } else if lower.starts_with("nb") || lower == "no" {
+            Locale::Nb
         } else if lower.starts_with("ja") || lower.starts_with("jp") || lower.contains("japan") {
             Locale::Ja
         } else {
@@ -163,6 +167,7 @@ pub fn tr(en: &str) -> String {
                 Locale::Vi => format!("Đăng nhập qua {rest}"),
                 Locale::Th => format!("เข้าสู่ระบบผ่าน {rest}"),
                 Locale::Ja => format!("{rest} でログイン"),
+                Locale::Nb => format!("Logg inn med {rest}"),
                 Locale::En => en.to_string(),
             };
         }

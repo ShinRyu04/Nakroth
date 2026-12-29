@@ -153,7 +153,7 @@ pub fn render_power_studio_tab(
                     .flex()
                     .items_center()
                     .cursor_text()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                     .text_size(px(11.5))
                     .text_color(if ws.power_studio_input_draft.is_empty() {
                         t.text_muted
@@ -212,7 +212,7 @@ pub fn render_power_studio_tab(
                                 .bg(t.bg_panel)
                                 .border_1()
                                 .border_color(t.border_subtle)
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                 .text_size(px(11.5))
                                 .text_color(t.text_primary)
                                 .child(spec.url.clone()),
@@ -655,7 +655,7 @@ pub fn render_power_studio_tab(
                             )
                             .child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                     .text_size(px(11.0))
                                     .text_color(t.text_primary)
                                     .child(format!("L{:>4}  fn {}  (CC={} [{}])", e.line_no, e.symbol_name, e.cyclomatic_complexity, e.rating)),
@@ -886,7 +886,7 @@ fn info_row(t: &theme_core::NakrothTheme, key: &str, val: &str) -> Div {
         .child(div().text_size(px(11.5)).text_color(t.text_primary).child(key.to_string()))
         .child(
             div()
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .text_size(px(11.0))
                 .text_color(t.text_secondary)
                 .child(val.to_string()),
@@ -917,7 +917,7 @@ fn code_card(t: &theme_core::NakrothTheme, title: &str, content: String) -> Div 
         .child(
             div()
                 .p(px(10.0))
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .text_size(px(11.0))
                 .text_color(t.text_primary)
                 .child(if content.is_empty() { "Ready.".into() } else { content }),

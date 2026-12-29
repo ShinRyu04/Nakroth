@@ -107,8 +107,8 @@ impl NakrothRootWindow {
 
     pub fn prepare_todo_prompt(&mut self, id: &str, terminal: bool, cx: &mut gpui::Context<Self>) {
         let Some(item) = self.todo_board.items.iter().find(|item| item.id == id).cloned() else { return; };
-        let prompt = format!("{}\n\nWork on this task: {}\nMark its checkbox complete only after verifying the result.",
-            todos::instructions(Path::new(&self.project_path)), item.title);
+        let prompt = format!("Work on this task: {}\nMark its checkbox complete only after verifying the result.",
+            item.title);
         if terminal {
             let fleet_target = if self.mode == WorkspaceMode::Fleet {
                 self.fleet_active_terminal_task_id.clone()

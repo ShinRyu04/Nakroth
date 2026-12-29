@@ -24,6 +24,8 @@ pub struct FoldRange {
 #[derive(Debug, Clone)]
 pub struct ViewportMetrics {
     pub scroll_offset_y: f32,
+    /// A manual scroll stays put across pane changes until the document or caret changes.
+    pub manual_scroll_at: Option<(u64, usize)>,
     pub scroll_offset_x: f32,
     pub viewport_height_px: f32,
     pub line_height_px: f32,
@@ -34,6 +36,7 @@ impl Default for ViewportMetrics {
     fn default() -> Self {
         Self {
             scroll_offset_y: 0.0,
+            manual_scroll_at: None,
             scroll_offset_x: 0.0,
             viewport_height_px: 720.0,
             line_height_px: 21.0,
@@ -43,6 +46,11 @@ impl Default for ViewportMetrics {
 }
 
 impl ViewportMetrics {
+    pub fn scroll_manually(&mut self, y: f32, anchor: (u64, usize)) {
+        self.scroll_offset_y = y;
+        self.manual_scroll_at = Some(anchor);
+    }
+
     pub fn max_vertical_scroll(&self, total_rows: usize) -> f32 {
         self.max_vertical_scroll_with_beyond(total_rows, false)
     }
@@ -80,6 +88,11 @@ pub struct EditorViewState {
     pub soft_wrap: bool,
     pub wrap_columns: usize,
     pub tab_size: usize,
+    pub extension_tab_size: Option<usize>,
+    pub extension_indent_size: Option<usize>,
+    pub extension_insert_spaces: Option<bool>,
+    pub extension_line_numbers: Option<u8>,
+    pub extension_cursor_style: Option<u8>,
     pub folded_starts: HashSet<usize>,
     pub fold_ranges: Vec<FoldRange>,
     pub pending_change_since: Option<std::time::Instant>,
@@ -100,6 +113,10 @@ const AUTO_CLOSE_BEFORE_BRACKETS: &str = "'\"`;:.,=}])> \n\t";
 const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 
 impl EditorViewState {
+    pub fn tab_width(&self, default: usize) -> usize { self.extension_tab_size.unwrap_or(default).clamp(1,8) }
+    pub fn indent_width(&self, default: usize) -> usize { self.extension_indent_size.unwrap_or_else(|| self.tab_width(default)) }
+    pub fn show_line_numbers(&self, default: bool) -> bool { self.extension_line_numbers.map_or(default, |n| n != 0) }
+
     pub fn word_boundary(&self, head: usize, right: bool) -> usize {
         let rope = &self.buffer.rope;
         let mut pos = rope.byte_to_char(head.min(rope.len_bytes()));
@@ -120,6 +137,10 @@ impl EditorViewState {
     }
 
     pub fn should_auto_close(&self, head: usize, typed: &str) -> bool {
+        self.should_auto_close_before(head, typed, None)
+    }
+
+    pub fn should_auto_close_before(&self, head: usize, typed: &str, before: Option<&str>) -> bool {
         if self.selections.first().is_some_and(|s| !s.is_empty()) { return true; }
         let rope = &self.buffer.rope;
         let at = rope.byte_to_char(head.min(rope.len_bytes()));
@@ -131,7 +152,7 @@ impl EditorViewState {
             }
         }
         let allowed = if quote { AUTO_CLOSE_BEFORE_QUOTES } else { AUTO_CLOSE_BEFORE_BRACKETS };
-        at == rope.len_chars() || allowed.contains(rope.char(at))
+        at == rope.len_chars() || before.unwrap_or(allowed).contains(rope.char(at))
     }
 
     pub fn indent_selection(&mut self, unit: &str, outdent: bool) -> bool {
@@ -150,7 +171,7 @@ impl EditorViewState {
             let removed = if outdent {
                 let line = self.buffer.rope.line(row);
                 let count = if line.chars().next() == Some('\t') { 1 } else {
-                    line.chars().take(self.tab_size.max(1)).take_while(|c| *c == ' ').count()
+                    line.chars().take(self.indent_width(self.tab_size)).take_while(|c| *c == ' ').count()
                 };
                 if count == 0 { continue; }
                 count
@@ -198,6 +219,11 @@ impl EditorViewState {
             soft_wrap: false,
             wrap_columns: 100,
             tab_size: 4,
+            extension_tab_size: None,
+            extension_indent_size: None,
+            extension_insert_spaces: None,
+            extension_line_numbers: None,
+            extension_cursor_style: None,
             folded_starts: HashSet::new(),
             fold_ranges: Vec::new(),
             pending_change_since: None,
@@ -249,6 +275,10 @@ impl EditorViewState {
         }).max().unwrap_or(0);
         self.longest_line_cache.set(Some((self.buffer.version, tab, columns)));
         columns
+    }
+
+    pub fn scroll_anchor(&self) -> (u64, usize) {
+        (self.buffer.version, self.selections.first().map_or(0, |s| s.head))
     }
 
     pub fn active_point(&self) -> Point {
@@ -577,6 +607,25 @@ mod tests {
         assert!(!ed.should_auto_close(5, "'"));
         assert!(ed.should_auto_close(5, "("));
         assert!(ed.should_auto_close(9, "["));
+    }
+
+    #[test]
+    fn outdent_respects_indent_size_without_changing_tab_width() {
+        let original = "    α\n\tb\nc";
+        let mut ed = EditorViewState::from_text(3, original);
+        ed.extension_tab_size = Some(8);
+        ed.extension_indent_size = Some(2);
+        ed.tab_size = ed.tab_width(4);
+        ed.selections = vec![Selection { anchor: 10, head: 0, goal_column: None }];
+        assert!(ed.indent_selection("\t", true));
+        assert_eq!(ed.buffer.rope.to_string(), "  α\nb\nc");
+        assert_eq!(ed.tab_size, 8);
+        assert_eq!((ed.selections[0].anchor, ed.selections[0].head), (7, 0));
+        ed.buffer.undo();
+        assert_eq!(ed.buffer.rope.to_string(), original);
+        ed.buffer.redo();
+        assert_eq!(ed.buffer.rope.to_string(), "  α\nb\nc");
+        assert_eq!(ed.tab_size, 8);
     }
 
     #[test]

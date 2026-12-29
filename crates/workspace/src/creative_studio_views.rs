@@ -1769,7 +1769,7 @@ pub fn render_material_nodes_studio(
                 .bg(t.bg_editor)
                 .border_1()
                 .border_color(t.border_hairline)
-                .font_family("JetBrains Mono")
+                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                 .text_size(px(9.5))
                 .text_color(t.text_secondary)
                 .child(wgsl_snippet),

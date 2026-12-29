@@ -355,28 +355,55 @@ pub fn fetch_git_blame_ghost(workspace_root: &Path, file_path: &Path, line_1base
 #[derive(Debug, Clone)]
 pub struct DiskConflictPrompt {
     pub path: PathBuf,
-    pub display_name: String,
-    pub disk_content: String,
+    pub revision: Option<[u8; 32]>,
 }
 
-pub fn check_disk_conflict(path: &Path, buffer_text: &str, is_dirty: bool) -> Option<DiskConflictPrompt> {
-    if !is_dirty || !path.is_file() {
-        return None;
+impl DiskConflictPrompt {
+    pub(super) fn approves(&self, path: &Path, revision: Option<[u8; 32]>) -> bool {
+        self.path == path && self.revision == revision
     }
-    let disk_content = editor_core::encoding::decode_bytes(&std::fs::read(path).ok()?).text;
-    if disk_content == buffer_text {
-        return None;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DiskAction { Unchanged, Reload, Close, Conflict }
+
+pub(super) fn disk_action(saved: Option<[u8; 32]>, current: Option<[u8; 32]>, dirty: bool) -> DiskAction {
+    if saved == current { DiskAction::Unchanged }
+    else if dirty { DiskAction::Conflict }
+    else if current.is_none() { DiskAction::Close }
+    else { DiskAction::Reload }
+}
+
+pub(super) fn watch_affects(path: &Path, event: &Path) -> bool {
+    if event.as_os_str().is_empty() { return false; }
+    if path.starts_with(event) { return true; }
+    if path.is_absolute() != event.is_absolute() {
+        let (Ok(path), Ok(event)) = (std::path::absolute(path), std::path::absolute(event)) else { return false };
+        return watch_affects(&path, &event);
     }
-    let display_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
-    Some(DiskConflictPrompt {
-        path: path.to_path_buf(),
-        display_name,
-        disk_content,
-    })
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut tab = path.components();
+        return event.components().all(|part| tab.next().is_some_and(|p| {
+            if let (Component::Prefix(a), Component::Prefix(b)) = (p, part) {
+                if let (Prefix::Disk(x) | Prefix::VerbatimDisk(x), Prefix::Disk(y) | Prefix::VerbatimDisk(y)) = (a.kind(), b.kind()) {
+                    return x.eq_ignore_ascii_case(&y);
+                }
+            }
+            p.as_os_str().eq_ignore_ascii_case(part.as_os_str())
+        }));
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+pub(super) fn read_disk(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 // ============================================================================
@@ -782,6 +809,7 @@ pub fn render_confirm_close_modal(
                                         }
                                         this.active_tab_idx = previous;
                                         if this.open_tabs.iter().any(|tab| tab.is_dirty) {
+                                            if !this.disk_conflicts.is_empty() { this.confirm_close_modal_open = false; }
                                             cx.notify();
                                             return;
                                         }
@@ -828,10 +856,14 @@ pub fn render_disk_conflict_modal(
     let t = &ws.theme;
     let palette = ws.project_palette();
     let path_reload = prompt.path.clone();
-    let disk_txt = prompt.disk_content.clone();
+    let overwrite = prompt.clone();
+    let cancel = prompt.path.clone();
+    let deleted = prompt.revision.is_none();
+    let name = prompt.path.strip_prefix(&ws.project_path).unwrap_or(&prompt.path).display();
     h_flex()
         .absolute()
-        .left(px(300.0))
+        .left(px(12.0))
+        .right(px(12.0))
         .top(px(46.0))
         .px(px(12.0))
         .py(px(8.0))
@@ -846,9 +878,10 @@ pub fn render_disk_conflict_modal(
             div()
                 .text_size(px(11.5))
                 .text_color(t.text_primary)
-                .child(format!("{} changed on disk while modified in editor", prompt.display_name)),
+                .flex_1().min_w_0().overflow_hidden()
+                .child(if deleted { format!("Deleted on disk: {name}") } else { format!("Changed on disk: {name}") }),
         )
-        .child(
+        .when(!deleted, |el| el.child(
             div()
                 .px(px(8.0))
                 .py(px(3.0))
@@ -860,18 +893,24 @@ pub fn render_disk_conflict_modal(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _win, cx| {
-                        if let Some(tab) = this.open_tabs.iter_mut().find(|tb| tb.path == path_reload) {
-                            if let OpenDocumentKind::Code(ed) = &mut tab.kind {
-                                ed.buffer = editor_core::TextBuffer::from_str(ed.buffer.id, &disk_txt);
-                                ed.invalidate_horizontal_extent();
-                                tab.is_dirty = false;
-                            }
+                        if let Some(idx) = this.open_tabs.iter().position(|tb| tb.path == path_reload) {
+                            this.reconcile_disk(idx, true);
                         }
-                        this.disk_conflict_prompt = None;
                         cx.notify();
                     }),
                 )
                 .child("Reload from Disk"),
+        ))
+        .child(
+            div().px(px(8.0)).py(px(3.0)).rounded(px(4.0)).bg(t.bg_elevated)
+                .cursor_pointer().text_size(px(10.5)).text_color(t.accent_danger)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                    if let Some(idx) = this.open_tabs.iter().position(|tb| tb.path == overwrite.path) {
+                        this.save_tab_at(idx, true, Some(&overwrite));
+                    }
+                    cx.notify();
+                }))
+                .child(if deleted { "Recreate File" } else { "Overwrite Disk" }),
         )
         .child(
             div()
@@ -886,12 +925,12 @@ pub fn render_disk_conflict_modal(
                 .text_color(t.text_primary)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.disk_conflict_prompt = None;
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.disk_conflicts.retain(|p| p.path != cancel);
                         cx.notify();
                     }),
                 )
-                .child("Keep Mine"),
+                .child("Keep Editing"),
         )
 }
 
@@ -976,7 +1015,7 @@ pub fn render_symbol_jump_modal(
                                     .px(px(5.0))
                                     .rounded(px(3.0))
                                     .bg(t.bg_panel)
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                     .text_size(px(9.5))
                                     .text_color(palette.primary)
                                     .child(sym.kind),
@@ -990,7 +1029,7 @@ pub fn render_symbol_jump_modal(
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::resolved_mono_font("JetBrains Mono"))
                             .text_size(px(10.0))
                             .text_color(t.text_muted)
                             .child(format!(":{}", sym.line)),
@@ -1266,14 +1305,14 @@ pub fn render_ssh_host_key_modal(
                         .border_color(t.border_hairline)
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                 .text_size(px(11.0))
                                 .text_color(t.text_muted)
                                 .child(format!("Key type: {}", prompt.key_type)),
                         )
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::resolved_mono_font("JetBrains Mono"))
                                 .text_size(px(11.0))
                                 .text_color(t.accent_secondary)
                                 .child(prompt.fingerprint.clone()),
@@ -1348,6 +1387,49 @@ mod tests {
         assert!(terminal_link_at(text, 5).is_none());
         assert!(matches!(terminal_link_at(text, 8), Some(TerminalLinkTarget::Url(_))));
         assert!(matches!(terminal_link_at(text, text.len()-2), Some(TerminalLinkTarget::FileLineCol { line: 21, col: Some(7), .. })));
+    }
+
+    #[test]
+    fn nk06_disk_guard_distinguishes_local_edits_and_external_rewrites() {
+        let saved = Some([1; 32]);
+        let external = Some([2; 32]);
+        assert_eq!(disk_action(saved, saved, true), DiskAction::Unchanged);
+        assert_eq!(disk_action(saved, external, true), DiskAction::Conflict);
+        assert_eq!(disk_action(saved, external, false), DiskAction::Reload);
+        assert_eq!(disk_action(None, external, true), DiskAction::Conflict);
+        assert_eq!(disk_action(None, None, true), DiskAction::Unchanged);
+    }
+
+    #[test]
+    fn nk07_deleted_tabs_only_close_when_clean() {
+        assert_eq!(disk_action(Some([0; 32]), None, false), DiskAction::Close);
+        assert_eq!(disk_action(Some([0; 32]), None, true), DiskAction::Conflict);
+        assert!(watch_affects(Path::new("src/sub/a.rs"), Path::new("src")));
+        assert!(!watch_affects(Path::new("src2/a.rs"), Path::new("src")));
+        assert!(watch_affects(Path::new("src/a.rs"), Path::new("src/a.rs")));
+    }
+
+    #[test]
+    fn nk06_relative_watch() {
+        let absolute = std::env::current_dir().unwrap().join("src/a.rs");
+        assert!(watch_affects(Path::new("src/a.rs"), &absolute));
+        assert!(watch_affects(&absolute, Path::new("src")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nk06_verbatim_watch() {
+        assert!(watch_affects(Path::new(r"D:\project\a.rs"), Path::new(r"\\?\D:\project\a.rs")));
+        assert!(watch_affects(Path::new(r"\\?\D:\Project\a.rs"), Path::new(r"d:\project")));
+    }
+
+    #[test]
+    fn nk06_approval_only_covers_the_displayed_revision() {
+        let prompt = DiskConflictPrompt { path: "a.rs".into(), revision: Some([7; 32]) };
+        assert!(prompt.approves(Path::new("a.rs"), Some([7; 32])));
+        assert!(!prompt.approves(Path::new("a.rs"), Some([8; 32])));
+        assert!(!prompt.approves(Path::new("b.rs"), Some([7; 32])));
+        assert!(!prompt.approves(Path::new("a.rs"), None));
     }
 
     #[test]

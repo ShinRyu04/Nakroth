@@ -396,10 +396,67 @@ pub fn auto_detect_workspace_tasks(workspace_root: &Path) -> Vec<WorkspaceTask> 
     tasks
 }
 
+fn node_location(text: &str) -> Option<(PathBuf, usize, usize)> {
+    let (prefix, last) = text.rsplit_once(':')?;
+    let last = last.parse::<usize>().ok()?;
+    let (path, line, column) = match prefix.rsplit_once(':') {
+        Some((path, number)) if number.bytes().all(|b| b.is_ascii_digit()) => (path, number.parse().ok()?, last),
+        _ => (prefix, last, 1),
+    };
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx") || line == 0 || column == 0 { return None; }
+    let file = if let Some(uri) = path.strip_prefix("file://") {
+        let decoded = crate::webview_host::percent_decode(&uri.replace('+', "%2B"));
+        let path = if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+            &decoded[1..]
+        } else { &decoded };
+        PathBuf::from(path)
+    } else { PathBuf::from(path) };
+    Some((file, line, column))
+}
+
+pub fn node_problem(output: &str) -> Option<MatchedProblem> {
+    let mut location = None;
+    let mut error: Option<&str> = None;
+    for (index, raw) in output.lines().enumerate() {
+        let text = raw.trim();
+        if let Some(frame) = text.strip_prefix("at ") {
+            if let Some(message) = error {
+                let frame = frame.strip_prefix("async ").unwrap_or(frame);
+                let path = frame.strip_suffix(')').and_then(|s| s.split_once(" (")).map_or(frame, |(_, path)| path);
+                if let Some((file, line, column)) = node_location(path) {
+                    return Some(MatchedProblem { file, line, column, severity: "error".into(), message: message.to_owned() });
+                }
+            }
+            continue;
+        }
+        if text.starts_with('^') {
+            if let Some((_, _, column, _)) = &mut location {
+                *column = raw.chars().take_while(|c| c.is_whitespace()).count() + 1;
+            }
+        } else if let Some((file, line, column)) = node_location(text) {
+            location = Some((file, line, column, index));
+        } else if let Some((kind, _)) = text.split_once(':') {
+            let name = kind.split(" [").next().unwrap_or(kind);
+            if name.ends_with("Error") && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                if let Some((file, line, column, start)) = location.take() {
+                    if index - start <= 6 {
+                        return Some(MatchedProblem { file, line, column, severity: "error".into(), message: text.to_owned() });
+                    }
+                }
+                error = Some(text);
+            }
+        } else if !text.is_empty() {
+            error = None;
+        }
+    }
+    None
+}
+
 /// Parses `$rustc`, `$tsc`, `$gcc`/`$clang`, `$go`, and `$python` compiler output lines
 /// into structured problems for the Problems Panel.
 pub fn run_rustc_problem_matcher(output: &str) -> Vec<MatchedProblem> {
-    let mut problems = Vec::new();
+    let mut problems: Vec<_> = node_problem(output).into_iter().collect();
     let rust_header = Regex::new(r"^(error(?:\[E\d+\])?|warning):\s+(.+)$").unwrap();
     let rust_loc = Regex::new(r"^\s*-->\s+([^:]+):(\d+):(\d+)").unwrap();
     let tsc_re = Regex::new(r"^([^\s(][^(]+)\((\d+),(\d+)\):\s+(error|warning)\s+TS\d+:\s+(.+)$").unwrap();
@@ -469,6 +526,33 @@ fn workspace_tasks_preserve_jsonc_and_unicode() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nk12_node_check_windows_and_runtime_module_errors() {
+        let syntax = "D:\\work space\\bad.cjs:7\r\nconst x = ;\r\n          ^\r\n\r\nSyntaxError: Unexpected token ';'\r\n    at wrapSafe (node:internal/modules/cjs/loader:1:2)";
+        let problems = run_rustc_problem_matcher(syntax);
+        assert_eq!(problems, [MatchedProblem {
+            file: PathBuf::from(r"D:\work space\bad.cjs"), line: 7, column: 11,
+            severity: "error".into(), message: "SyntaxError: Unexpected token ';'".into(),
+        }]);
+        let runtime = "file:///D:/work%20space/a+b.mjs:3\nmissing()\n^\n\nReferenceError: missing is not defined\n    at file:///D:/work%20space/a+b.mjs:3:1";
+        let problems = run_rustc_problem_matcher(runtime);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].file, Path::new("D:/work space/a+b.mjs"));
+        assert_eq!((problems[0].line, problems[0].column), (3, 1));
+        assert_eq!(problems[0].message, "ReferenceError: missing is not defined");
+    }
+
+    #[test]
+    fn nk12_node_stack_uses_first_user_frame_only() {
+        let stack = "Error: failed\n    at node:internal/test:2:1\n    at main (/src/test.js:4:12)\n    at /src/lib.js:8:2";
+        let problems = run_rustc_problem_matcher(stack);
+        assert_eq!(problems.len(), 1);
+        assert_eq!((problems[0].line, problems[0].column), (4, 12));
+        assert_eq!(problems[0].file, Path::new("/src/test.js"));
+        assert!(run_rustc_problem_matcher("app.js:5\nconsole.log(1)\n\nBuild OK").is_empty());
+        assert!(run_rustc_problem_matcher("    at /src/test.js:3:2").is_empty());
+    }
 
     #[test]
     fn resolves_compile_and_run_for_major_languages() {

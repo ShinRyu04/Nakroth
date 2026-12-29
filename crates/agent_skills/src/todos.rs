@@ -377,6 +377,14 @@ pub fn instructions(root: &Path) -> String {
         todos_path(root).display()
     )
 }
+
+pub fn instructions_for_cli(root: &Path) -> String {
+    format!(
+        "Shared task board: {}\nUpdate this Markdown board directly with your file tools. Use `- [ ] task` for pending, `- [ ] task <!-- nakroth:in_progress -->` for in_progress, `- [ ] task <!-- nakroth:blocked -->` for blocked, and `- [x] task` for completed. Preserve unrelated tasks, headings and prose; only mark items completed when the work is done.\n",
+        todos_path(root).display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +577,18 @@ mod tests {
         assert!(prompt.contains("Use the todo_write tool"));
         assert!(prompt.contains("Do not read or edit .nakroth/todos.md directly"));
         assert!(prompt.contains("status pending, in_progress, or completed"));
+        assert!(prompt.contains("Preserve unrelated tasks, headings and prose"));
+    }
+
+    #[test]
+    fn instructions_for_cli_use_file_tools() {
+        let root = TestRoot::new();
+        let prompt = instructions_for_cli(&root.0);
+        assert!(prompt.contains(todos_path(&root.0).to_str().unwrap()));
+        assert!(prompt.contains("Update this Markdown board directly with your file tools"));
+        assert!(prompt.contains("<!-- nakroth:in_progress -->"));
+        assert!(prompt.contains("<!-- nakroth:blocked -->"));
+        assert!(!prompt.contains("todo_write"));
         assert!(prompt.contains("Preserve unrelated tasks, headings and prose"));
     }
 

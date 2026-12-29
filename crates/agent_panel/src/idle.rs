@@ -43,6 +43,26 @@ pub fn decode_animated_gif_frames(path: &Path, max_frames: usize) -> Vec<Arc<Ren
     decode_gif_preview(path, max_frames, 12 * 1024 * 1024)
 }
 
+pub fn preview_index(frames:&[Arc<RenderImage>], elapsed_ms:usize) -> usize {
+    let duration=|frame:&Arc<RenderImage>| {
+        let ms=std::time::Duration::from(frame.delay(0)).as_millis() as usize;
+        if ms<20 {100} else {ms}
+    };
+    let cycle=frames.iter().map(duration).sum::<usize>();
+    if cycle==0 {return 0;}
+    let mut at=elapsed_ms%cycle;
+    frames.iter().position(|frame| {
+        let delay=duration(frame);
+        if at < delay {true} else {at-=delay;false}
+    }).unwrap_or_default()
+}
+
+#[test]
+fn gif_preview_respects_variable_frame_delays_and_loop() {
+    let frames=[40,160,80].map(|ms|Arc::new(RenderImage::new(smallvec![Frame::from_parts(RgbaImage::new(1,1),0,0,image::Delay::from_numer_denom_ms(ms,1))])));
+    assert_eq!([0,39,40,199,200,279,280].map(|ms|preview_index(&frames,ms)),[0,0,1,1,2,2,0]);
+}
+
 pub fn decode_gif_preview(path: &Path, max_frames: usize, bytes: usize) -> Vec<Arc<RenderImage>> {
     use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
     if max_frames == 0 || bytes < 4 { return Vec::new(); }
@@ -55,16 +75,39 @@ pub fn decode_gif_preview(path: &Path, max_frames: usize, bytes: usize) -> Vec<A
     let width = ((w as f64 * scale) as u32).max(1);
     let height = ((h as f64 * scale) as u32).max(1);
     let capacity = max_frames.min(bytes / (width as usize * height as usize * 4));
-    let mut result = Vec::with_capacity(capacity.min(60));
-    for frame in decoder.into_frames().take(capacity) {
-        let Ok(frame) = frame else { break };
-        let rgba = frame.into_buffer();
-        let rgba = if rgba.dimensions() == (width, height) { rgba } else {
-            image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Triangle)
+    if capacity == 0 {return Vec::new();}
+    // As the preview fills, combine adjacent samples and carry their delays forward.
+    // Limit source pixels as well as retained BGRA bytes for unusually large GIFs.
+    let mut samples:Vec<(RgbaImage,u32)> = Vec::with_capacity(capacity.min(60));
+    let mut stride=1usize;
+    let max_input=(256_000_000 / (w as usize * h as usize)).clamp(1,2048);
+    for (idx,frame) in decoder.into_frames().take(max_input).enumerate() {
+        let Ok(frame)=frame else {break};
+        let ms=std::time::Duration::from(frame.delay()).as_millis() as u32;
+        let ms=if ms<20 {100} else {ms};
+        if samples.len()==capacity && idx%stride==0 && capacity>1 {
+            let mut merged:Vec<(RgbaImage,u32)>=Vec::with_capacity(capacity);
+            for (i,(image,delay)) in samples.drain(..).enumerate() {
+                if i%2==0 {merged.push((image,delay));}
+                else if let Some((_,last))=merged.last_mut() {*last=last.saturating_add(delay);}
+            }
+            stride*=2;
+            samples=merged;
+        }
+        if idx%stride!=0 || samples.len()==capacity {
+            if let Some((_,delay))=samples.last_mut() {*delay=delay.saturating_add(ms);}
+            continue;
+        }
+        let rgba=frame.into_buffer();
+        let mut rgba=if rgba.dimensions()==(width,height) {rgba} else {
+            image::imageops::resize(&rgba,width,height,image::imageops::FilterType::Triangle)
         };
-        result.push(rgba_to_render_image(rgba));
+        for pixel in rgba.pixels_mut() {pixel.0.swap(0,2);}
+        samples.push((rgba,ms));
     }
-    result
+    samples.into_iter().map(|(rgba,delay)|Arc::new(RenderImage::new(smallvec![
+        Frame::from_parts(rgba,0,0,image::Delay::from_numer_denom_ms(delay,1))
+    ]))).collect()
 }
 
 /// Pre-slices an in-memory PNG sprite strip into `Vec<Arc<gpui::RenderImage>>` for 0ms GPU frame swap.
@@ -163,12 +206,15 @@ pub fn load_mascot_atlas_bytes(
     Ok((Arc::new(RenderImage::new(frames)), n))
 }
 
-/// Pre-sliced GPU `RenderImage` atlas for all official Nakroth mascot strips (loaded once at startup).
-/// Individual per-frame `strips` are decoded lazily on demand only if explicitly requested,
-/// cutting startup decode time and mascot texture RAM in half.
+struct SpriteEntry {
+    source: &'static [u8],
+    count: u32,
+    atlas: OnceLock<Option<(Arc<RenderImage>, usize)>>,
+    frames: OnceLock<Option<Vec<Arc<RenderImage>>>>,
+}
+
 pub struct MascotRenderAtlas {
-    atlases: HashMap<(MascotSkin, &'static str), (Arc<RenderImage>, usize)>,
-    strips: OnceLock<HashMap<(MascotSkin, &'static str), Vec<Arc<RenderImage>>>>,
+    entries: HashMap<(MascotSkin, &'static str), SpriteEntry>,
 }
 
 const EMBEDDED_MASCOT_ENTRIES: &[(MascotSkin, &'static str, &[u8], u32)] = &[
@@ -193,25 +239,29 @@ const EMBEDDED_MASCOT_ENTRIES: &[(MascotSkin, &'static str, &[u8], u32)] = &[
 ];
 
 impl MascotRenderAtlas {
-    /// Loads and pre-slices all embedded Hero Nakroth PNG strips into GPU `RenderImage` atlases once.
+    #[cfg(test)]
+    fn decoded_sets(&self) -> usize {
+        self.entries.values().filter(|entry| entry.atlas.get().is_some()).count()
+    }
     pub fn global() -> &'static Self {
         static ATLAS: OnceLock<MascotRenderAtlas> = OnceLock::new();
         ATLAS.get_or_init(Self::build_embedded)
     }
 
     fn build_embedded() -> Self {
-        let mut atlases: HashMap<(MascotSkin, &'static str), (Arc<RenderImage>, usize)> =
-            HashMap::new();
+        let entries = EMBEDDED_MASCOT_ENTRIES.iter().map(|&(skin, key, source, count)| {
+            ((skin, key), SpriteEntry { source, count, atlas: OnceLock::new(), frames: OnceLock::new() })
+        }).collect();
+        Self { entries }
+    }
 
-        for &(skin, key, bytes, count) in EMBEDDED_MASCOT_ENTRIES {
-            if let Ok(atlas) = load_mascot_atlas_bytes(bytes, Some(count)) {
-                atlases.insert((skin, key), atlas);
-            }
-        }
-        Self {
-            atlases,
-            strips: OnceLock::new(),
-        }
+    pub fn decoded_bytes(&self) -> usize {
+        let bytes = |image: &Arc<RenderImage>| (0..image.frame_count()).map(|i| image.as_bytes(i).map_or(0, <[u8]>::len)).sum::<usize>();
+        self.entries.values().map(|entry| {
+            let atlas = entry.atlas.get().and_then(Option::as_ref).map_or(0, |a| bytes(&a.0));
+            let frames = entry.frames.get().and_then(Option::as_ref).map_or(0, |v| v.iter().map(bytes).sum::<usize>());
+            atlas + frames
+        }).sum()
     }
 
     fn key_for(skin: MascotSkin, state: AgentActivityState) -> &'static str {
@@ -234,20 +284,23 @@ impl MascotRenderAtlas {
         skin: MascotSkin,
         state: AgentActivityState,
     ) -> Option<&(Arc<RenderImage>, usize)> {
-        self.atlases.get(&(skin, Self::key_for(skin, state)))
+        let entry = self.entries.get(&(skin, Self::key_for(skin, state)))?;
+        entry.atlas.get_or_init(|| load_mascot_atlas_bytes(entry.source, Some(entry.count)).ok()).as_ref()
     }
 
     pub fn frames_for(&self, skin: MascotSkin, state: AgentActivityState) -> Option<&[Arc<RenderImage>]> {
-        let strips = self.strips.get_or_init(|| {
-            let mut map = HashMap::new();
-            for &(s, k, bytes, count) in EMBEDDED_MASCOT_ENTRIES {
-                if let Ok(frames) = slice_horizontal_strip_bytes(bytes, Some(count)) {
-                    map.insert((s, k), frames);
-                }
-            }
-            map
-        });
-        strips.get(&(skin, Self::key_for(skin, state))).map(Vec::as_slice)
+        let entry = self.entries.get(&(skin, Self::key_for(skin, state)))?;
+        entry.frames.get_or_init(|| slice_horizontal_strip_bytes(entry.source, Some(entry.count)).ok()).as_deref()
+    }
+}
+
+#[test]
+fn mascot_decodes_only_requested_states() {
+    let cache = MascotRenderAtlas::build_embedded();
+    assert_eq!(cache.decoded_sets(), 0);
+    for _ in 0..2 {
+        assert!(cache.atlas_for(MascotSkin::NakrothDefaultExecutioner, AgentActivityState::Idle).is_some());
+        assert_eq!(cache.decoded_sets(), 1);
     }
 }
 

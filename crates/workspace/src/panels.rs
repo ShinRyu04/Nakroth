@@ -46,6 +46,7 @@ pub enum BottomPanelTab {
     Terminal,
     Ports,
     Comments,
+    Extension,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +119,7 @@ impl DockLayoutState {
         let key = format!("dock_layout:{project_key}");
         if let Ok(Some(raw)) = db.kv_get(&key) {
             if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                if parsed.active_bottom_tab == BottomPanelTab::Extension {parsed.active_bottom_tab = BottomPanelTab::Terminal;}
                 parsed.clamp_dimensions();
                 return parsed;
             }
