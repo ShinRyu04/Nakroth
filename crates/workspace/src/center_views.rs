@@ -3778,6 +3778,84 @@ pub fn render_extension_detail_viewer(
         )
         .child(meta_pills);
 
+    // VS Code-style Details card: Installation, Marketplace and Resources.
+    if is_installed {
+        let source = if bundled { "Bundled" } else { "Open VSX" };
+        let row = |label: &str, value: String| {
+            h_flex()
+                .w_full()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(t.text_secondary)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(t.text_primary)
+                        .child(value),
+                )
+        };
+        let mut details_card = v_flex()
+            .w_full()
+            .min_w_0()
+            .p(px(14.0))
+            .gap(px(7.0))
+            .rounded(px(8.0))
+            .bg(t.bg_panel)
+            .border_1()
+            .border_color(t.border_hairline)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(t.text_secondary)
+                    .child("Installation"),
+            )
+            .child(row("Identifier", item.id.clone()))
+            .child(row("Version", item.version.clone()))
+            .child(row("Source", source.to_string()));
+        if !item.last_updated.is_empty() {
+            details_card = details_card
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .child("Marketplace"),
+                )
+                .child(row("Last Released", item.last_updated.clone()));
+        }
+        if !item.marketplace_url.is_empty() {
+            let url = item.marketplace_url.clone();
+            details_card = details_card
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .child("Resources"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.primary)
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, _cx| {
+                            this.open_external_url(&url);
+                        }))
+                        .child("Marketplace"),
+                );
+        }
+        content = content.child(details_card);
+    }
+
     // FluxCode-style Live Contributions Card (clickable Color Themes, clickable Icon Themes, Languages/Grammars/Snippets!)
     let installed_info = ws
         .installed_ext_infos
