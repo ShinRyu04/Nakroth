@@ -1286,6 +1286,7 @@ fn render_search_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow
 /// Header (Source control | branch | PR | + | x), Commit box (Ctrl+Enter), [✨] [✓ Commit] [↑] [↓],
 /// Branches & Stash strip, Changes list (D/M/U left badges + stage '+'), and INLINE Visual Git History Graph!
 fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
+    use std::path::Path;
     let t = &ws.theme;
     let palette = ws.project_palette();
     let focused = ws.input_target == InputTarget::GitCommitMsg;
@@ -1367,74 +1368,220 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
             ),
     );
 
-    // 1b. Multi-repo strip: switch between the project repo and nested repos.
-    if ws.git_repos.len() > 1 {
-        let mut repo_strip = h_flex()
-            .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
-            .gap(px(6.0))
-            .flex_wrap()
-            .border_b_1()
-            .border_color(t.border_hairline);
-        for (index, repo) in ws.git_repos.iter().enumerate() {
-            let is_active = index == ws.git_active_repo;
-            let label = repo
-                .root
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| repo.root.to_string_lossy().to_string());
-            let branch = repo.branch.clone();
-            repo_strip = repo_strip.child(
-                h_flex()
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .gap(px(5.0))
-                    .bg(if is_active { palette.subtle_bg } else { t.bg_elevated })
-                    .border_1()
-                    .border_color(if is_active { palette.primary } else { t.border_subtle })
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(palette.primary))
-                    .text_size(px(11.0))
-                    .text_color(if is_active { t.text_primary } else { t.text_secondary })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _win, cx| {
-                            this.switch_git_repo(index);
-                            cx.notify();
+    // 1b. VS Code-style multi-repo view: every discovered repo renders its own grouped section
+    // (header with branch + change count, then its commit box and change list). The project repo
+    // comes first, nested repositories follow.
+    for (repo_index, repo) in ws.git_repos.iter().enumerate() {
+        let is_project = repo.root == Path::new(&ws.project_path);
+        let repo_label = repo.root.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| repo.root.to_string_lossy().to_string());
+        let repo_label_hint = format!("Message ({repo_label})");
+        let repo_path = repo.root.clone();
+        let staged_n = repo.changes.iter().filter(|e| e.staged.is_some()).count();
+        col = col.child(
+            h_flex()
+                .w_full()
+                .px(px(10.0))
+                .pt(if repo_index == 0 { px(4.0) } else { px(8.0) })
+                .pb(px(2.0))
+                .gap(px(6.0))
+                .items_center()
+                .border_b_1()
+                .border_color(t.border_hairline)
+                .child(svg().path("fluxicon/git-branch.svg").size(px(11.0)).text_color(t.text_muted))
+                .child(div().text_size(px(11.5)).text_color(t.text_primary).child(repo_label.clone()))
+                .child(div().text_size(px(10.0)).text_color(t.text_secondary).child(repo.branch.clone()))
+                .child(if is_project {
+                    div().text_size(px(9.0)).px(px(4.0)).rounded(px(3.0)).bg(palette.subtle_bg)
+                        .text_color(palette.primary).child("PROJECT")
+                } else {
+                    div()
+                })
+                .child(div().flex_1())
+                .child(if repo.changes.is_empty() {
+                    div().text_size(px(10.0)).text_color(t.text_muted).child("0")
+                } else {
+                    div().px(px(5.0)).rounded(px(8.0)).bg(t.accent_secondary).text_size(px(10.0))
+                        .text_color(t.bg_void).child(repo.changes.len().to_string())
+                }),
+        );
+
+        // Commit message box + Commit button scoped to THIS repository (VS Code shows one per repo).
+        let is_project_local = is_project;
+        let repo_commit_focused = is_project && ws.input_target == InputTarget::GitCommitMsg;
+        let repo_draft = if is_project {
+            ws.git_commit_draft.clone()
+        } else {
+            ws.git_repo_commit_drafts.get(&repo.root.to_string_lossy().into_owned()).cloned().unwrap_or_default()
+        };
+        let repo_busy = ws.committing_repo.as_deref() == Some(repo.root.as_path());
+        let repo_draft_empty = repo_draft.trim().is_empty();
+        let repo_path_commit = repo_path.clone();
+        let repo_path_stage = repo_path.clone();
+        let _ = &repo_path;
+        let repo_path_local = repo_path.clone();
+        col = col.child(
+            v_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(38.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(t.bg_editor)
+                        .border_1()
+                        .border_color(if repo_commit_focused { palette.primary } else { t.border_subtle })
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                if is_project_local {
+                                    this.input_target = InputTarget::GitCommitMsg;
+                                } else {
+                                    this.input_target = InputTarget::None;
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .text_size(px(11.5))
+                        .text_color(if repo_draft_empty { t.text_muted } else { t.text_primary })
+                        .child(if repo_draft_empty {
+                            repo_label_hint
+                        } else {
+                            repo_draft.clone()
                         }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(4.0))
-                            .items_center()
-                            .child(svg().path("fluxicon/git-branch.svg").size(px(11.0)).text_color(t.text_muted))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(t.text_muted)
-                            .child(branch),
-                    )
-                    .child(if repo.changes.is_empty() {
-                        div().text_size(px(10.0)).text_color(t.text_muted).child("0")
-                    } else {
-                        div()
-                            .px(px(4.0))
-                            .rounded(px(3.0))
-                            .bg(t.accent_secondary)
-                            .text_size(px(10.0))
-                            .text_color(t.bg_void)
-                            .child(repo.changes.len().to_string())
-                    }),
-            );
+                )
+                .child(
+                    h_flex().gap(px(5.0))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .h(px(26.0))
+                                .justify_center()
+                                .items_center()
+                                .rounded(px(5.0))
+                                .bg(if repo_draft_empty { t.bg_elevated } else { t.accent_button })
+                                .border_1()
+                                .border_color(if repo_draft_empty { t.border_subtle } else { palette.primary })
+                                .text_size(px(11.5))
+                                .text_color(if repo_draft_empty { t.text_secondary } else { t.text_on_accent })
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(palette.primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        this.git_commit_in_repo_async(repo_path_commit.clone(), cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(i18n::tr(if repo_busy { "Committing…" } else if staged_n > 0 { "✓ Commit" } else { "✓ Commit All" })),
+                        )
+                        .child(
+                            h_flex()
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .justify_center()
+                                .items_center()
+                                .rounded(px(5.0))
+                                .bg(t.bg_elevated)
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(palette.primary))
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        this.git_stage_all_in(&repo_path_stage);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("+"),
+                        ),
+                ),
+        );
+
+        // Change list for THIS repository (VS Code groups each repo's changes under its header).
+        if !repo.changes.is_empty() {
+            let mut repo_changes = v_flex().w_full().px(px(10.0)).pb(px(6.0)).gap(px(1.0));
+            for entry in &repo.changes {
+                let rel_stage = entry.path.clone();
+                let rel_unstage = entry.path.clone();
+                let rel_click = entry.path.clone();
+                let staged_click = entry.staged.is_some();
+                let entry_staged_local = entry.staged;
+                let repo_changes_root = repo.root.clone();
+                let repo_unstage_root = repo.root.clone();
+                let repo_stage_root = repo.root.clone();
+                let (st_ch, st_col) = match entry.staged.or(entry.working) {
+                    Some(git_ui::GitFileStatus::Conflicted) => ("!", t.accent_danger),
+                    Some(git_ui::GitFileStatus::Renamed) => ("R", t.accent_secondary),
+                    Some(git_ui::GitFileStatus::Deleted) => ("D", t.accent_danger),
+                    Some(git_ui::GitFileStatus::Added) => ("A", t.accent_emerald),
+                    Some(git_ui::GitFileStatus::Untracked) => ("U", t.text_muted),
+                    _ => ("M", t.accent_secondary),
+                };
+                repo_changes = repo_changes.child(
+                    h_flex()
+                        .h(px(23.0))
+                        .gap(px(6.0))
+                        .items_center()
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(t.bg_elevated))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        this.open_git_diff_review_in(&repo_changes_root, &rel_click, staged_click);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(entry.path.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_popover))
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        if entry_staged_local.is_some() {
+                                            this.git_unstage_file_in(&repo_unstage_root, &rel_unstage);
+                                        } else {
+                                            this.git_stage_file_in(&repo_stage_root, &rel_stage);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if entry.staged.is_some() { "−" } else { "+" }),
+                        )
+                        .child(div().w(px(12.0)).text_size(px(11.0)).text_color(st_col).child(st_ch)),
+                );
+            }
+            col = col.child(repo_changes);
         }
-        col = col.child(repo_strip);
     }
 
-    // 2. Commit Message + [✨] [✓ Commit] [↑] [↓] + [⇄ Review changes]
+    // 2. Commit Message + [✨] [✓ Commit] [↑] [↓] + [⇄ Review changes] for the ACTIVE repository
     col = col.child(
         v_flex()
             .p(px(10.0))

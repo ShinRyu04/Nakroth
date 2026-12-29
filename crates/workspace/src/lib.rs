@@ -564,23 +564,24 @@ fn hidden_input(target: InputTarget, docks: &DockLayoutState, fullscreen_ai: boo
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum GitChange { Stage, Unstage, UnstageAll, Restore, RemoveUntracked, Checkout, Stash, Pop }
+enum GitChange { Stage, StageAll, Unstage, UnstageAll, Restore, RemoveUntracked, Checkout, Stash, Pop }
 
 impl GitChange {
-    fn index_only(self) -> bool { matches!(self, Self::Stage | Self::Unstage | Self::UnstageAll) }
+    fn index_only(self) -> bool { matches!(self, Self::Stage | Self::StageAll | Self::Unstage | Self::UnstageAll) }
 
     fn apply(self, root: &Path, target: &str) -> anyhow::Result<String> {
         match self {
             Self::Checkout => return git_ui::git_checkout_branch(root, target),
             Self::Stash => return git_ui::git_stash_push(root, "nakroth-stash"),
             Self::Pop => return git_ui::git_stash_pop(root),
-            Self::UnstageAll => {}
+            Self::StageAll | Self::UnstageAll => {}
             _ => anyhow::ensure!(valid_git_target(target), "Invalid workspace path"),
         }
         let mut cmd = hidden_command("git");
         cmd.current_dir(root).arg("--literal-pathspecs");
         let message = match self {
             Self::Stage => { cmd.args(["add", "--", target]); format!("Staged {target}") }
+            Self::StageAll => { cmd.args(["add", "-A"]); "Staged all changes".into() }
             Self::Unstage | Self::UnstageAll => {
                 let has_head = hidden_command("git").current_dir(root).args(["rev-parse", "--verify", "HEAD"]).output()?.status.success();
                 if has_head { cmd.args(["restore", "--staged", "--", target]); }
@@ -633,7 +634,7 @@ fn discover_git_roots(project: &str) -> Vec<PathBuf> {
 }
 
 #[derive(Clone)]
-struct GitSnapshot {
+pub(crate) struct GitSnapshot {
     root: PathBuf,
     branch: String,
     changes: Vec<GitStatusEntry>,
@@ -714,6 +715,9 @@ pub struct NakrothRootWindow {
     pub git_commit_draft: String,
     git_inputs: std::collections::HashMap<String, (git_ui::history::HistoryNavigator, String)>,
     committing: bool,
+    /// Per-repo commit drafts keyed by repo root, for the grouped multi-repo SCM view.
+    pub git_repo_commit_drafts: std::collections::HashMap<String, String>,
+    committing_repo: Option<PathBuf>,
     pub git_changes: Vec<GitStatusEntry>,
     pub git_worktrees: Vec<WorktreeEntry>,
 
@@ -1935,7 +1939,9 @@ impl NakrothRootWindow {
             global_search_report: None,
             git_commit_draft: String::new(),
             git_inputs: Default::default(),
+            git_repo_commit_drafts: Default::default(),
             committing: false,
+            committing_repo: None,
             git_changes,
             git_worktrees,
             workspace_tasks,
@@ -10621,15 +10627,19 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     fn dispatch_git_action(&mut self, action: GitChange, target: String) {
-        if self.committing || self.git_action.is_some() {
-            if !self.committing && action.index_only() && self.git_action_queue.len() < 256 {
+        self.dispatch_git_action_in(PathBuf::from(&self.project_path), action, target);
+    }
+
+    /// Same as `dispatch_git_action` but targets a specific (possibly nested) repository.
+    fn dispatch_git_action_in(&mut self, root: PathBuf, action: GitChange, target: String) {
+        if self.committing_repo.is_some() || self.git_action.is_some() {
+            if self.committing_repo.is_none() && action.index_only() && self.git_action_queue.len() < 256 {
                 self.git_action_queue.push_back((action, target));
             } else {
                 self.settings_status_toast = "Wait for the current Git operation to finish.".into();
             }
             return;
         }
-        let root = PathBuf::from(&self.project_path);
         let (tx, rx) = std::sync::mpsc::channel();
         self.git_action = Some(rx);
         std::thread::spawn(move || {
@@ -10664,12 +10674,29 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn git_unstage_file(&mut self, rel: &str) { self.dispatch_git_action(GitChange::Unstage, rel.into()); }
     pub fn git_unstage_all(&mut self) { self.dispatch_git_action(GitChange::UnstageAll, ".".into()); }
 
+    pub fn git_stage_file_in(&mut self, root: &Path, rel: &str) { self.dispatch_git_action_in(root.into(), GitChange::Stage, rel.into()); }
+    pub fn git_unstage_file_in(&mut self, root: &Path, rel: &str) { self.dispatch_git_action_in(root.into(), GitChange::Unstage, rel.into()); }
+    pub fn git_unstage_all_in(&mut self, root: &Path) { self.dispatch_git_action_in(root.into(), GitChange::UnstageAll, ".".into()); }
+    pub fn git_stage_all_in(&mut self, root: &Path) { self.dispatch_git_action_in(root.into(), GitChange::StageAll, String::new()); }
+
     pub fn git_discard_file(&mut self, rel: &str) {
         if self.git_discard_pending.as_deref() != Some(rel) { return; }
         self.git_discard_pending = None;
         let Some(entry) = self.git_changes.iter().find(|e| e.path == rel && e.working.is_some()) else { return };
         let action = if entry.working == Some(git_ui::GitFileStatus::Untracked) { GitChange::RemoveUntracked } else { GitChange::Restore };
         self.dispatch_git_action(action, rel.into());
+    }
+
+    /// Discards a change listed in the grouped multi-repo view (target repo may be nested).
+    pub fn git_discard_file_in(&mut self, root: &Path, rel: &str) {
+        if self.git_discard_pending.as_deref() != Some(rel) { return; }
+        self.git_discard_pending = None;
+        let Some(entry) = self.git_repos.iter().find(|repo| repo.root == root)
+            .and_then(|repo| repo.changes.iter().find(|e| e.path == rel && e.working.is_some()))
+            .or_else(|| self.git_changes.iter().find(|e| e.path == rel && e.working.is_some()))
+        else { return };
+        let action = if entry.working == Some(git_ui::GitFileStatus::Untracked) { GitChange::RemoveUntracked } else { GitChange::Restore };
+        self.dispatch_git_action_in(root.into(), action, rel.into());
     }
 
     pub fn git_checkout_branch_action(&mut self, branch: &str) {
@@ -10757,14 +10784,29 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn git_commit_async(&mut self, cx: &mut Context<Self>) {
-        let draft = self.git_commit_draft.clone();
-        if self.committing || draft.trim().is_empty() { return; }
+        self.git_commit_in_repo_async(PathBuf::from(&self.project_path), cx);
+    }
+
+    /// Commits in `root` using that repo's draft (falls back to the active draft for the project repo).
+    pub fn git_commit_in_repo_async(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let draft = if root == Path::new(&self.project_path) {
+            self.git_commit_draft.clone()
+        } else {
+            self.git_repo_commit_drafts.get(&root.to_string_lossy().into_owned()).cloned().unwrap_or_default()
+        };
+        if self.committing_repo.is_some() || draft.trim().is_empty() { return; }
         if self.git_action.is_some() { self.settings_status_toast = "Wait for staging to finish before committing.".into(); return; }
         self.committing = true;
-        let root = self.project_path.clone();
-        let cwd = PathBuf::from(&root);
+        self.committing_repo = Some(root.clone());
+        let cwd = root.clone();
         let msg = draft.trim().to_string();
-        let expected_staged = self.git_changes.iter().any(|entry| entry.staged.is_some());
+        let expected_staged = if root == Path::new(&self.project_path) {
+            self.git_changes.iter().any(|entry| entry.staged.is_some())
+        } else {
+            self.git_repos.iter().find(|repo| repo.root == root)
+                .map(|repo| repo.changes.iter().any(|entry| entry.staged.is_some()))
+                .unwrap_or(false)
+        };
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move {
                 if git_ui::git_has_staged_changes_outside_workspace(&cwd)? {
@@ -10785,18 +10827,23 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             }).await;
             let _ = this.update(cx, |ws, cx| {
                 ws.committing = false;
+                ws.committing_repo = None;
                 let message = match result {
                     Ok(text) => {
-                        let (history, inactive) = ws.git_inputs.entry(root.clone()).or_default();
+                        let (history, _inactive) = ws.git_inputs.entry(root.to_string_lossy().into_owned()).or_default();
                         history.committed(draft.trim());
-                        let current = if ws.project_path == root { &mut ws.git_commit_draft } else { inactive };
+                        let current = if Path::new(&ws.project_path) == root {
+                            &mut ws.git_commit_draft
+                        } else {
+                            ws.git_repo_commit_drafts.entry(root.to_string_lossy().into_owned()).or_default()
+                        };
                         if *current == draft { current.clear(); }
                         format!("Commit succeeded. {}", text.trim())
                     }
                     Err(error) => format!("Commit failed. {error}"),
                 };
                 ws.output_channels.push("Git", message.clone());
-                if ws.project_path == root {
+                if Path::new(&ws.project_path) == root {
                     ws.settings_status_toast = message.lines().next().unwrap_or_default().to_string();
                     ws.refresh_git_state();
                 }
@@ -10845,11 +10892,25 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         self.play_mascot_chime(ChimeEvent::SkillOrCompact);
     }
 
+    /// Root of the Source Control repo the user is currently interacting with (defaults to the project).
+    pub fn active_git_root(&self) -> PathBuf {
+        self.git_repos.get(self.git_active_repo).map(|repo| repo.root.clone())
+            .unwrap_or_else(|| PathBuf::from(&self.project_path))
+    }
+
     pub fn open_git_diff_review(&mut self, rel_path: &str, staged: bool) {
-        let root = PathBuf::from(&self.project_path);
+        self.open_git_diff_review_in(&self.active_git_root(), rel_path, staged);
+    }
+
+    /// Diff review for a change inside a specific repository (grouped multi-repo SCM view).
+    pub fn open_git_diff_review_in(&mut self, root: &Path, rel_path: &str, staged: bool) {
+        let root = root.to_path_buf();
         let path = Path::new(rel_path);
+        let changes = self.git_repos.iter().find(|repo| repo.root == root)
+            .map(|repo| repo.changes.clone())
+            .unwrap_or_else(|| self.git_changes.clone());
         if path.is_absolute() || path.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
-            || !self.git_changes.iter().any(|change| change.path == rel_path && if staged { change.staged.is_some() } else { change.working.is_some() })
+            || !changes.iter().any(|change| change.path == rel_path && if staged { change.staged.is_some() } else { change.working.is_some() })
             || root.join(path).is_dir()
         {
             self.output_channels.push("Git", format!("No file change to show for {rel_path}"));
