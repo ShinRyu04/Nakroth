@@ -617,6 +617,22 @@ fn project_thread<'a>(projects: &'a std::collections::HashMap<String, session_ip
     projects.get(root)?.threads.iter().find(|thread| thread.id == tid)
 }
 
+/// The project repository plus nested repositories one level down, cap 4.
+fn discover_git_roots(project: &str) -> Vec<PathBuf> {
+    let project = PathBuf::from(project);
+    let mut roots = vec![project.clone()];
+    if let Ok(entries) = std::fs::read_dir(&project) {
+        for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            if roots.len() >= 4 { break; }
+            if entry.path().join(".git").exists() && !roots.contains(&entry.path()) {
+                roots.push(entry.path());
+            }
+        }
+    }
+    roots
+}
+
+#[derive(Clone)]
 struct GitSnapshot {
     root: PathBuf,
     branch: String,
@@ -652,8 +668,10 @@ pub struct NakrothRootWindow {
     left_slide: DockSlide,
     right_slide: DockSlide,
     bottom_slide: DockSlide,
-    git_refresh: Option<std::sync::mpsc::Receiver<GitSnapshot>>,
+    git_refresh: Option<std::sync::mpsc::Receiver<Vec<GitSnapshot>>>,
     git_refresh_pending: bool,
+    pub git_repos: Vec<GitSnapshot>,
+    pub git_active_repo: usize,
     git_action: Option<std::sync::mpsc::Receiver<(PathBuf, String)>>,
     git_action_queue: std::collections::VecDeque<(GitChange, String)>,
     pub theme: NakrothTheme,
@@ -1885,6 +1903,8 @@ impl NakrothRootWindow {
             bottom_slide: DockSlide::new(docks.bottom_visible),
             git_refresh: None,
             git_refresh_pending: false,
+            git_repos: Vec::new(),
+            git_active_repo: 0,
             git_action: None,
             git_action_queue: Default::default(),
             docks,
@@ -10981,11 +11001,11 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
             self.git_refresh_pending = true;
             return;
         }
-        let root = PathBuf::from(&self.project_path);
+        let roots = discover_git_roots(&self.project_path);
         let (tx, rx) = std::sync::mpsc::channel();
         self.git_refresh = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(GitSnapshot {
+            let snapshots: Vec<GitSnapshot> = roots.into_iter().map(|root| GitSnapshot {
                 branch: detect_git_branch(&root),
                 changes: git_status_porcelain(&root).unwrap_or_default(),
                 worktrees: list_git_worktrees(&root).unwrap_or_default(),
@@ -10993,8 +11013,18 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 branches: git_ui::git_list_branches(&root),
                 ram_mb: sample_current_ram_mb(),
                 root,
-            });
+            }).collect();
+            let _ = tx.send(snapshots);
         });
+    }
+
+    /// Switch the Source Control panel to another discovered repository.
+    pub fn switch_git_repo(&mut self, index: usize) {
+        if index >= self.git_repos.len() || index == self.git_active_repo { return; }
+        self.git_active_repo = index;
+        self.git_commit_draft.clear();
+        if let Some(git) = self.git_repos.get(index) { self.apply_git_snapshot(git.clone()); }
+        self.refresh_git_state();
     }
 
     fn poll_git_refresh(&mut self) -> bool {
@@ -11005,7 +11035,15 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         };
         self.git_refresh = None;
         if std::mem::take(&mut self.git_refresh_pending) { self.refresh_git_state(); }
-        let Some(git) = snapshot.filter(|git| git.root == Path::new(&self.project_path)) else { return false };
+        let Some(snapshots) = snapshot else { return false };
+        self.git_repos = snapshots;
+        self.git_active_repo = self.git_active_repo.min(self.git_repos.len().saturating_sub(1));
+        let Some(git) = self.git_repos.get(self.git_active_repo) else { return false };
+        if git.root != Path::new(&self.project_path) && self.git_active_repo == 0 { return false; }
+        self.apply_git_snapshot(git.clone())
+    }
+
+    fn apply_git_snapshot(&mut self, git: GitSnapshot) -> bool {
         self.git_branch = git.branch;
         if !self.git_branch.is_empty() {
             self.fleet.integration_branch.clone_from(&self.git_branch);

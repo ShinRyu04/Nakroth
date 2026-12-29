@@ -1367,6 +1367,73 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
             ),
     );
 
+    // 1b. Multi-repo strip: switch between the project repo and nested repos.
+    if ws.git_repos.len() > 1 {
+        let mut repo_strip = h_flex()
+            .w_full()
+            .px(px(10.0))
+            .py(px(6.0))
+            .gap(px(6.0))
+            .flex_wrap()
+            .border_b_1()
+            .border_color(t.border_hairline);
+        for (index, repo) in ws.git_repos.iter().enumerate() {
+            let is_active = index == ws.git_active_repo;
+            let label = repo
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| repo.root.to_string_lossy().to_string());
+            let branch = repo.branch.clone();
+            repo_strip = repo_strip.child(
+                h_flex()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .gap(px(5.0))
+                    .bg(if is_active { palette.subtle_bg } else { t.bg_elevated })
+                    .border_1()
+                    .border_color(if is_active { palette.primary } else { t.border_subtle })
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(palette.primary))
+                    .text_size(px(11.0))
+                    .text_color(if is_active { t.text_primary } else { t.text_secondary })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            this.switch_git_repo(index);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(4.0))
+                            .items_center()
+                            .child(svg().path("fluxicon/git-branch.svg").size(px(11.0)).text_color(t.text_muted))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(branch),
+                    )
+                    .child(if repo.changes.is_empty() {
+                        div().text_size(px(10.0)).text_color(t.text_muted).child("0")
+                    } else {
+                        div()
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .bg(t.accent_secondary)
+                            .text_size(px(10.0))
+                            .text_color(t.bg_void)
+                            .child(repo.changes.len().to_string())
+                    }),
+            );
+        }
+        col = col.child(repo_strip);
+    }
+
     // 2. Commit Message + [✨] [✓ Commit] [↑] [↓] + [⇄ Review changes]
     col = col.child(
         v_flex()
