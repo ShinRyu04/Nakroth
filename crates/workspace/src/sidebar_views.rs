@@ -3720,6 +3720,25 @@ pub fn render_extensions_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRo
                                         .text_size(px(10.0))
                                         .text_color(t.text_muted)
                                         .child(meta_line),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap(px(4.0))
+                                        .overflow_hidden()
+                                        .children(item.categories.iter().take(3).map(|category| {
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(t.bg_elevated)
+                                                .border_1()
+                                                .border_color(t.border_hairline)
+                                                .text_size(px(9.5))
+                                                .text_color(t.text_secondary)
+                                                .child(category.clone())
+                                        })),
                                 ),
                         ),
                 );
