@@ -103,6 +103,13 @@ pub(super) fn dispatch(
                     if let Some(message) = entry[1].as_str() {
                         session.emit(Event::ExtensionOutput { channel: name.unwrap_or("Extensions").chars().take(80).collect(),
                             line: message.chars().take(2048).collect(), reveal: false, clear: false });
+                        // Mirror extension logs to disk so problems are diagnosable after the fact.
+                        if let Some(log_path) = &session.registry.extension_log_path {
+                            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+                                use std::io::Write as _;
+                                let _ = writeln!(file, "[{}] [{}] {}", name.unwrap_or("Extensions"), level, message.chars().take(2048).collect::<String>());
+                            }
+                        }
                     }
                 }
             }

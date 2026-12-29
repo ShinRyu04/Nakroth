@@ -29,6 +29,7 @@ struct Scope {
     extensions: std::collections::HashSet<String>,
 }
 pub(super) struct Services {
+    pub(super) extension_log_path: Option<PathBuf>,
     scope: Arc<Scope>,
     blockers: power::PowerSaveBlockers,
     github: std::collections::HashSet<u64>,
@@ -153,6 +154,7 @@ impl Services {
         root: &Path,
         state: PathBuf,
         extensions: &[(String, PathBuf, PathBuf)],
+        extension_log_path: Option<PathBuf>,
     ) -> Result<Self> {
         let (send, replies) = mpsc::channel();
         // Windows tempfile persistence needs extended paths for deeply nested storage.
@@ -178,6 +180,7 @@ impl Services {
                 #[cfg(windows)]
                 extensions: extensions.iter().map(|e|e.0.to_ascii_lowercase()).collect(),
             }),
+            extension_log_path,
             send,
             replies,
             searches: Default::default(),

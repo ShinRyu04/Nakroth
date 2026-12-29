@@ -19,7 +19,7 @@ fn next_prompt(events: &mpsc::Receiver<Event>) -> String {
 #[test]
 fn hosted_debug_requires_approval_and_real_launch_response() {
     let root = tempfile::tempdir().unwrap();
-    let files = workspace::Services::new(root.path(), root.path().into(), &[]).unwrap();
+    let files = workspace::Services::new(root.path(), root.path().into(), &[], None).unwrap();
     let (socket, _peer) = Stream::pair().unwrap();
     let (tx, events) = mpsc::sync_channel(16);
     let mut session = Session::new(socket, tx, files);
@@ -131,7 +131,7 @@ fn hosted_debug_requires_approval_and_real_launch_response() {
 #[test]
 fn cancelled_dynamic_provider_replies_cannot_start_an_adapter() {
     let root = tempfile::tempdir().unwrap();
-    let files = workspace::Services::new(root.path(), root.path().into(), &[]).unwrap();
+    let files = workspace::Services::new(root.path(), root.path().into(), &[], None).unwrap();
     let (socket, _peer) = Stream::pair().unwrap();
     let (tx, events) = mpsc::sync_channel(8);
     let mut session = Session::new(socket, tx, files);

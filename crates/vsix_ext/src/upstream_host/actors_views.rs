@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Registries {
+    pub extension_log_path: Option<PathBuf>,
     pub scm: HashMap<u64, Value>,
     pub trees: HashMap<String, Value>,
     pub outputs: HashMap<String, (String, String)>,

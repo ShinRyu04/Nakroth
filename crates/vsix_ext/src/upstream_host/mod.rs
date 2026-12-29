@@ -196,7 +196,9 @@ pub(super) fn spawn_localized(cache:&Path,root:&Path,extensions:&[(String,PathBu
     }
     let folder = workspace(root);
     let init = init_data(app, &state, &folder, extensions, locale)?;
-    let files = workspace::Services::new(root, state, extensions)?;
+    let exthost_log = state.join("logs").join("exthost-stderr.log");
+    let extension_log = state.join("logs").join("extension-output.log");
+    let files = workspace::Services::new(root, state, extensions, Some(extension_log))?;
     #[cfg(windows)]
     let socket = PathBuf::from(pipe::random_ipc_handle());
     #[cfg(unix)]
@@ -220,10 +222,13 @@ pub(super) fn spawn_localized(cache:&Path,root:&Path,extensions:&[(String,PathBu
         .env("DO_NOT_TRACK", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(if cfg!(test) {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
+        .stderr({
+            // Keep the extension host's own stderr (SDK errors, crashes) on disk for diagnosis.
+            match std::fs::OpenOptions::new().create(true).append(true).open(&exthost_log) {
+                Ok(file) => Stdio::from(file),
+                Err(_) if cfg!(test) => Stdio::inherit(),
+                Err(_) => Stdio::null(),
+            }
         });
     #[cfg(windows)]
     {
@@ -303,6 +308,7 @@ struct Session {
 
 impl Session {
     fn new(stream: Stream, events: mpsc::SyncSender<Event>, files: workspace::Services) -> Self {
+        let registry = actors_views::Registries { extension_log_path: files.extension_log_path.clone(), ..Default::default() };
         Self {
             stream,
             events,
@@ -322,7 +328,7 @@ impl Session {
             debug: Default::default(),
             terminals: Default::default(),
             workbench: Default::default(),
-            registry: Default::default(),
+            registry,
         }
     }
 
@@ -994,7 +1000,7 @@ exports.activate=ctx=>{
     #[test]
     fn rscode_power_and_github_requests_have_typed_replies() {
         let root = tempfile::tempdir().unwrap();
-        let mut service = workspace::Services::new(root.path(), root.path().into(), &[]).unwrap();
+        let mut service = workspace::Services::new(root.path(), root.path().into(), &[], None).unwrap();
         let mut ask = |actor, method, args: Vec<Arg>| {
             assert!(service.dispatch(3, actor, method, &args).unwrap(), "unhandled {actor}.{method}");
             match service.next_reply() {
