@@ -20,6 +20,7 @@ sha2.workspace = true
 ignore.workspace = true
 globset = "0.4"
 tempfile = "3"
+image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 chat_core.workspace = true

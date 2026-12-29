@@ -15,6 +15,51 @@ pub(super) struct Views {
     participant_prompts: HashMap<u32, bool>,
 }
 
+/// Marks binary data in a panel message. The panel script in `webview_host` packs and unpacks the same shape.
+const PANEL_BUFFER: &str = "$$nakroth_buffer$$";
+const VSCODE_BUFFER: &str = "$$vscode_array_buffer_reference$$";
+
+/// VS Code sends typed arrays as references into separate RPC buffers, see `serializeWebviewMessage`.
+fn embed_buffers(value: &mut Value, buffers: &[&[u8]]) {
+    use base64::Engine;
+    if value[VSCODE_BUFFER] == true {
+        let bytes = value["index"].as_u64().and_then(|i| buffers.get(i as usize)).copied().unwrap_or_default();
+        let view = &value["view"];
+        let start = view["byteOffset"].as_u64().unwrap_or_default() as usize;
+        let length = view["byteLength"].as_u64().map_or(bytes.len(), |n| n as usize);
+        let slice = bytes.get(start..start.saturating_add(length)).unwrap_or_default();
+        let kind = view["type"].as_u64().unwrap_or_default();
+        *value = json!({PANEL_BUFFER: base64::engine::general_purpose::STANDARD.encode(slice), "type": kind});
+        return;
+    }
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| embed_buffers(item, buffers)),
+        Value::Object(map) => map.values_mut().for_each(|item| embed_buffers(item, buffers)),
+        _ => {}
+    }
+}
+
+/// The reverse of `embed_buffers`: returns the buffers as RPC values and leaves references in the message.
+fn extract_buffers(value: &mut Value, buffers: &mut Vec<Value>) {
+    if value[PANEL_BUFFER].is_string() {
+        use base64::Engine;
+        let encoded = value[PANEL_BUFFER].take();
+        let length = encoded.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()).map_or(0, |b| b.len());
+        let mut reference = json!({VSCODE_BUFFER: true, "index": buffers.len()});
+        if let Some(kind) = value["type"].as_u64().filter(|&kind| kind != 0) {
+            reference["view"] = json!({"type": kind, "byteLength": length, "byteOffset": 0});
+        }
+        *value = reference;
+        buffers.push(json!({rpc::VSBUFFER_KEY: encoded}));
+        return;
+    }
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| extract_buffers(item, buffers)),
+        Value::Object(map) => map.values_mut().for_each(|item| extract_buffers(item, buffers)),
+        _ => {}
+    }
+}
+
 fn string(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }
@@ -205,6 +250,21 @@ impl Views {
 }
 
 impl Session {
+    pub(super) fn post_panel_message(&mut self, panel_id: &str, message: &str, buffers: &[Arg]) -> bool {
+        let Ok(mut payload) = serde_json::from_str(message) else { return false };
+        if !self.views.titles.contains_key(panel_id) { return false; }
+        rewrite_message_assets(&mut payload);
+        if !buffers.is_empty() {
+            let buffers: Vec<&[u8]> = buffers.iter().map(|arg| match arg {
+                Arg::Buffer(bytes) => bytes.as_slice(),
+                _ => &[],
+            }).collect();
+            embed_buffers(&mut payload, &buffers);
+        }
+        self.emit(Event::WebviewPostMessage { panel_id: panel_id.into(), payload });
+        true
+    }
+
     pub(super) fn view_request(
         &mut self,
         proxy: &str,
@@ -260,20 +320,6 @@ impl Session {
                     title,
                     html,
                 });
-            }
-            ("MainThreadWebviews", "$postMessage") => {
-                let Ok(mut payload) = serde_json::from_str(&text(1)) else {
-                    return Some(Reply::Json(json!(false)));
-                };
-                if !self.views.titles.contains_key(&text(0)) {
-                    return Some(Reply::Json(json!(false)));
-                }
-                rewrite_message_assets(&mut payload);
-                self.emit(Event::WebviewPostMessage {
-                    panel_id: text(0),
-                    payload,
-                });
-                return Some(Reply::Json(json!(true)));
             }
             ("MainThreadStatusBar", "$setEntry") => self.emit(Event::StatusBar {
                 id: text(0),
@@ -418,14 +464,13 @@ impl Session {
             }
             Some("close_webview") => { self.dispose_view(&id)?; }
             Some("webview_message") if self.views.titles.contains_key(&id) => {
+                let mut payload = msg["payload"].clone();
+                let mut buffers = Vec::new();
+                extract_buffers(&mut payload, &mut buffers);
                 self.request(
                     "ExtHostWebviews",
                     "$onMessage",
-                    vec![
-                        json!(id),
-                        json!(msg["payload"].to_string()),
-                        json!({"$withBuffers":[]}),
-                    ],
+                    vec![json!(id), json!(payload.to_string()), json!({"$withBuffers": buffers})],
                 )?;
             }
             Some("input_box_response" | "quick_pick_response") => {

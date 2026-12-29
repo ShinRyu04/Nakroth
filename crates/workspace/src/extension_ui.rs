@@ -99,6 +99,25 @@ impl ExtensionUi {
 mod conditions;
 use conditions::matches_when;
 
+/// Renders an SVG at 2x scale with corrected channel order (resvg's premultiplied output fix).
+fn rasterize_svg(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let scale = 2.0f32.min(64.0 / size.width().max(1.0)).max(1.0);
+    let width = ((size.width() * scale) as u32).max(1);
+    let height = ((size.height() * scale) as u32).max(1);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let mut buffer = image::RgbaImage::new(width, height);
+    for (target, pixel) in buffer.pixels_mut().into_iter().zip(pixmap.pixels()) {
+        let (r, g, b, a) = (pixel.red(), pixel.green(), pixel.blue(), pixel.alpha());
+        // premultiplied -> straight alpha
+        let un = |c: u8| if a == 0 { 0 } else { u8::try_from((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).unwrap_or(255) };
+        *target = image::Rgba([un(r), un(g), un(b), a]);
+    }
+    Some(buffer)
+}
+
 impl Workspace {
     pub(super) fn webview_theme(&self) -> vsix_ext::webview_host::WebviewTheme {
         let t = &self.theme;
@@ -160,6 +179,8 @@ impl Workspace {
             {
                 continue;
             }
+            // Rasterize the SVG ourselves in the colors the extension drew: gpui's own SVG path
+            // skips the RGBA->BGRA swap and renders red/blue channels swapped.
             if let Ok(svg) = std::fs::read_to_string(path) {
                 let color = if self.theme.bg_panel.r > 0.5 {
                     "#282832"
@@ -170,10 +191,15 @@ impl Workspace {
                     .replace("currentColor", color)
                     .replace("1em\"", "32\"")
                     .into_bytes();
-                self.extension_ui.icons.insert(
-                    path.clone(),
-                    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, bytes)),
-                );
+                if let Some(buffer) = rasterize_svg(&bytes) {
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    if buffer.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                        self.extension_ui.icons.insert(
+                            path.clone(),
+                            Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.into_inner())),
+                        );
+                    }
+                }
             }
         }
     }
@@ -635,7 +661,7 @@ impl Workspace {
     }
 
     pub(super) fn has_active_extension_view(&self) -> bool {
-        self.bottom_extension_active() || !self.extension_ui.pending.is_empty()
+        !self.webview_servers.is_empty() || self.bottom_extension_active() || !self.extension_ui.pending.is_empty()
             || self
                 .extension_ui
                 .selected

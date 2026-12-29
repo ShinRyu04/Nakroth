@@ -7043,8 +7043,9 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     /// Poll visible terminals every 16ms; other animations use 33/65ms, idle uses 125ms.
     /// Unfocused windows retain the lower-frequency background ticker.
     pub fn next_tick_interval_ms(&self) -> u64 {
+        let panel_open = !self.webview_servers.is_empty();
         if !self.window_is_focused {
-            return if self.has_any_running_agent() { 120 } else { 260 };
+            return if self.has_any_running_agent() || panel_open { 120 } else { 260 };
         }
         let preview_visible = !self.settings_open && match self.standalone_page {
             StandalonePage::Extensions => self.standalone_ext_detail.as_ref().is_some_and(|d|d.animated_frames.iter().any(|(_,frames)|frames.len()>1)),
@@ -7060,7 +7061,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                     .is_some_and(|id| self.fleet_task_ptys.contains_key(id)));
         if has_pty {
             16
-        } else if has_scene || self.has_any_running_agent() {
+        } else if has_scene || self.has_any_running_agent() || panel_open {
             33
         } else if self.custom_bg_frames.len() > 1
             || (self.docks.right_visible

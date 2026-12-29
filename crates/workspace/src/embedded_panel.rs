@@ -379,6 +379,7 @@ mod tests {
         assert!(!p.poll_state(true));
     }
 
+
     #[test]
     fn installed_panel_renders_controls_in_webview2() {
         let Some(folder) = std::env::var_os("NAKROTH_TEST_WEBVIEW_EXTENSION") else { return };

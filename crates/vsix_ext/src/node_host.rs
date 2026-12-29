@@ -4909,7 +4909,7 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('tes
     await v.window.showInformationMessage(v.version);
     const pick = await v.window.showQuickPick(['first','second']);
     const panel = v.window.createWebviewPanel('sample',pick,1,{enableScripts:true});
-    panel.webview.onDidReceiveMessage(m => panel.webview.postMessage({answer:m.value+1}));
+    panel.webview.onDidReceiveMessage(m => panel.webview.postMessage({answer:m.value+1, got:m.bytes.constructor.name+':'+[...m.bytes], parts:[new Uint16Array([7,258]).subarray(1), new Uint8Array([1,2]).buffer]}));
     panel.webview.html = '<html>test</html>';
 }));"#).unwrap();
         let host = NodeExtensionHost::spawn(&root.join("cache"),&root,&[("test.demo".into(),ext,main)]).unwrap();
@@ -4922,8 +4922,10 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('tes
                     assert_eq!(items[1].label,"second"); host.respond_quick_pick(&request_id,Some(1));
                 }
                 NodeHostEvent::WebviewOpen {owner,title,..} => {assert_eq!(owner,"test.demo");assert_eq!(title,"second");opened=true;}
-                NodeHostEvent::WebviewHtml {panel_id,..} => host.post_webview_message(&panel_id,json!({"value":41})),
-                NodeHostEvent::WebviewPostMessage {payload,..} => {assert!(opened);assert_eq!(payload["answer"],42);drop(host);let _=std::fs::remove_dir_all(root);return;}
+                NodeHostEvent::WebviewHtml {panel_id,..} => host.post_webview_message(&panel_id,json!({"value":41,"bytes":{"$$nakroth_buffer$$":"AP8=","type":2}})),
+                NodeHostEvent::WebviewPostMessage {payload,..} => {assert!(opened);assert_eq!(payload["answer"],42);
+                    assert_eq!(payload["got"],"Uint8Array:0,255");
+                    assert_eq!(payload["parts"],json!([{"$$nakroth_buffer$$":"AgE=","type":5},{"$$nakroth_buffer$$":"AQI=","type":0}]));drop(host);let _=std::fs::remove_dir_all(root);return;}
                 NodeHostEvent::Log {message,..} => eprintln!("{}",message.chars().take(140).collect::<String>()),
                 _=>{}
             }

@@ -115,6 +115,47 @@ fn init_data(
     )
 }
 
+/// Minimum Bun version the upstream extension host bundle requires (`--conditions=module-sync`).
+const MIN_BUN: (u32, u32, u32) = (1, 4, 5);
+
+fn bun_at_least_minimum(bun: &Path) -> bool {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(bun);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let Ok(out) = cmd.output() else { return false };
+    if !out.status.success() { return false; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let start = text.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+    let digits: String = text[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let mut parts = digits.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch) >= MIN_BUN
+}
+
+/// Resolves the JS runtime for the extension host: explicit `NAKROTH_BUN` override, then a supported
+/// Bun next to the executable or in the user's `.bun/bin`, else `node` on PATH. No console window is spawned.
+fn pick_extension_runtime(exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("NAKROTH_BUN").filter(|p| Path::new(p).is_absolute()) {
+        return Some(PathBuf::from(path));
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join(format!("bun{}", std::env::consts::EXE_SUFFIX)));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        candidates.push(PathBuf::from(home).join(".bun").join("bin").join(format!("bun{}", std::env::consts::EXE_SUFFIX)));
+    }
+    candidates.into_iter().find(|bun| bun.is_file() && bun_at_least_minimum(bun))
+}
+
 fn runtime_entry() -> Result<PathBuf> {
     let rel = "third-party/rscode/vscode-host/bootstrap-exthost.js";
     let executable = std::env::current_exe()?;
@@ -161,15 +202,15 @@ pub(super) fn spawn_localized(cache:&Path,root:&Path,extensions:&[(String,PathBu
     #[cfg(unix)]
     let socket = std::env::temp_dir().join(format!("nk-{}.sock", uuid::Uuid::new_v4()));
     let mut listener = Listener::bind(&socket)?;
-    let runtime = std::env::var_os("NAKROTH_BUN").filter(|path| Path::new(path).is_absolute());
-    let mut cmd = Command::new(
-        runtime
-            .as_deref()
-            .unwrap_or_else(|| std::ffi::OsStr::new("node")),
-    );
-    if runtime.is_some() {
-        cmd.args(["--conditions=module-sync", "--no-env-file", "--no-install"]);
-    }
+    let runtime = pick_extension_runtime(Some(app));
+    let mut cmd = match runtime {
+        Some(bun) => {
+            let mut c = Command::new(bun);
+            c.args(["--conditions=module-sync", "--no-env-file", "--no-install"]);
+            c
+        }
+        None => Command::new("node"),
+    };
     cmd.arg(&entry)
         .arg("--skipWorkspaceStorageLock")
         .current_dir(root)

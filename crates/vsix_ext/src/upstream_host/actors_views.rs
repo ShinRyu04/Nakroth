@@ -29,6 +29,10 @@ impl Session {
         let text = |i: usize| get(i).as_str().unwrap_or_default().to_owned();
         let mut reply = Reply::Empty;
         match (proxy, method) {
+            ("MainThreadWebviews", "$postMessage") => {
+                let sent = self.post_panel_message(&text(0), &text(1), args.get(2..).unwrap_or_default());
+                reply = Reply::Json(json!(sent));
+            }
             ("MainThreadSCM", "$registerSourceControl" | "$registerSCMProvider") => {
                 if let Some(handle) = get(0).as_u64() {
                     self.registry.scm.insert(handle, json!({"id":get(2),"label":get(3),"root":get(4)}));

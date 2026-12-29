@@ -61,17 +61,40 @@ body.vscode-dark, body.vscode-light {{ font-family: var(--vscode-font-family); f
     const raw = sessionStorage.getItem(STATE_KEY);
     if (raw) _state = JSON.parse(raw);
   }} catch (_) {{}}
+  // JSON cannot carry typed arrays, so binary parts cross the bridge as base64. Indexes match VS Code's view types.
+  const BUFFER = '$$nakroth_buffer$$';
+  const VIEWS = [ArrayBuffer, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+    Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array];
+  const pack = (_, value) => {{
+    if (!value || typeof value !== 'object') return value;
+    const type = VIEWS.findIndex(view => value instanceof view);
+    if (type < 0) return value;
+    const bytes = type ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
+    let raw = '';
+    for (let i = 0; i < bytes.length; i += 32768) raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    return {{[BUFFER]: btoa(raw), type}};
+  }};
+  const unpack = value => {{
+    if (!value || typeof value !== 'object') return value;
+    if (typeof value[BUFFER] === 'string') {{
+      const buffer = Uint8Array.from(atob(value[BUFFER]), ch => ch.charCodeAt(0)).buffer;
+      return value.type ? new VIEWS[value.type](buffer) : buffer;
+    }}
+    for (const key of Object.keys(value)) value[key] = unpack(value[key]);
+    return value;
+  }};
   let acquired = false;
   window.acquireVsCodeApi = function() {{
     if (acquired) throw Error('An instance of the VS Code API has already been acquired');
     acquired = true;
     return Object.freeze({{
       postMessage: function(msg) {{
-        if (window.chrome?.webview) {{ window.chrome.webview.postMessage({{kind:'message', data:msg}}); return; }}
+        const body = JSON.stringify(msg, pack) ?? 'null';
+        if (window.chrome?.webview) {{ window.chrome.webview.postMessage({{kind:'message', data:JSON.parse(body)}}); return; }}
         fetch('./__nakroth_msg', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify(msg)
+          body
         }}).catch(() => {{}});
       }},
       getState: function() {{ return _state; }},
@@ -129,7 +152,7 @@ body.vscode-dark, body.vscode-light {{ font-family: var(--vscode-font-family); f
   function receive(batch) {{
     if (batch.reload) {{ window.location.reload(); return false; }}
     if (batch.theme) {{ activeTheme = batch.theme; applyTheme(); }}
-    for (const data of batch.messages) {{
+    for (const data of batch.messages.map(unpack)) {{
       if (listening || window.onmessage) deliver(data);
       else if (pending.length < 512) pending.push(data);
     }}
