@@ -91,8 +91,12 @@ fn init_data(
         }
         pkg["isBuiltin"] = json!(crate::is_builtin(dir));
         pkg["targetPlatform"] = json!("undefined");
+        // Keep each extension's declared proposals: the host only grants the APIs listed
+        // here (ms-python.python needs terminalDataWriteEvent, etc.).
         if let Some(obj) = pkg.as_object_mut() {
-            obj.remove("enabledApiProposals");
+            if !obj.contains_key("enabledApiProposals") {
+                obj.insert("enabledApiProposals".into(), json!([]));
+            }
         }
         events[&lower] = json!(crate::activation_events::read_activation_events(id, &pkg));
         identifiers.push(identifier);
