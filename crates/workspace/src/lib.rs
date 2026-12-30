@@ -3218,10 +3218,7 @@ impl NakrothRootWindow {
             self.request_inline_ai();
             return;
         }
-        if command_id == "git-graph.view" {
-            if self.installed_ext_infos.iter().any(|ext| ext.id.eq_ignore_ascii_case("mhutchie.git-graph")) {
-                return;
-            }
+        if command_id == "git-graph.view" && !self.installed_ext_infos.iter().any(|ext| ext.id.eq_ignore_ascii_case("mhutchie.git-graph")) {
             self.open_visual_git_graph_tab();
             return;
         }
