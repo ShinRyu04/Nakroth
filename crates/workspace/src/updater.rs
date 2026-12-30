@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/ShinRyu04/Nakroth/releases/latest/download/latest.json";
 
-pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.11
+pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.15
 > [!IMPORTANT]
-> Release details: agent queue and `/compact` continuity, edit activity, Update Center, and terminal input fixes. Runtime validation of the latest changes remains open.
+> Release details: RSCode-parity Source Control, real extension logos on tabs, Git Graph extension restored, and extension host hardening.
 
 ::: Update Center | Prompt queue per project and thread | BYOK and Fleet file tools | Terminal input
 - The updater keeps the same `latest.json` platform keys and SHA-256 package verification used by earlier versions.
@@ -62,6 +62,20 @@ pub struct AvailableUpdate {
 pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogEntry> {
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
+        (
+            "v1.1.15",
+            "2026-12-30",
+            "RSCode-parity Source Control, real extension logos on tabs, and extension host hardening.",
+            vec![
+                "Rebuilt Source Control in RSCode/VS Code style: Changes accordion, per-repo header with branch pill and stage-all/pull/push/refresh actions, one full-width commit input and primary button per repo, staged/working change trees with file icons, and an inline Graph section with commit lanes.",
+                "Fixed multi-repo Git targeting so stage, commit, pull, push, stash, discard and diff review all operate on the selected repository instead of always the project root, with per-repo commit drafts and focused-repo keyboard routing.",
+                "Restored the mhutchie.git-graph extension webview by forwarding git-graph.view to the extension host (falling back to the built-in graph only when it is not installed).",
+                "Show each extension's real icon/logo on webview and extension detail editor tabs instead of a generic box icon.",
+                "Fixed two-way binary webview data delivery, real rail icon colors via resvg, 33 ms panel polling, sticky .vsix install, and persisted exthost stderr/extension Output logs.",
+                "Preserved declared enabledApiProposals in extension manifests (fixes ms-python.python terminalDataWriteEvent), added Installation/Marketplace/Resources detail cards, category badges on Marketplace list, and VS Code Marketplace/Open VSX paging with icon caching.",
+                "Improved editor wrapped-row caret, selection syntax colors, Unicode input, terminal and extension support; preserved performance panels, minimap and docking UI work.",
+            ],
+        ),
         (
             "v1.1.15",
             "2026-12-24",
