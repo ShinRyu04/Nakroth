@@ -58,6 +58,7 @@ impl Render for Tip {
 struct Docked {
     id: String,
     title: String,
+    owner: String,
     url: String,
     preview: String,
 }
@@ -446,6 +447,7 @@ impl Workspace {
                         panel_id,
                         title,
                         view_type,
+                        owner,
                         url,
                         html_preview,
                         ..
@@ -454,6 +456,7 @@ impl Workspace {
                         Docked {
                             id: panel_id.clone(),
                             title: title.clone(),
+                            owner: owner.clone(),
                             url: url.clone(),
                             preview: html_preview.clone(),
                         },
@@ -501,6 +504,7 @@ impl Workspace {
             Docked {
                 id: id.into(),
                 title: title.into(),
+                owner: String::new(),
                 url: url.into(),
                 preview: preview.into(),
             },
@@ -576,6 +580,7 @@ impl Workspace {
                 panel_id: p.id.clone(),
                 view_type: kind.into(),
                 title: p.title,
+                owner: p.owner.clone(),
                 url: p.url,
                 html_preview: p.preview,
                 edge_launched: false,

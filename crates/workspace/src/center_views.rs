@@ -41,17 +41,44 @@ pub fn render_editor_center(ws: &NakrothRootWindow, cx: &mut Context<NakrothRoot
         };
 
         let tab_icon_el = if matches!(tab.kind, OpenDocumentKind::ExtensionDetail { .. }) {
-            svg()
-                .path("fluxicon/extensions.svg")
-                .size(px(14.0))
-                .text_color(t.text_secondary)
-                .into_any_element()
+            let logo = match &tab.kind {
+                OpenDocumentKind::ExtensionDetail { item, .. } => item.local_icon_path.as_ref(),
+                _ => None,
+            };
+            if let Some(icon_p) = logo {
+                img(icon_p.clone())
+                    .size(px(15.0))
+                    .rounded(px(3.0))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                svg()
+                    .path("fluxicon/extensions.svg")
+                    .size(px(14.0))
+                    .text_color(t.text_secondary)
+                    .into_any_element()
+            }
         } else if matches!(tab.kind, OpenDocumentKind::ExtensionWebview { .. }) {
-            svg()
-                .path("fluxicon/extensions.svg")
-                .size(px(14.0))
-                .text_color(palette.primary)
-                .into_any_element()
+            let owner = match &tab.kind {
+                OpenDocumentKind::ExtensionWebview { owner, .. } => owner.as_str(),
+                _ => "",
+            };
+            let logo = ws.installed_ext_infos.iter()
+                .find(|ext| !owner.is_empty() && ext.id.eq_ignore_ascii_case(owner))
+                .and_then(|ext| ext.icon_path.as_ref());
+            if let Some(icon_p) = logo {
+                img(icon_p.clone())
+                    .size(px(15.0))
+                    .rounded(px(3.0))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                svg()
+                    .path("fluxicon/extensions.svg")
+                    .size(px(14.0))
+                    .text_color(palette.primary)
+                    .into_any_element()
+            }
         } else if matches!(tab.kind, OpenDocumentKind::UpdateCenter) {
             svg()
                 .path("fluxicon/extensions.svg")

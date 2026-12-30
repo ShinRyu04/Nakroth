@@ -501,6 +501,7 @@ pub enum OpenDocumentKind {
         panel_id: String,
         view_type: String,
         title: String,
+        owner: String,
         url: String,
         html_preview: String,
         edge_launched: bool,
@@ -3392,12 +3393,14 @@ impl NakrothRootWindow {
                 title: t_mut,
                 url: u_mut,
                 html_preview,
+                owner: o_mut,
                 ..
             } = &mut self.open_tabs[pos].kind
             {
                 *t_mut = title.to_string();
                 *u_mut = url;
                 *html_preview = preview;
+                if !owner.is_empty() { *o_mut = owner.to_string(); }
             }
             if reveal { self.active_tab_idx = Some(pos); }
         } else {
@@ -3410,6 +3413,7 @@ impl NakrothRootWindow {
                     panel_id: panel_id.to_string(),
                     view_type: view_type.to_owned(),
                     title: title.to_string(),
+                    owner: owner.to_string(),
                     url,
                     html_preview: preview,
                     edge_launched: false,
