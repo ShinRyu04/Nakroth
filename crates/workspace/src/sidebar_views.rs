@@ -1282,18 +1282,14 @@ fn render_search_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow
         )
 }
 
-/// Native Source Control Panel:
-/// Header (Source control | branch | PR | + | x), Commit box (Ctrl+Enter), [✨] [✓ Commit] [↑] [↓],
-/// Branches & Stash strip, Changes list (D/M/U left badges + stage '+'), and INLINE Visual Git History Graph!
 fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
     use std::path::Path;
     let t = &ws.theme;
     let palette = ws.project_palette();
-    let focused = ws.input_target == InputTarget::GitCommitMsg;
 
     let mut col = v_flex().flex_1().w_full().min_h_0().overflow_hidden();
 
-    // 1. Exact Image 3 Header Bar
+    let total_changes: usize = ws.git_repos.iter().map(|r| r.changes.len()).sum();
     col = col.child(
         h_flex()
             .h(px(34.0))
@@ -1304,1031 +1300,449 @@ fn render_git_body(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) 
             .border_b_1()
             .border_color(t.border_hairline)
             .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.text_primary)
-                    .child(i18n::tr("Source control")),
+                h_flex().gap(px(8.0)).items_center().child(
+                    div().text_size(px(12.5)).text_color(t.text_primary).child(i18n::tr("Source control")),
+                ).child(if total_changes > 0 {
+                    div().px(px(5.0)).rounded(px(8.0)).bg(t.bg_elevated)
+                        .text_size(px(10.0)).text_color(t.text_secondary)
+                        .child(total_changes.to_string())
+                } else { div() }),
             )
             .child(
-                h_flex()
-                    .gap(px(6.0))
-                    .items_center()
+                h_flex().gap(px(4.0)).items_center()
                     .child(
-                        div()
-                            .px(px(4.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_elevated))
-                            .text_size(px(10.5))
-                            .text_color(t.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.open_visual_git_graph_tab();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Graph"),
+                        h_flex().size(px(22.0)).justify_center().items_center().rounded(px(4.0))
+                            .cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                                this.refresh_git_state();
+                                cx.notify();
+                            }))
+                            .child(svg().path("fluxicon/refresh-cw.svg").size(px(13.0)).text_color(t.text_secondary)),
                     )
                     .child(
-                        h_flex()
-                            .size(px(20.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_elevated))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.run_terminal_command_async("git add -A -- .".to_string(), cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(svg().path("fluxicon/plus.svg").size(px(12.0)).text_color(t.text_secondary)),
-                    )
-                    .child(
-                        h_flex()
-                            .size(px(20.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_elevated))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.docks.left_visible = false;
-                                    this.persist_docks();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(svg().path("fluxicon/x.svg").size(px(12.0)).text_color(t.text_muted)),
+                        div().px(px(5.0)).h(px(20.0)).rounded(px(4.0)).cursor_pointer()
+                            .hover(|s| s.bg(t.bg_elevated)).flex().items_center()
+                            .text_size(px(10.5)).text_color(t.text_secondary)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                                this.git_scm_menu_open = !this.git_scm_menu_open;
+                                cx.notify();
+                            }))
+                            .child("⋯"),
                     ),
             ),
     );
 
-    // 1b. VS Code-style multi-repo view: every discovered repo renders its own grouped section
-    // (header with branch + change count, then its commit box and change list). The project repo
-    // comes first, nested repositories follow.
-    for (repo_index, repo) in ws.git_repos.iter().enumerate() {
-        let is_project = repo.root == Path::new(&ws.project_path);
-        let repo_label = repo.root.file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| repo.root.to_string_lossy().to_string());
-        let repo_label_hint = format!("Message ({repo_label})");
-        let repo_path = repo.root.clone();
-        let staged_n = repo.changes.iter().filter(|e| e.staged.is_some()).count();
-        col = col.child(
-            h_flex()
-                .w_full()
-                .px(px(10.0))
-                .pt(if repo_index == 0 { px(4.0) } else { px(8.0) })
-                .pb(px(2.0))
-                .gap(px(6.0))
-                .items_center()
-                .border_b_1()
-                .border_color(t.border_hairline)
-                .child(svg().path("fluxicon/git-branch.svg").size(px(11.0)).text_color(t.text_muted))
-                .child(div().text_size(px(11.5)).text_color(t.text_primary).child(repo_label.clone()))
-                .child(div().text_size(px(10.0)).text_color(t.text_secondary).child(repo.branch.clone()))
-                .child(if is_project {
-                    div().text_size(px(9.0)).px(px(4.0)).rounded(px(3.0)).bg(palette.subtle_bg)
-                        .text_color(palette.primary).child("PROJECT")
-                } else {
-                    div()
-                })
-                .child(div().flex_1())
-                .child(if repo.changes.is_empty() {
-                    div().text_size(px(10.0)).text_color(t.text_muted).child("0")
-                } else {
-                    div().px(px(5.0)).rounded(px(8.0)).bg(t.accent_secondary).text_size(px(10.0))
-                        .text_color(t.bg_void).child(repo.changes.len().to_string())
-                }),
-        );
-
-        // Commit message box + Commit button scoped to THIS repository (VS Code shows one per repo).
-        let is_project_local = is_project;
-        let repo_commit_focused = is_project && ws.input_target == InputTarget::GitCommitMsg;
-        let repo_draft = if is_project {
-            ws.git_commit_draft.clone()
-        } else {
-            ws.git_repo_commit_drafts.get(&repo.root.to_string_lossy().into_owned()).cloned().unwrap_or_default()
+    if ws.git_scm_menu_open {
+        let menu_item = |label: &'static str, action: &'static str, cx: &mut Context<NakrothRootWindow>| {
+            div().h(px(26.0)).px(px(12.0)).flex().items_center().cursor_pointer()
+                .hover(|s| s.bg(t.bg_elevated)).text_size(px(11.5)).text_color(t.text_primary)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                    this.git_scm_menu_open = false;
+                    match action {
+                        "graph" => this.open_git_graph(),
+                        "stash" => this.git_stash_action(false),
+                        "pop" => this.git_stash_action(true),
+                        "pr" => this.run_terminal_command_async("gh pr create --web".to_string(), cx),
+                        _ => {}
+                    }
+                    cx.notify();
+                }))
+                .child(label)
         };
-        let repo_busy = ws.committing_repo.as_deref() == Some(repo.root.as_path());
-        let repo_draft_empty = repo_draft.trim().is_empty();
-        let repo_path_commit = repo_path.clone();
-        let repo_path_stage = repo_path.clone();
-        let _ = &repo_path;
-        let repo_path_local = repo_path.clone();
         col = col.child(
-            v_flex()
-                .w_full()
-                .px(px(10.0))
-                .py(px(6.0))
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .w_full()
-                        .min_h(px(38.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(t.bg_editor)
-                        .border_1()
-                        .border_color(if repo_commit_focused { palette.primary } else { t.border_subtle })
-                        .cursor_text()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _win, cx| {
-                                if is_project_local {
-                                    this.input_target = InputTarget::GitCommitMsg;
-                                } else {
-                                    this.input_target = InputTarget::None;
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .text_size(px(11.5))
-                        .text_color(if repo_draft_empty { t.text_muted } else { t.text_primary })
-                        .child(if repo_draft_empty {
-                            repo_label_hint
-                        } else {
-                            repo_draft.clone()
-                        }),
-                )
-                .child(
-                    h_flex().gap(px(5.0))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .h(px(26.0))
-                                .justify_center()
-                                .items_center()
-                                .rounded(px(5.0))
-                                .bg(if repo_draft_empty { t.bg_elevated } else { t.accent_button })
-                                .border_1()
-                                .border_color(if repo_draft_empty { t.border_subtle } else { palette.primary })
-                                .text_size(px(11.5))
-                                .text_color(if repo_draft_empty { t.text_secondary } else { t.text_on_accent })
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(palette.primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        this.git_commit_in_repo_async(repo_path_commit.clone(), cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(i18n::tr(if repo_busy { "Committing…" } else if staged_n > 0 { "✓ Commit" } else { "✓ Commit All" })),
-                        )
-                        .child(
-                            h_flex()
-                                .h(px(26.0))
-                                .px(px(9.0))
-                                .justify_center()
-                                .items_center()
-                                .rounded(px(5.0))
-                                .bg(t.bg_elevated)
-                                .border_1()
-                                .border_color(t.border_hairline)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(palette.primary))
-                                .text_size(px(11.5))
-                                .text_color(t.text_secondary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        this.git_stage_all_in(&repo_path_stage);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("+"),
-                        ),
-                ),
+            v_flex().w_full().py(px(4.0)).border_b_1().border_color(t.border_hairline)
+                .child(menu_item("Open Git Graph", "graph", cx))
+                .child(menu_item("Stash", "stash", cx))
+                .child(menu_item("Pop Stash", "pop", cx))
+                .child(menu_item("New Pull Request", "pr", cx)),
         );
-
-        // Change list for THIS repository (VS Code groups each repo's changes under its header).
-        if !repo.changes.is_empty() {
-            let mut repo_changes = v_flex().w_full().px(px(10.0)).pb(px(6.0)).gap(px(1.0));
-            for entry in &repo.changes {
-                let rel_stage = entry.path.clone();
-                let rel_unstage = entry.path.clone();
-                let rel_click = entry.path.clone();
-                let staged_click = entry.staged.is_some();
-                let entry_staged_local = entry.staged;
-                let repo_changes_root = repo.root.clone();
-                let repo_unstage_root = repo.root.clone();
-                let repo_stage_root = repo.root.clone();
-                let (st_ch, st_col) = match entry.staged.or(entry.working) {
-                    Some(git_ui::GitFileStatus::Conflicted) => ("!", t.accent_danger),
-                    Some(git_ui::GitFileStatus::Renamed) => ("R", t.accent_secondary),
-                    Some(git_ui::GitFileStatus::Deleted) => ("D", t.accent_danger),
-                    Some(git_ui::GitFileStatus::Added) => ("A", t.accent_emerald),
-                    Some(git_ui::GitFileStatus::Untracked) => ("U", t.text_muted),
-                    _ => ("M", t.accent_secondary),
-                };
-                repo_changes = repo_changes.child(
-                    h_flex()
-                        .h(px(23.0))
-                        .gap(px(6.0))
-                        .items_center()
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(t.bg_elevated))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(t.text_primary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        this.open_git_diff_review_in(&repo_changes_root, &rel_click, staged_click);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(entry.path.clone()),
-                        )
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .rounded(px(3.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.bg_popover))
-                                .text_size(px(12.0))
-                                .text_color(t.text_secondary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        if entry_staged_local.is_some() {
-                                            this.git_unstage_file_in(&repo_unstage_root, &rel_unstage);
-                                        } else {
-                                            this.git_stage_file_in(&repo_stage_root, &rel_stage);
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(if entry.staged.is_some() { "−" } else { "+" }),
-                        )
-                        .child(div().w(px(12.0)).text_size(px(11.0)).text_color(st_col).child(st_ch)),
-                );
-            }
-            col = col.child(repo_changes);
-        }
     }
 
-    // 2. Commit Message + [✨] [✓ Commit] [↑] [↓] + [⇄ Review changes] for the ACTIVE repository
-    col = col.child(
-        v_flex()
-            .p(px(10.0))
-            .gap(px(7.0))
-            .border_b_1()
-            .border_color(t.border_hairline)
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(44.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(t.bg_editor)
-                    .border_1()
-                    .border_color(if focused { palette.primary } else { t.border_subtle })
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _win, cx| {
-                            this.input_target = InputTarget::GitCommitMsg;
-                            cx.notify();
-                        }),
-                    )
-                    .text_size(px(12.0))
-                    .text_color(if ws.git_commit_draft.is_empty() {
-                        t.text_muted
-                    } else {
-                        t.text_primary
-                    })
-                    .child(if ws.git_commit_draft.is_empty() {
-                        if focused {
-                            "│ Message (Ctrl+Enter to commit)".to_string()
-                        } else {
-                            "Message (Ctrl+Enter to commit)".to_string()
-                        }
-                    } else if focused {
-                        format!("{}│", ws.git_commit_draft)
-                    } else {
-                        ws.git_commit_draft.clone()
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap(px(5.0))
-                    .child(
-                        h_flex()
-                            .size(px(28.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(t.accent_secondary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_commit_draft = git_ui::suggest_commit_message_from_repo(
-                                        std::path::Path::new(&this.project_path),
-                                        &this.git_changes,
-                                    );
-                                    this.input_target = InputTarget::GitCommitMsg;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .path("fluxicon/sparkles.svg")
-                                    .size(px(14.0))
-                                    .text_color(t.accent_secondary),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .h(px(28.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .bg(if ws.git_commit_draft.trim().is_empty() {
-                                t.bg_elevated
-                            } else {
-                                t.accent_button
-                            })
-                            .border_1()
-                            .border_color(if ws.git_commit_draft.trim().is_empty() {
-                                t.border_subtle
-                            } else {
-                                palette.primary
-                            })
-                            .text_size(px(12.0))
-                            .text_color(if ws.git_commit_draft.trim().is_empty() {
-                                t.text_secondary
-                            } else {
-                                t.text_on_accent
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(palette.primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _win, cx| {
-                                        this.git_commit_async(cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(i18n::tr(if ws.committing { "Committing…" } else if ws.git_changes.iter().any(|item| item.staged.is_some()) { "✓ Commit" } else { "✓ Commit All" })),
-                        ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(5.0))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .h(px(26.0))
-                            .gap(px(5.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(5.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_hairline)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(palette.primary).text_color(t.text_primary))
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_pull_or_push_async("pull", cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(i18n::tr("↓ Pull")),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .h(px(26.0))
-                            .gap(px(5.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(5.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_hairline)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(palette.primary).text_color(t.text_primary))
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_pull_or_push_async("push", cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(i18n::tr("↑ Push")),
-                    )
-                    .child(
-                        h_flex()
-                            .h(px(26.0))
-                            .px(px(9.0))
-                            .justify_center()
-                            .items_center()
-                            .rounded(px(5.0))
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border_hairline)
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(palette.primary).text_color(t.text_primary))
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    if let Some((path, staged)) = this.git_changes.iter()
-                                        .find_map(|change| change.working.as_ref().map(|_| (change.path.clone(), false))
-                                            .or_else(|| change.staged.as_ref().map(|_| (change.path.clone(), true))))
-                                    {
-                                        this.open_git_diff_review(&path, staged);
-                                    } else {
-                                        this.open_visual_git_graph_tab();
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(i18n::tr("⇄ Diff")),
-                    ),
-            )
-            .child(div().cursor_pointer().text_size(px(11.0)).text_color(palette.primary)
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
-                    this.run_terminal_command_async("gh pr create --web".to_string(), cx);
-                    cx.notify();
-                })).child("New pull request"))
-            .child({
-                let mut row = h_flex().w_full().gap(px(4.0)).items_center();
-                for br in std::iter::once(&ws.git_branch)
-                    .chain(ws.git_branches.iter().filter(|br| *br != &ws.git_branch))
-                    .filter(|br| !br.is_empty())
-                    .take(3)
-                {
-                    let is_cur = br == &ws.git_branch;
-                    let br_click = br.clone();
-                    row = row.child(
-                        div()
-                            .h(px(22.0))
-                            .px(px(7.0))
-                            .rounded(px(4.0))
-                            .bg(if is_cur { palette.subtle_bg } else { t.bg_editor })
-                            .border_1()
-                            .border_color(if is_cur { palette.primary } else { t.border_hairline })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.0))
-                            .text_color(if is_cur { palette.primary } else { t.text_muted })
-                            .hover(|s| s.border_color(palette.primary).text_color(t.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    if this.git_branch != br_click {
-                                        this.git_checkout_branch_action(&br_click);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(br.clone()),
-                    );
-                }
-                row.child(div().flex_1())
-                    .child(
-                        div()
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(4.0))
-                            .bg(t.bg_editor)
-                            .border_1()
-                            .border_color(t.border_hairline)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.0))
-                            .text_color(t.text_secondary)
-                            .hover(|s| s.border_color(t.accent_secondary).text_color(t.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_stash_action(false);
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Stash"),
-                    )
-                    .child(
-                        div()
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(4.0))
-                            .bg(t.bg_editor)
-                            .border_1()
-                            .border_color(t.border_hairline)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.0))
-                            .text_color(t.text_secondary)
-                            .hover(|s| s.border_color(t.accent_emerald).text_color(t.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_stash_action(true);
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Pop"),
-                    )
-            }),
-    );
-
-    // 3. VS Code-grade Staged Changes + Working Changes + History inside ONE real scrollable body!
-    let mut scroll_body = v_flex()
-        .id("source-control-scroll")
+    let mut scroll = v_flex()
         .flex_1()
         .w_full()
         .min_h_0()
-        .overflow_y_scroll();
+        .py(px(4.0));
 
-    let staged_entries: Vec<&git_ui::GitStatusEntry> =
-        ws.git_changes.iter().filter(|e| e.staged.is_some()).collect();
-    let unstaged_entries: Vec<&git_ui::GitStatusEntry> =
-        ws.git_changes.iter().filter(|e| e.working.is_some() || e.staged.is_none()).collect();
+    let changes_open = !ws.git_collapsed_repos.contains("__changes__");
+    scroll = scroll.child(
+        h_flex().h(px(24.0)).px(px(10.0)).gap(px(6.0)).items_center().cursor_pointer()
+            .hover(|s| s.bg(t.bg_elevated))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                let key = "__changes__".to_string();
+                if !this.git_collapsed_repos.insert(key.clone()) {
+                    this.git_collapsed_repos.remove(&key);
+                }
+                cx.notify();
+            }))
+            .child(div().text_size(px(10.0)).text_color(t.text_muted)
+                .child(if changes_open { "▾" } else { "▸" }))
+            .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(t.text_primary).child(i18n::tr("Changes"))),
+    );
 
-    if !staged_entries.is_empty() {
-        let mut staged_box = v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(10.0))
-            .py(px(5.0))
-            .gap(px(2.0))
-            .border_b_1()
-            .border_color(t.border_hairline)
-            .child(
-                h_flex()
-                    .h(px(22.0))
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap(px(5.0))
-                            .items_center()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_staged_open = !this.git_staged_open;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(t.text_muted)
-                                    .child(if ws.git_staged_open { "▾" } else { "▸" }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_secondary)
-                                    .child(i18n::tr("STAGED CHANGES")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .rounded(px(8.0))
-                                    .bg(t.bg_elevated)
-                                    .text_size(px(10.0))
-                                    .text_color(t.accent_emerald)
-                                    .child(format!("{}", staged_entries.len())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_elevated))
-                            .text_size(px(12.0))
-                            .text_color(t.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev, _win, cx| {
-                                    this.git_unstage_all();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("−"),
-                    ),
+    if changes_open {
+        if ws.git_repos.is_empty() {
+            scroll = scroll.child(
+                v_flex().px(px(16.0)).py(px(24.0)).gap(px(6.0)).items_center()
+                    .child(svg().path("fluxicon/git.svg").size(px(24.0)).text_color(t.text_muted))
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted)
+                        .child("No source control providers")),
             );
-        if ws.git_staged_open {
-            for row in scm_tree_rows(&staged_entries, "staged", &ws.git_collapsed_folders) {
-                let Some(entry) = row.entry else {
-                    let key = format!("staged:{}", row.path);
-                    let open = !ws.git_collapsed_folders.contains(&key);
-                    staged_box = staged_box.child(
-                        h_flex().h(px(24.0)).pl(px(4.0 + 12.0 * row.depth as f32))
-                            .gap(px(5.0)).items_center().cursor_pointer()
-                            .hover(|s| s.bg(t.bg_elevated))
+        }
+        for (index, repo) in ws.git_repos.iter().enumerate() {
+            let is_project = repo.root == Path::new(&ws.project_path);
+            let repo_key = repo.root.to_string_lossy().into_owned();
+            let repo_key_toggle = repo_key.clone();
+            let collapsed = ws.git_collapsed_repos.contains(&repo_key);
+            let focused = ws.git_focused_repo == index;
+            let repo_label = repo.root.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| repo.root.to_string_lossy().into_owned());
+            let staged_n = repo.changes.iter().filter(|e| e.staged.is_some()).count();
+            let draft = if is_project {
+                ws.git_commit_draft.clone()
+            } else {
+                ws.git_repo_commit_drafts.get(&repo_key).cloned().unwrap_or_default()
+            };
+            let repo_busy = ws.committing_repo.as_deref() == Some(repo.root.as_path());
+            let repo_root_actions = repo.root.clone();
+            let repo_root_pull = repo.root.clone();
+            let repo_root_push = repo.root.clone();
+            let repo_root_commit = repo.root.clone();
+            let repo_root_focus = repo.root.clone();
+
+            scroll = scroll.child(
+                h_flex().h(px(24.0)).px(px(6.0)).pr(px(8.0)).gap(px(5.0)).items_center()
+                    .rounded(px(4.0)).mx(px(4.0))
+                    .bg(if focused && !collapsed { palette.subtle_bg } else { Rgba { a: 0.0, ..t.bg_panel } })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_elevated))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                        this.git_focused_repo = index;
+                        this.switch_git_repo(index);
+                        if !this.git_collapsed_repos.remove(&repo_key_toggle) {
+                            this.git_collapsed_repos.insert(repo_key_toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(10.0)).text_color(t.text_muted)
+                        .child(if collapsed { "▸" } else { "▾" }))
+                    .child(svg().path("fluxicon/folder.svg").size(px(14.0)).text_color(t.text_secondary))
+                    .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary).truncate().child(repo_label))
+                    .child(
+                        h_flex().gap(px(3.0)).items_center().px(px(5.0)).h(px(17.0))
+                            .rounded(px(4.0)).bg(t.bg_elevated)
+                            .child(svg().path("fluxicon/git-branch.svg").size(px(10.0)).text_color(t.text_muted))
+                            .child(div().text_size(px(10.0)).text_color(t.text_secondary)
+                                .child(repo.branch.clone())),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div().size(px(18.0)).justify_center().items_center().rounded(px(4.0))
+                            .cursor_pointer().hover(|s| s.bg(t.bg_popover))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
-                                if !this.git_collapsed_folders.insert(key.clone()) {
-                                    this.git_collapsed_folders.remove(&key);
-                                }
+                                cx.stop_propagation();
+                                this.git_stage_all_in(&repo_root_actions);
                                 cx.notify();
                             }))
-                            .child(div().text_size(px(11.0)).text_color(t.text_muted).child(if open { "▾" } else { "▸" }))
-                            .child(div().text_size(px(12.0)).text_color(t.text_secondary).child(row.name))
-                    );
-                    continue;
-                };
-                let rel = entry.path.clone();
-                let rel_unstage = entry.path.clone();
-                let (st_ch, st_col) = match entry.staged {
-                    Some(git_ui::GitFileStatus::Conflicted) => ("!", t.accent_danger),
-                    Some(git_ui::GitFileStatus::Renamed) => ("R", t.accent_secondary),
-                    Some(git_ui::GitFileStatus::Deleted) => ("D", t.accent_danger),
-                    Some(git_ui::GitFileStatus::Added) => ("A", t.accent_emerald),
-                    _ => ("M", t.accent_secondary),
-                };
-                staged_box = staged_box.child(
-                    h_flex()
-                        .h(px(24.0))
-                        .pl(px(16.0 + 12.0 * row.depth as f32))
-                        .pr(px(4.0))
-                        .gap(px(6.0))
-                        .items_center()
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(t.bg_elevated))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .text_size(px(12.0))
-                                .text_color(t.text_primary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        this.open_git_diff_review(&rel, true);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(row.name),
-                        )
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .rounded(px(3.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.bg_popover))
-                                .text_size(px(12.0))
-                                .text_color(t.text_muted)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        this.git_unstage_file(&rel_unstage);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("−"),
-                        )
-                        .child(div().w(px(12.0)).text_size(px(11.0)).text_color(st_col).child(st_ch)),
-                );
-            }
-        }
-        scroll_body = scroll_body.child(staged_box);
-    }
-
-    let mut changes_box = v_flex()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(10.0))
-        .py(px(6.0))
-        .gap(px(2.0))
-        .border_b_1()
-        .border_color(t.border_hairline)
-        .child(
-            h_flex()
-                .h(px(22.0))
-                .justify_between()
-                .items_center()
-                .child(
-                    h_flex()
-                        .gap(px(5.0))
-                        .items_center()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
-                                this.git_changes_open = !this.git_changes_open;
+                            .child(svg().path("fluxicon/plus.svg").size(px(12.0)).text_color(t.text_secondary)),
+                    )
+                    .child(
+                        div().size(px(18.0)).justify_center().items_center().rounded(px(4.0))
+                            .cursor_pointer().hover(|s| s.bg(t.bg_popover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.git_pull_or_push_in(&repo_root_pull, "pull", cx);
                                 cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(t.text_muted)
-                                .child(if ws.git_changes_open { "▾" } else { "▸" }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.text_secondary)
-                                .child(i18n::tr("CHANGES")),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .rounded(px(8.0))
-                                .bg(t.bg_elevated)
-                                .text_size(px(10.0))
-                                .text_color(t.text_secondary)
-                                .child(format!("{}", unstaged_entries.len())),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(5.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.bg_elevated))
-                        .text_size(px(13.0))
-                        .text_color(t.text_secondary)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _win, cx| {
-                                this.run_terminal_command_async("git add -A -- .".to_string(), cx);
+                            }))
+                            .child(svg().path("fluxicon/arrow-down-to-line.svg").size(px(12.0)).text_color(t.text_secondary)),
+                    )
+                    .child(
+                        div().size(px(18.0)).justify_center().items_center().rounded(px(4.0))
+                            .cursor_pointer().hover(|s| s.bg(t.bg_popover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.git_pull_or_push_in(&repo_root_push, "push", cx);
                                 cx.notify();
-                            }),
-                        )
-                        .child("+"),
-                ),
-        );
+                            }))
+                            .child(svg().path("fluxicon/arrow-right.svg").size(px(12.0)).text_color(t.text_secondary)),
+                    )
+                    .child(
+                        div().size(px(18.0)).justify_center().items_center().rounded(px(4.0))
+                            .cursor_pointer().hover(|s| s.bg(t.bg_popover))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.refresh_git_state();
+                                cx.notify();
+                            }))
+                            .child(svg().path("fluxicon/refresh-cw.svg").size(px(12.0)).text_color(t.text_secondary)),
+                    )
+                    .child(if repo.changes.is_empty() { div() } else {
+                        div().px(px(5.0)).min_w(px(18.0)).h(px(18.0)).rounded(px(9.0))
+                            .bg(t.bg_elevated).flex().items_center().justify_center()
+                            .text_size(px(10.0)).text_color(t.text_secondary)
+                            .child(repo.changes.len().to_string())
+                    }),
+            );
 
-    if let Some(pending) = &ws.git_discard_pending {
-        let confirmed = pending.clone();
-        changes_box = changes_box.child(
-            v_flex().p(px(7.0)).gap(px(5.0)).rounded(px(4.0)).bg(t.bg_elevated)
-                .child(div().text_size(px(11.0)).text_color(t.text_primary).child(format!("Discard changes in {pending}? This cannot be undone.")))
-                .child(h_flex().gap(px(12.0))
-                    .child(div().cursor_pointer().text_size(px(11.0)).text_color(t.text_secondary)
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
-                            this.git_discard_pending = None;
-                            cx.notify();
-                        })).child("Cancel"))
-                    .child(div().cursor_pointer().text_size(px(11.0)).text_color(t.accent_danger)
+            if collapsed { continue; }
+
+            let input_focused = focused && ws.input_target == InputTarget::GitCommitMsg;
+            let placeholder = format!("Message (Ctrl+Enter to commit on \"{}\")", repo.branch);
+            scroll = scroll.child(
+                div().px(px(10.0)).py(px(4.0)).pl(px(24.0)).w_full()
+                    .child(
+                        div().w_full().min_h(px(30.0)).px(px(8.0)).py(px(6.0))
+                            .rounded(px(3.0)).bg(t.bg_editor)
+                            .border_1().border_color(if input_focused { palette.primary } else { t.border_subtle })
+                            .cursor_text()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                this.git_focused_repo = index;
+                                let root_str = repo_root_focus.to_string_lossy().into_owned();
+                                let d = if root_str == this.project_path {
+                                    std::mem::take(&mut this.git_commit_draft)
+                                } else {
+                                    std::mem::take(this.git_repo_commit_drafts.entry(root_str).or_default())
+                                };
+                                this.git_commit_draft = d;
+                                this.input_target = InputTarget::GitCommitMsg;
+                                cx.notify();
+                            }))
+                            .text_size(px(12.0))
+                            .text_color(if draft.is_empty() { t.text_muted } else { t.text_primary })
+                            .child(if draft.is_empty() {
+                                format!("{}{}", if input_focused { "│" } else { "" }, placeholder)
+                            } else if input_focused {
+                                format!("{}│", draft)
+                            } else { draft }),
+                    ),
+            );
+
+            let has_upstream = !repo.branch.is_empty()
+                && git_ui::git_list_branches(&repo.root).iter().any(|b| b.contains("origin/") && b.ends_with(&format!("/{}", repo.branch)));
+            scroll = scroll.child(
+                div().px(px(10.0)).pb(px(6.0)).pl(px(24.0)).w_full()
+                    .child(
+                        h_flex().w_full().h(px(28.0)).rounded(px(3.0))
+                            .bg(if repo_busy { t.bg_elevated } else { t.accent_button })
+                            .border_1().border_color(if repo_busy { t.border_subtle } else { palette.primary })
+                            .justify_center().items_center().gap(px(6.0))
+                            .cursor_pointer().hover(|s| s.border_color(palette.primary))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                this.git_commit_in_repo_async(repo_root_commit.clone(), cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                svg().path(if has_upstream { "fluxicon/arrow-right.svg" } else { "fluxicon/send.svg" })
+                                    .size(px(13.0)).text_color(t.text_on_accent),
+                            )
+                            .child(
+                                div().text_size(px(12.0)).text_color(t.text_on_accent)
+                                    .child(i18n::tr(if repo_busy {
+                                        "Committing…"
+                                    } else if staged_n > 0 {
+                                        "✓ Commit"
+                                    } else if has_upstream {
+                                        "Publish Branch"
+                                    } else {
+                                        "✓ Commit All"
+                                    })),
+                            ),
+                    ),
+            );
+
+            let render_group = |section: &'static str, label: &'static str,
+                entries: Vec<&git_ui::GitStatusEntry>,
+                group_key: String| -> Vec<gpui::AnyElement> {
+                let mut rows: Vec<gpui::AnyElement> = Vec::new();
+                if entries.is_empty() { return rows; }
+                let group_open = !ws.git_collapsed_repos.contains(&group_key);
+                let staged_group = section == "staged";
+                rows.push(
+                    h_flex().h(px(22.0)).px(px(10.0)).pl(px(24.0)).gap(px(5.0)).items_center()
+                        .cursor_pointer().hover(|s| s.bg(t.bg_elevated))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
-                            this.git_discard_file(&confirmed);
-                            cx.notify();
-                        })).child("Discard")))
-        );
-    }
-    if ws.git_changes_open {
-        for row in scm_tree_rows(&unstaged_entries, "working", &ws.git_collapsed_folders) {
-            let Some(entry) = row.entry else {
-                let key = format!("working:{}", row.path);
-                let open = !ws.git_collapsed_folders.contains(&key);
-                changes_box = changes_box.child(
-                    h_flex().h(px(24.0)).pl(px(4.0 + 12.0 * row.depth as f32))
-                        .gap(px(5.0)).items_center().cursor_pointer()
-                        .hover(|s| s.bg(t.bg_elevated))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
-                            if !this.git_collapsed_folders.insert(key.clone()) {
-                                this.git_collapsed_folders.remove(&key);
+                            if !this.git_collapsed_repos.remove(&group_key) {
+                                this.git_collapsed_repos.insert(group_key.clone());
                             }
                             cx.notify();
                         }))
-                        .child(div().text_size(px(11.0)).text_color(t.text_muted).child(if open { "▾" } else { "▸" }))
-                        .child(div().text_size(px(12.0)).text_color(t.text_secondary).child(row.name))
+                        .child(div().text_size(px(10.0)).text_color(t.text_muted)
+                            .child(if group_open { "▾" } else { "▸" }))
+                        .child(div().text_size(px(10.5)).text_color(t.text_secondary)
+                            .child(format!("{} ({})", label, entries.len())))
+                        .into_any_element(),
                 );
-                continue;
+                if !group_open { return rows; }
+                for row in scm_tree_rows(&entries, section, &ws.git_collapsed_folders) {
+                    let Some(entry) = row.entry else {
+                        let key = format!("{}:{}", section, row.path);
+                        let open = !ws.git_collapsed_folders.contains(&key);
+                        rows.push(
+                            h_flex().h(px(22.0)).pl(px(28.0 + 12.0 * row.depth as f32))
+                                .gap(px(5.0)).items_center().cursor_pointer()
+                                .hover(|s| s.bg(t.bg_elevated))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                    if !this.git_collapsed_folders.insert(key.clone()) {
+                                        this.git_collapsed_folders.remove(&key);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().text_size(px(10.0)).text_color(t.text_muted)
+                                    .child(if open { "▾" } else { "▸" }))
+                                .child(svg().path("fluxicon/folder.svg").size(px(13.0)).text_color(t.text_secondary))
+                                .child(div().text_size(px(12.0)).text_color(t.text_secondary).child(row.name))
+                                .into_any_element(),
+                        );
+                        continue;
+                    };
+                    let rel = entry.path.clone();
+                    let rel_action = entry.path.clone();
+                    let row_root_diff = repo.root.clone();
+                    let row_root_stage = repo.root.clone();
+                    let (st_ch, st_col) = match entry.staged.or(entry.working) {
+                        Some(git_ui::GitFileStatus::Conflicted) => ("!", t.accent_danger),
+                        Some(git_ui::GitFileStatus::Renamed) => ("R", t.accent_secondary),
+                        Some(git_ui::GitFileStatus::Deleted) => ("D", t.accent_danger),
+                        Some(git_ui::GitFileStatus::Added) => ("A", t.accent_emerald),
+                        Some(git_ui::GitFileStatus::Untracked) => ("U", t.text_muted),
+                        _ => ("M", t.accent_secondary),
+                    };
+                    let icon = if is_project {
+                        ws.render_file_or_folder_icon(Path::new(&entry.path), false, false, 14.0)
+                    } else {
+                        div().w(px(14.0)).into_any_element()
+                    };
+                    rows.push(
+                        h_flex().h(px(22.0)).pl(px(32.0 + 12.0 * row.depth as f32)).pr(px(10.0))
+                            .gap(px(6.0)).items_center().rounded(px(4.0))
+                            .hover(|s| s.bg(t.bg_elevated))
+                            .child(icon)
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap()
+                                    .cursor_pointer().text_size(px(12.0)).text_color(t.text_primary)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                        this.open_git_diff_review_in(&row_root_diff, &rel, staged_group);
+                                        cx.notify();
+                                    }))
+                                    .child(row.name),
+                            )
+                            .child(
+                                div().px(px(4.0)).rounded(px(3.0)).cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_popover))
+                                    .text_size(px(12.0)).text_color(t.text_secondary)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
+                                        if staged_group { this.git_unstage_file_in(&row_root_stage, &rel_action); }
+                                        else { this.git_stage_file_in(&row_root_stage, &rel_action); }
+                                        cx.notify();
+                                    }))
+                                    .child(if staged_group { "−" } else { "+" }),
+                            )
+                            .child(div().w(px(12.0)).text_size(px(11.0)).text_color(st_col).child(st_ch))
+                            .into_any_element(),
+                    );
+                }
+                rows
             };
-            let rel = entry.path.clone();
-            let rel_stage = entry.path.clone();
-            let rel_discard = entry.path.clone();
-            let (st_ch, st_col) = match (entry.staged, entry.working) {
-                (Some(git_ui::GitFileStatus::Conflicted), _)
-                | (_, Some(git_ui::GitFileStatus::Conflicted)) => ("!", t.accent_danger),
-                (Some(git_ui::GitFileStatus::Renamed), _)
-                | (_, Some(git_ui::GitFileStatus::Renamed)) => ("R", t.accent_secondary),
-                (Some(git_ui::GitFileStatus::Deleted), _)
-                | (_, Some(git_ui::GitFileStatus::Deleted)) => ("D", t.accent_danger),
-                (_, Some(git_ui::GitFileStatus::Untracked)) => ("U", t.accent_emerald),
-                (_, Some(git_ui::GitFileStatus::Added)) => ("A", t.accent_emerald),
-                _ => ("M", t.accent_secondary),
-            };
-            changes_box = changes_box.child(
-                h_flex()
-                    .h(px(24.0))
-                    .pl(px(16.0 + 12.0 * row.depth as f32))
-                    .pr(px(4.0))
-                    .gap(px(5.0))
-                    .items_center()
-                    .rounded(px(4.0))
-                    .hover(|s| s.bg(t.bg_elevated))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(t.text_primary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    this.open_git_diff_review(&rel, false);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(row.name),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_popover).text_color(t.accent_danger))
-                            .text_size(px(11.0))
-                            .text_color(t.text_muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    this.git_discard_pending = Some(rel_discard.clone());
-                                    cx.notify();
-                                }),
-                            )
-                            .child("↺"),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_popover).text_color(t.text_primary))
-                            .text_size(px(12.0))
-                            .text_color(t.text_muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    this.git_stage_file(&rel_stage);
-                                    cx.notify();
-                                }),
-                            )
-                            .child("+"),
-                    )
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .text_size(px(11.0))
-                            .text_color(st_col)
-                            .child(st_ch),
-                    ),
-            );
+            let staged_entries: Vec<&git_ui::GitStatusEntry> = repo.changes.iter().filter(|e| e.staged.is_some()).collect();
+            let unstaged_entries: Vec<&git_ui::GitStatusEntry> = repo.changes.iter().filter(|e| e.working.is_some() || e.staged.is_none()).collect();
+            scroll = scroll.children(render_group("staged", "STAGED CHANGES", staged_entries, format!("g:staged:{}", repo_key.clone())));
+            scroll = scroll.children(render_group("working", "CHANGES", unstaged_entries, format!("g:working:{}", repo_key)));
         }
     }
-    scroll_body = scroll_body.child(changes_box);
 
-    // 4. INLINE Visual Git Commit Graph (`History`) right inside Source Control sidebar
-    let mut history_box = v_flex()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(10.0))
-        .py(px(6.0))
-        .gap(px(1.0))
-        .child(
-            div()
-                .pb(px(4.0))
-                .text_size(px(11.5))
-                .text_color(t.text_secondary)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
-                    this.git_history_open = !this.git_history_open;
-                    cx.notify();
-                }))
-                .child(format!("{} History ({})", if ws.git_history_open { "▾" } else { "▸" }, ws.git_history_commits.len())),
-        );
+    let graph_open = ws.git_graph_open;
+    scroll = scroll.child(
+        h_flex().h(px(24.0)).px(px(10.0)).gap(px(5.0)).items_center().cursor_pointer()
+            .hover(|s| s.bg(t.bg_elevated)).border_t_1().border_color(t.border_hairline)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                this.git_graph_open = !this.git_graph_open;
+                cx.notify();
+            }))
+            .child(div().text_size(px(10.0)).text_color(t.text_muted)
+                .child(if graph_open { "▾" } else { "▸" }))
+            .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(t.text_primary).child("Graph"))
+            .child(div().flex_1())
+            .child(
+                div().px(px(6.0)).h(px(18.0)).rounded(px(3.0)).bg(t.bg_elevated)
+                    .flex().items_center().cursor_pointer()
+                    .text_size(px(10.0)).text_color(t.text_secondary)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                        this.open_git_graph();
+                        cx.notify();
+                    }))
+                    .child("Auto ▾"),
+            )
+            .child(
+                div().size(px(20.0)).justify_center().items_center().rounded(px(3.0))
+                    .cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                        this.open_git_graph();
+                        cx.notify();
+                    }))
+                    .child(svg().path("fluxicon/git-branch.svg").size(px(13.0)).text_color(t.text_secondary)),
+            ),
+    );
 
-    let lane_colors = [t.accent_primary, t.accent_emerald, t.accent_secondary];
-    let visible_count = if ws.git_history_open { ws.git_history_commits.len().min(8) } else { 0 };
-    let visible_commits = &ws.git_history_commits[..visible_count];
-    let connections = git_ui::graph::graph_row_connections(visible_commits);
-    for (ci, c) in visible_commits.iter().enumerate() {
-        let dot_col = theme_core::parse_hex_rgba(&c.color_hex)
-            .unwrap_or(lane_colors[c.lane % lane_colors.len()]);
-        let is_head = c.refs.iter().any(|reference| reference == &format!("HEAD -> {}", ws.git_branch));
-        let sha_click = c.sha.clone();
-        let mut rails = div().relative().w(px(50.0)).h(px(24.0)).flex_shrink_0();
-        for &lane in &connections[ci].rails {
-            if lane >= 3 { continue; }
-            let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[lane % 6])
-                .unwrap_or(t.accent_primary);
-            rails = rails.child(div().absolute().left(px(lane as f32 * 14.0 + 6.0))
-                .top(px(0.0)).w(px(2.0)).h_full().bg(color));
-        }
-        for &(from, to) in &connections[ci].bridges {
-            if from >= 3 || to >= 3 { continue; }
-            rails = rails.child(div().absolute().left(px(from.min(to) as f32 * 14.0 + 7.0))
-                .top(px(11.0)).w(px(from.abs_diff(to) as f32 * 14.0)).h(px(2.0)).bg(dot_col));
-        }
-        if c.lane < 3 {
-            rails = rails.child(div().absolute().left(px(c.lane as f32 * 14.0 + 2.0))
-                .top(px(7.0)).size(px(10.0)).rounded(px(5.0)).bg(dot_col));
-        }
-        history_box = history_box.child(
-            h_flex()
-                .h(px(24.0))
-                .w_full()
-                .gap(px(4.0))
-                .items_center()
-                .rounded(px(3.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_elevated))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _win, cx| {
+    if graph_open {
+        let commits = &ws.git_history_commits;
+        let lane_colors = [t.accent_primary, t.accent_emerald, t.accent_secondary];
+        let connections = git_ui::graph::graph_row_connections(commits);
+        for (ci, c) in commits.iter().enumerate() {
+            let dot_col = theme_core::parse_hex_rgba(&c.color_hex)
+                .unwrap_or(lane_colors[c.lane % lane_colors.len()]);
+            let is_head = c.refs.iter().any(|r| r == &format!("HEAD -> {}", ws.git_branch));
+            let sha_click = c.sha.clone();
+            let mut rails = div().relative().w(px(46.0)).h(px(22.0)).flex_shrink_0();
+            for &lane in &connections[ci].rails {
+                if lane >= 3 { continue; }
+                let color = theme_core::parse_hex_rgba(git_ui::graph::GRAPH_LANE_HEX[lane % 6])
+                    .unwrap_or(t.accent_primary);
+                rails = rails.child(div().absolute().left(px(lane as f32 * 12.0 + 5.0))
+                    .top(px(0.0)).w(px(2.0)).h_full().bg(color));
+            }
+            for &(from, to) in &connections[ci].bridges {
+                if from >= 3 || to >= 3 { continue; }
+                rails = rails.child(div().absolute().left(px(from.min(to) as f32 * 12.0 + 6.0))
+                    .top(px(10.0)).w(px(from.abs_diff(to) as f32 * 12.0)).h(px(2.0)).bg(dot_col));
+            }
+            if c.lane < 3 {
+                rails = rails.child(div().absolute().left(px(c.lane as f32 * 12.0 + 2.0))
+                    .top(px(6.0)).size(px(10.0)).rounded(px(5.0)).bg(dot_col));
+            }
+            scroll = scroll.child(
+                h_flex().h(px(22.0)).w_full().gap(px(4.0)).items_center()
+                    .cursor_pointer().hover(|s| s.bg(t.bg_elevated))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _win, cx| {
                         this.open_git_commit_inspect(&sha_click);
                         cx.notify();
-                    }),
-                )
-                .child(rails)
-                .child(if is_head {
-                    h_flex()
-                        .flex_1()
-                        .gap(px(5.0))
-                        .overflow_hidden()
-                        .items_center()
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(palette.subtle_bg)
-                                .text_size(px(10.0))
-                                .text_color(palette.primary)
-                                .child(ws.git_branch.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_size(px(11.0))
-                                .text_color(t.text_primary)
-                                .child(c.subject.clone()),
-                        )
-                } else {
-                    h_flex().flex_1().overflow_hidden().child(
-                        div()
-                            .overflow_hidden()
-                            .text_size(px(11.0))
-                            .text_color(t.text_secondary)
+                    }))
+                    .child(rails)
+                    .child(
+                        div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(if is_head { t.text_primary } else { t.text_secondary })
                             .child(c.subject.clone()),
                     )
-                })
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(t.text_muted)
-                        .child(c.short_sha.clone()),
-                ),
+                    .child(div().flex_shrink_0().text_size(px(10.0)).text_color(t.text_muted)
+                        .child(c.author.clone())),
+            );
+        }
+        scroll = scroll.child(
+            div().px(px(12.0)).py(px(6.0)).cursor_pointer().text_size(px(11.0))
+                .text_color(palette.primary)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
+                    this.open_git_graph();
+                    cx.notify();
+                }))
+                .child("Open full Git Graph…"),
         );
     }
-    if ws.git_history_open && ws.git_history_commits.len() > visible_count {
-        history_box = history_box.child(div().py(px(5.0)).cursor_pointer()
-            .text_size(px(11.0)).text_color(palette.primary)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _win, cx| {
-                this.open_visual_git_graph_tab();
-                cx.notify();
-            })).child("Open full Git Graph…"));
-    }
-    scroll_body = scroll_body.child(history_box);
-    col.child(scroll_body)
+
+    col.child(scroll.id("source-control-scroll").overflow_y_scroll())
 }
 
 /// VS Code-parity Run & Debug Sidebar:

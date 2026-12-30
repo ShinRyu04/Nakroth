@@ -718,6 +718,11 @@ pub struct NakrothRootWindow {
     /// Per-repo commit drafts keyed by repo root, for the grouped multi-repo SCM view.
     pub git_repo_commit_drafts: std::collections::HashMap<String, String>,
     committing_repo: Option<PathBuf>,
+    /// Repo currently focused for commit input in the RSCode-style SCM view (index into `git_repos`).
+    pub git_focused_repo: usize,
+    /// Collapsed repo indices in the Changes accordion.
+    pub git_collapsed_repos: std::collections::HashSet<String>,
+    pub git_scm_menu_open: bool,
     pub git_changes: Vec<GitStatusEntry>,
     pub git_worktrees: Vec<WorktreeEntry>,
 
@@ -1942,6 +1947,9 @@ impl NakrothRootWindow {
             git_repo_commit_drafts: Default::default(),
             committing: false,
             committing_repo: None,
+            git_focused_repo: 0,
+            git_collapsed_repos: Default::default(),
+            git_scm_menu_open: false,
             git_changes,
             git_worktrees,
             workspace_tasks,
@@ -3211,6 +3219,9 @@ impl NakrothRootWindow {
             return;
         }
         if command_id == "git-graph.view" {
+            if self.installed_ext_infos.iter().any(|ext| ext.id.eq_ignore_ascii_case("mhutchie.git-graph")) {
+                return;
+            }
             self.open_visual_git_graph_tab();
             return;
         }
@@ -10700,15 +10711,30 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn git_checkout_branch_action(&mut self, branch: &str) {
-        self.dispatch_git_action(GitChange::Checkout, branch.into());
+        self.dispatch_git_action_in(self.active_git_root(), GitChange::Checkout, branch.into());
     }
 
     pub fn git_stash_action(&mut self, pop: bool) {
-        self.dispatch_git_action(if pop { GitChange::Pop } else { GitChange::Stash }, String::new());
+        self.dispatch_git_action_in(self.active_git_root(), if pop { GitChange::Pop } else { GitChange::Stash }, String::new());
+    }
+
+    pub fn git_pull_or_push_in(&mut self, root: &Path, op: &'static str, cx: &mut Context<Self>) {
+        let saved = self.git_focused_repo;
+        if let Some(idx) = self.git_repos.iter().position(|repo| repo.root == root) {
+            self.git_focused_repo = idx;
+            self.apply_git_snapshot(self.git_repos[idx].clone());
+        }
+        self.git_pull_or_push_async(op, cx);
+        self.git_focused_repo = saved;
+        if let Some(repo) = self.git_repos.get(saved) { self.apply_git_snapshot(repo.clone()); }
+    }
+
+    pub fn git_stash_in(&mut self, root: &Path, pop: bool) {
+        self.dispatch_git_action_in(root.into(), if pop { GitChange::Pop } else { GitChange::Stash }, String::new());
     }
 
     pub fn git_pull_or_push_async(&mut self, op: &'static str, cx: &mut Context<Self>) {
-        let cwd = self.project_path.clone();
+        let cwd = self.active_git_root().to_string_lossy().into_owned();
         let branch = self.git_branch.clone();
         let title = if op == "pull" { "Git Pull" } else { "Git Push" };
         self.output_channels
@@ -10894,7 +10920,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
 
     /// Root of the Source Control repo the user is currently interacting with (defaults to the project).
     pub fn active_git_root(&self) -> PathBuf {
-        self.git_repos.get(self.git_active_repo).map(|repo| repo.root.clone())
+        self.git_repos.get(self.git_focused_repo).map(|repo| repo.root.clone())
             .unwrap_or_else(|| PathBuf::from(&self.project_path))
     }
 
@@ -11083,6 +11109,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     pub fn switch_git_repo(&mut self, index: usize) {
         if index >= self.git_repos.len() || index == self.git_active_repo { return; }
         self.git_active_repo = index;
+        self.git_focused_repo = index;
         self.git_commit_draft.clear();
         if let Some(git) = self.git_repos.get(index) { self.apply_git_snapshot(git.clone()); }
         self.refresh_git_state();
@@ -11099,6 +11126,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
         let Some(snapshots) = snapshot else { return false };
         self.git_repos = snapshots;
         self.git_active_repo = self.git_active_repo.min(self.git_repos.len().saturating_sub(1));
+        self.git_focused_repo = self.git_focused_repo.min(self.git_repos.len().saturating_sub(1));
         let Some(git) = self.git_repos.get(self.git_active_repo) else { return false };
         if git.root != Path::new(&self.project_path) && self.git_active_repo == 0 { return false; }
         self.apply_git_snapshot(git.clone())
@@ -11449,6 +11477,30 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
                 }
             }
         }
+    }
+
+    /// Opens the Git Graph: prefer the `mhutchie.git-graph` extension's webview if installed,
+    /// otherwise fall back to the built-in graph tab.
+    pub fn suggest_commit_message_in(&mut self, root: &Path) {
+        let changes = self.git_repos.iter().find(|repo| repo.root == root)
+            .map(|repo| repo.changes.clone())
+            .unwrap_or_else(|| self.git_changes.clone());
+        let msg = git_ui::suggest_commit_message_from_repo(root, &changes);
+        if root == Path::new(&self.project_path) {
+            self.git_commit_draft = msg;
+        } else {
+            self.git_repo_commit_drafts.insert(root.to_string_lossy().into_owned(), msg);
+        }
+        self.input_target = InputTarget::GitCommitMsg;
+    }
+
+    pub fn open_git_graph(&mut self) {
+        if self.installed_ext_infos.iter().any(|ext| ext.id.eq_ignore_ascii_case("mhutchie.git-graph")) {
+            self.ensure_lazy_node_ext_host();
+            self.execute_extension_command_args("git-graph.view", &[]);
+            return;
+        }
+        self.open_visual_git_graph_tab();
     }
 
     pub fn open_visual_git_graph_tab(&mut self) {
@@ -19517,7 +19569,16 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             InputTarget::SearchInclude => Some(&mut self.search_include_query),
             InputTarget::SearchExclude => Some(&mut self.search_exclude_query),
             InputTarget::TerminalInput => Some(&mut self.terminal_input),
-            InputTarget::GitCommitMsg => Some(&mut self.git_commit_draft),
+            InputTarget::GitCommitMsg => {
+                let root = self.git_repos.get(self.git_focused_repo)
+                    .map(|repo| repo.root.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.project_path.clone());
+                if root == self.project_path {
+                    Some(&mut self.git_commit_draft)
+                } else {
+                    Some(self.git_repo_commit_drafts.entry(root).or_default())
+                }
+            },
             InputTarget::GitGraphSearch => Some(&mut self.git_graph_search),
             InputTarget::TodoInput => Some(&mut self.todo_draft),
             InputTarget::NewFileName => Some(&mut self.new_file_draft),
@@ -20529,7 +20590,14 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                                     self.palette.raw_query.push_str(&single_line);
                                 }
                                 InputTarget::GitCommitMsg => {
-                                    self.git_commit_draft.push_str(&single_line);
+                                    let root = self.git_repos.get(self.git_focused_repo)
+                                        .map(|repo| repo.root.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| self.project_path.clone());
+                                    if root == self.project_path {
+                                        self.git_commit_draft.push_str(&single_line);
+                                    } else {
+                                        self.git_repo_commit_drafts.entry(root).or_default().push_str(&single_line);
+                                    }
                                 }
                                 InputTarget::ApiKeyInput => {
                                     self.api_key_draft.push_str(single_line.trim());
@@ -21637,16 +21705,25 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 cx.notify();
             }
             InputTarget::GitCommitMsg => {
+                let root = self.git_repos.get(self.git_focused_repo)
+                    .map(|repo| repo.root.clone())
+                    .unwrap_or_else(|| PathBuf::from(&self.project_path));
+                let draft = if root == Path::new(&self.project_path) {
+                    &mut self.git_commit_draft
+                } else {
+                    self.git_repo_commit_drafts.entry(root.to_string_lossy().into_owned()).or_default()
+                };
                 if matches!(key, "up" | "down") {
-                    let input = self.git_inputs.entry(self.project_path.clone()).or_default();
-                    self.git_commit_draft = input.0.navigate(&self.git_commit_draft, key == "up");
+                    let input = self.git_inputs.entry(root.to_string_lossy().into_owned()).or_default();
+                    *draft = input.0.navigate(draft, key == "up");
                 } else if key == "backspace" {
-                    self.git_commit_draft.pop();
+                    draft.pop();
                     self.notify_mascot_typing();
                 } else if key == "enter" {
-                    self.git_commit_async(cx);
+                    let root_commit = root.clone();
+                    self.git_commit_in_repo_async(root_commit, cx);
                 } else if let Some(ch) = typed_str {
-                    self.git_commit_draft.push_str(ch);
+                    draft.push_str(ch);
                     self.notify_mascot_typing();
                 }
                 cx.notify();
