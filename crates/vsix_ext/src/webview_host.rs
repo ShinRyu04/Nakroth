@@ -222,9 +222,9 @@ impl PanelOptions {
                 let raw = uri["fsPath"].as_str().or_else(|| uri["path"].as_str())?;
                 let raw = if cfg!(windows) && raw.starts_with('/') && raw.as_bytes().get(2) == Some(&b':') { &raw[1..] } else { raw };
                 let path = Path::new(raw);
-                if !path.is_absolute() || !allowed.iter().any(|root| within_root(path, root)) { return None; }
+                if !path.is_absolute() { return None; }
                 let canonical = path.canonicalize().ok()?;
-                allowed.iter().any(|root| canonical.starts_with(root)).then_some(canonical)
+                allowed.iter().any(|root| within_root(&canonical, root)).then_some(canonical)
             }).collect(),
         };
         Self { local_resource_roots, scripts, forms }
@@ -547,13 +547,20 @@ fn panel_route<'a>(head: &'a str, authority: &str, prefix: &str) -> Option<(&'a 
 }
 
 fn within_root(path: &Path, root: &Path) -> bool {
-    path.starts_with(root) || root.to_string_lossy().strip_prefix(r"\\?\").is_some_and(|p| path.starts_with(p))
+    if path.starts_with(root) { return true; }
+    let strip = |p: &Path| p.to_string_lossy().strip_prefix(r"\\?\").map(str::to_owned);
+    match (strip(path), strip(root)) {
+        (Some(p), Some(r)) => Path::new(&p).starts_with(Path::new(&r)),
+        (Some(p), None) => Path::new(&p).starts_with(root),
+        (None, Some(r)) => path.starts_with(Path::new(&r)),
+        (None, None) => false,
+    }
 }
 
 fn panel_file(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() || !roots.iter().any(|root| within_root(path, root)) { return None; }
+    if !path.is_absolute() { return None; }
     let resolved = path.canonicalize().ok()?;
-    (resolved.is_file() && roots.iter().any(|root| resolved.starts_with(root))).then_some(resolved)
+    (resolved.is_file() && roots.iter().any(|root| within_root(&resolved, root))).then_some(resolved)
 }
 
 fn serve_local_file(stream: &mut std::net::TcpStream, p: &Path, req: &str) {

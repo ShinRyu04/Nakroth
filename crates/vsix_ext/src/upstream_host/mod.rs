@@ -252,7 +252,10 @@ pub(super) fn spawn_localized(cache:&Path,root:&Path,extensions:&[(String,PathBu
                     let deadline = std::time::Instant::now() + Duration::from_secs(12);
                     loop {
                         match listener.accept() {
-                            Ok((stream, _)) => break stream,
+                            Ok((stream, _)) => {
+                                stream.set_nonblocking(false)?;
+                                break stream;
+                            }
                             Err(e)
                                 if e.kind() == std::io::ErrorKind::WouldBlock
                                     && std::time::Instant::now() < deadline =>
