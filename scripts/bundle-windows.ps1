@@ -1,6 +1,6 @@
 param(
     [switch]$SkipBuild,
-    [string]$Version = "1.1.15"
+    [string]$Version = "1.1.16"
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,10 +24,9 @@ Copy-Item (Join-Path $Root "scripts\windows\nk.cmd") (Join-Path $BinDir "nk.cmd"
 Copy-Item (Join-Path $Root "scripts\windows\nk.cmd") (Join-Path $BinDir "nakroth.cmd") -Force
 
 Copy-Item (Join-Path $Root 'LICENSE') $Dist -Force
-Copy-Item (Join-Path $Root 'third-party') $Dist -Recurse -Force
-# Extension-host build artifacts are not runtime payload; keep the installer small.
-Remove-Item (Join-Path $Dist 'third-party\rscode\native\target') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $Dist 'third-party\rscode\native\.cargo') -Recurse -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $Root 'third-party') $Dist -Recurse -Force -ErrorAction SilentlyContinue
+# v1.1.16 Lite: no bundled extension host; never ship the RSCode tree or its build artifacts.
+Remove-Item (Join-Path $Dist 'third-party\rscode') -Recurse -Force -ErrorAction SilentlyContinue
 
 # Optional Authenticode Code Signing when NAKROTH_WIN_CERT_PFX is configured
 $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source

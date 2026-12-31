@@ -7,7 +7,7 @@ set -euo pipefail
 #   2. dist/Nakroth-<version>-<arch>.pkg   (Installer wizard + CLI symlinks /usr/local/bin/{nakroth,nk})
 #   3. dist/SHA256SUMS-macos.txt
 
-VERSION="${NAKROTH_VERSION:-1.1.15}"
+VERSION="${NAKROTH_VERSION:-1.1.16}"
 ARCH_LABEL="${NAKROTH_MAC_ARCH:-arm64}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -29,9 +29,8 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 install -m 755 "${ROOT}/target/release/nakroth" "${APP_BUNDLE}/Contents/MacOS/nakroth"
 cp -R "${ROOT}/third-party" "${APP_BUNDLE}/Contents/Resources/third-party"
-# Extension-host build artifacts are not runtime payload; keep the bundle small.
-rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode/native/target"
-rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode/native/.cargo"
+# v1.1.16 Lite: no bundled extension host; never ship the RSCode tree or its build artifacts.
+rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode"
 install -m 755 "${ROOT}/target/release/nakroth-cli" "${APP_BUNDLE}/Contents/MacOS/nakroth-cli"
 install -m 755 "${ROOT}/target/release/nakroth-remote-server" "${APP_BUNDLE}/Contents/MacOS/nakroth-remote-server"
 

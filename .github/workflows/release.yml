@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.15)"
+        description: "Release version (e.g. 1.1.16)"
         required: false
-        default: "1.1.15"
+        default: "1.1.16"
       target_os:
         description: "Which OS to build (all, windows, linux, macos)"
         required: false

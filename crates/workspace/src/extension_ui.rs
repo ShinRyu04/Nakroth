@@ -1024,6 +1024,7 @@ pub(super) fn extension_label(en: &str) -> String {
 }
 
 #[test]
+#[ignore = "bundled RSCode language packs were removed in v1.1.16 Lite"]
 fn bundled_translations_have_extension_actions() {
     for lang in ["id", "nb", "vi"] {
         assert_eq!(extension_translations(lang).len(), 9);
@@ -1105,7 +1106,8 @@ pub(super) fn read_extension_theme(path: &std::path::Path) -> std::io::Result<St
 mod tests {
     use super::*;
     #[test]
-    fn rscode_theme_inherits_palette_and_token_rules() {
+    #[ignore = "bundled RSCode theme was removed in v1.1.16 Lite"]
+fn rscode_theme_inherits_palette_and_token_rules() {
         let dir = vsix_ext::builtin_root()
             .unwrap()
             .join("rscode-theme/themes");

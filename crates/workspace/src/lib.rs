@@ -3168,7 +3168,7 @@ impl NakrothRootWindow {
         self.performance.host_touched = Some(std::time::Instant::now());
         self.performance.activation_errors.clear();
         self.performance.extension_ready.clear();
-        match vsix_ext::node_host::NodeExtensionHost::spawn_with_catalog(&cache_dir, &root, &js_exts, self.vsix_runtime.use_vscode_host, i18n::current_locale().code(), &self.theme, self.vsix_runtime.language_ids(), self.vsix_runtime.zed_extensions.clone()) {
+        match vsix_ext::node_host::NodeExtensionHost::spawn_with_catalog(&cache_dir, &root, &js_exts, self.vsix_runtime.use_vscode_host, i18n::current_locale().code(), &self.theme, self.vsix_runtime.language_ids()) {
             Ok(host) => {
                 self.output_channels.push(
                     "Extensions",
@@ -11496,11 +11496,7 @@ if ($mp.NaturalVideoWidth -gt 0 -and $mp.NaturalDuration.HasTimeSpan) {{
     }
 
     pub fn open_git_graph(&mut self) {
-        if self.installed_ext_infos.iter().any(|ext| ext.id.eq_ignore_ascii_case("mhutchie.git-graph")) {
-            self.ensure_lazy_node_ext_host();
-            self.execute_extension_command_args("git-graph.view", &[]);
-            return;
-        }
+        // The Lite build has no upstream extension host, so the native graph is authoritative.
         self.open_visual_git_graph_tab();
     }
 

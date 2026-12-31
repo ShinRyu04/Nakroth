@@ -1,7 +1,5 @@
 mod activation_events;
 mod zed_manifest;
-pub mod zed;
-mod upstream_host;
 mod syntax;
 pub mod snippet;
 pub mod environment_collection;

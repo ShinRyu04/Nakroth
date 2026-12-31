@@ -211,7 +211,6 @@ fn contributed_adapter(id: &str, dir: &Path, entry: &Value) -> Option<DebugAdapt
 
 #[derive(Debug, Default, Clone)]
 pub struct VsixLanguageRuntime {
-    pub zed_extensions: crate::zed::Catalog,
     pub debug_adapters: std::collections::BTreeMap<String, DebugAdapter>,
     /// Maps lowercase file extension (without dot, e.g. `"yml"`, `"prisma"`, `"vue"`) -> language id
     pub ext_to_lang: HashMap<String, String>,
@@ -308,10 +307,6 @@ impl VsixLanguageRuntime {
             });
 
             let disabled = disabled_js_extensions.iter().any(|name| name.eq_ignore_ascii_case(&id));
-            if pkg["zedManifest"] == true || pkg["zedManifest"].is_object() {
-                if disabled { continue; }
-                rt.zed_extensions.register(&id, &display_name, &pkg);
-            }
             let js_disabled = main_js.is_some() && disabled;
             if !js_disabled && main_js.as_ref().is_some_and(|entry| entry.is_file()) {
                 rt.use_vscode_host |= pkg["engines"]["vscode"].is_string();
@@ -1091,6 +1086,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bundled RSCode extensions were removed in v1.1.16 Lite"]
     fn bundled_extensions_are_read_only_and_user_copies_take_precedence() {
         let root=tempfile::tempdir().unwrap();
         let rt=VsixLanguageRuntime::scan_bundled(root.path(),&[]);

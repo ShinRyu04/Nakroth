@@ -7,7 +7,6 @@ edition.workspace = true
 anyhow.workspace = true
 lang.workspace = true
 regex.workspace = true
-rscode-diff = { path = "../../vendor/rscode-diff" }
 semver = "1"
 toml = "1"
 serde.workspace = true
@@ -17,11 +16,9 @@ zip.workspace = true
 base64 = "0.22"
 uuid.workspace = true
 sha2.workspace = true
-ignore.workspace = true
 globset = "0.4"
 tempfile = "3"
 image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-chat_core.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_StationsAndDesktops", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }

@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/ShinRyu04/Nakroth/releases/latest/download/latest.json";
 
-pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.15
+pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.16
 > [!IMPORTANT]
-> Release details: RSCode-parity Source Control, real extension logos on tabs, Git Graph extension restored, and extension host hardening.
+> Lite build: the bundled RSCode extension host is gone, so the app is small again (installer ~35 MB). VS Code extensions still install and run with a limited API set; Nakroth's native AI panel is unaffected. Need the full extension host? Install v1.1.15 from Nakroth Ledger.
 
-::: Update Center | Prompt queue per project and thread | BYOK and Fleet file tools | Terminal input
-- The updater keeps the same `latest.json` platform keys and SHA-256 package verification used by earlier versions.
+::: Lite release | Smaller installer | Limited extension API | Native AI unchanged
+- Installer and install size return to the v1.1.14 range; no bundled extension-host binaries or build artifacts.
+- `.vsix` install, theme/icon/language contributions, commands, status bar, quick pick, hover/completion/definition and basic webview panels keep working.
+- Heavy VS Code extensions that need the upstream host (Copilot, Claude Code extension, full Pylance, upstream debugger/tasks/decoration providers, Git Graph webview) need v1.1.15.
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,8 +65,19 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
         (
-            "v1.1.15",
+            "v1.1.16",
             "2026-12-31",
+            "Lite build: bundled RSCode extension host removed, installer back to v1.1.14 size.",
+            vec![
+                "Removed the bundled VS Code extension host (vscode-host + builtin extensions) and its 1.25 GB of tracked build artifacts, cutting the installer from ~102 MB back to ~35 MB and the installed app from ~1.1 GB to ~75 MB.",
+                "Extensions still install from `.vsix` and from the marketplace, and run on Nakroth's own on-demand Node host: themes, icon themes, language/grammar contributions, commands, status bar, output channels, quick pick, hover/completion/definition and basic webview panels work.",
+                "Extensions that depend on the upstream host API (Copilot, Claude Code extension, full Pylance, upstream debugger/tasks/decoration providers, Git Graph webview) are not available in this Lite build; install v1.1.15 from Nakroth Ledger if you need them.",
+                "Nakroth's native agent panel, BYOK providers, Fleet mode, terminal, editor, Source Control and the built-in Git graph are unchanged.",
+            ],
+        ),
+        (
+            "v1.1.15",
+            "2026-12-30",
             "RSCode-parity Source Control, real extension logos on tabs, and extension host hardening.",
             vec![
                 "Rebuilt Source Control in RSCode/VS Code style: Changes accordion, per-repo header with branch pill and stage-all/pull/push/refresh actions, one full-width commit input and primary button per repo, staged/working change trees with file icons, and an inline Graph section with commit lanes.",

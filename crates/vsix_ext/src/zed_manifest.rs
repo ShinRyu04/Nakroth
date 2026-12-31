@@ -65,12 +65,8 @@ fn language_dirs(root: &Path, listed: &Value) -> Vec<PathBuf> {
     dirs
 }
 
-fn component_metadata(root: &Path, pkg: &mut Value) {
-    let version = inside(root, Path::new("extension.wasm")).and_then(|path| {
-        let meta = path.metadata().ok()?;
-        if !meta.is_file() || meta.len() > 32 * 1024 * 1024 { return None; }
-        crate::zed::component_version(&fs::read(path).ok()?)
-    });
+fn component_metadata(_root: &Path, pkg: &mut Value) {
+    let version: Option<String> = None;
     pkg["zedCode"] = json!(version.is_some());
     pkg["zedApiVersion"] = json!(version);
 }
@@ -142,6 +138,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "bundled RSCode extensions were removed in v1.1.16 Lite"]
     fn bridge_stays_inactive_and_blood_keeps_its_component_metadata() {
         let root = crate::builtin_root().unwrap();
         let bridge = manifest(&root.join("zed-support"), true).unwrap();

@@ -352,14 +352,43 @@ pub fn render_update_center_tab(
 }
 
 fn clean_changelog_text(raw: &str) -> String {
-    let stripped = raw
+    let mut text = raw.trim().to_owned();
+    // Strip blockquote/heading/bullet markers.
+    while let Some(rest) = text.strip_prefix(['>', '#', '-', '*', '•']) {
+        text = rest.trim_start().to_owned();
+    }
+    // Markdown links `[label](url)` keep only the label.
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '[' {
+            let mut label = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == ']' { closed = true; break; }
+                label.push(next);
+            }
+            if closed && chars.peek() == Some(&'(') {
+                for next in chars.by_ref() {
+                    if next == ')' { break; }
+                }
+            } else {
+                out.push('[');
+                out.push_str(&label);
+                if closed { out.push(']'); }
+                continue;
+            }
+            out.push_str(&label);
+            continue;
+        }
+        out.push(ch);
+    }
+    out.replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .replace("&amp;", "&")
         .trim()
-        .trim_start_matches('#')
-        .trim_start_matches('-')
-        .trim_start_matches('*')
-        .trim_start_matches('•')
-        .trim();
-    stripped.replace("**", "").replace('`', "")
+        .to_owned()
 }
 
 /// Original Nakroth in-app Release Ledger overlay (Installed vs Ready version delta,
@@ -389,9 +418,9 @@ pub fn render_update_changelog_modal(
 
     let vw = ws.last_viewport_w.max(320.0);
     let vh = ws.last_viewport_h.max(320.0);
-    let modal_w: f32 = (vw - 24.0).min(680.0);
-    let timeline_h = (vh - 260.0).clamp(48.0, 320.0);
-    let modal_h_est = timeline_h + 230.0;
+    let modal_w: f32 = (vw - 24.0).min(980.0);
+    let timeline_h = (vh - 300.0).clamp(200.0, 560.0);
+    let modal_h_est = timeline_h + 250.0;
     let default_x = ((vw - modal_w) * 0.5).max(12.0);
     let default_y = ((vh - modal_h_est) * 0.5).max(12.0);
     let (pos_x, pos_y) = ws.v114.update_modal_pos.unwrap_or((default_x, default_y));

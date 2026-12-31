@@ -1,9 +1,9 @@
 ; Nakroth IDE — Windows x64 Production Installer (Inno Setup 6)
-; Builds: dist\Nakroth-Setup-1.1.15-x64.exe
+; Builds: dist\Nakroth-Setup-1.1.16-x64.exe
 
 #define MyAppName "Nakroth"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.15"
+#define MyAppVersion "1.1.16"
 #endif
 #define MyAppPublisher "ShinRyu04"
 #define MyAppURL "https://github.com/ShinRyu04/Nakroth"
@@ -46,10 +46,16 @@ Name: "openwithcode"; Description: "Register Nakroth in Windows 'Open With' menu
 Name: "defaultcodeassoc"; Description: "Set Nakroth as default icon & handler for code files (optional)"; GroupDescription: "System Integration:"; Flags: unchecked
 
 [Files]
-Source: "..\..\third-party\*"; DestDir: "{app}\third-party"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\Nakroth-Windows-x64\nakroth.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\Nakroth-Windows-x64\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+; v1.1.16 Lite: purge the removed extension-host tree left behind by a v1.1.15 install.
+Type: filesandordirs; Name: "{app}\third-party"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\third-party"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

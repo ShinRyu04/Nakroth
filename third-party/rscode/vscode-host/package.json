@@ -1,6 +1,0 @@
-{
-  "name": "nakroth-vscode-extension-host",
-  "private": true,
-  "type": "module",
-  "version": "1.151.0"
-}

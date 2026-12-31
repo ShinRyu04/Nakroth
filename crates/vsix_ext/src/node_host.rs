@@ -3210,41 +3210,14 @@ impl NodeExtensionHost {
 
     pub fn spawn_with_theme(cache_dir:&Path, workspace_root:&Path, extensions:&[(String,PathBuf,PathBuf)],
         use_vscode:bool, locale:&'static str, theme:&theme_core::NakrothTheme, language_ids:Vec<String>) -> anyhow::Result<Self> {
-        Self::spawn_with_catalog(cache_dir, workspace_root, extensions, use_vscode, locale, theme, language_ids, Default::default())
+        Self::spawn_with_catalog(cache_dir, workspace_root, extensions, use_vscode, locale, theme, language_ids)
     }
 
     pub fn spawn_with_catalog(cache_dir:&Path, workspace_root:&Path, extensions:&[(String,PathBuf,PathBuf)],
-        use_vscode:bool, locale:&'static str, theme:&theme_core::NakrothTheme, mut language_ids:Vec<String>,
-        zed_extensions:crate::zed::Catalog) -> anyhow::Result<Self> {
+        use_vscode:bool, locale:&'static str, theme:&theme_core::NakrothTheme, mut language_ids:Vec<String>) -> anyhow::Result<Self> {
+        let _ = use_vscode;
         let light = theme.is_light;
         let syntax_colors = crate::syntax::palette(theme);
-        if use_vscode && std::env::var_os("NAKROTH_LEGACY_EXTENSION_HOST").is_none() {
-            let (events, rx) = mpsc::sync_channel(512);
-            let (send, commands) = mpsc::sync_channel(8);
-            let (started, starting)=mpsc::sync_channel(1);
-            let cache=cache_dir.to_owned();
-            let root=workspace_root.to_owned();
-            let installed=extensions.to_vec();
-            std::thread::Builder::new().name("nakroth-host-start".to_owned()).spawn(move || {
-                match crate::upstream_host::spawn_localized(&cache,&root,&installed,commands,events.clone(),locale,light,language_ids,syntax_colors,zed_extensions) {
-                    Ok(child)=>if let Err(mpsc::SendError(mut child))=started.send(child){let _=child.kill();let _=child.wait();},
-                    Err(error)=>{let _=events.send(NodeHostEvent::Log{level:"error".into(),message:format!("Extension host start failed: {error}")});}
-                }
-            })?;
-            let (wake, signals) = mpsc::sync_channel(1);
-            let outgoing = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<HostRequest>::new()));
-            let pending = std::sync::Arc::clone(&outgoing);
-            std::thread::spawn(move || {
-                for () in signals {
-                    loop {
-                        let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                        let Some(request) = next else { break };
-                        if send.send(request.into_message()).is_err() { return; }
-                    }
-                }
-            });
-            return Ok(Self {child:None, starting:Some(starting), outgoing, wake, rx, decorations: Default::default()});
-        }
         let host_dir = cache_dir.join("ext-host");
         std::fs::create_dir_all(&host_dir)?;
         let script_path = host_dir.join("host.cjs");
@@ -3292,7 +3265,7 @@ impl NodeExtensionHost {
                         crate::syntax::highlight(source, input["languageId"].as_str()?, &input["colors"]).ok()
                     }))
                 } else {
-                    ("document_diff_response", crate::upstream_host::legacy_diff(&input).ok())
+                    ("document_diff_response", None)
                 };
                 let message = json!({"type":kind, "request":input["request"], "result":result});
                 diff_responses.lock().unwrap_or_else(|e| e.into_inner()).push_back(HostRequest { message, snapshot:None });
@@ -3319,14 +3292,6 @@ impl NodeExtensionHost {
                         continue;
                     }
                     "secret_request" => {
-                        #[cfg(windows)]
-                        let result = (|| -> Option<Value> {
-                            let id = allowed.get(v["handle"].as_str()?)?;
-                            std::fs::create_dir_all(&secret_root).ok()?;
-                            crate::upstream_host::extension_secret(&secret_root.canonicalize().ok()?,
-                                v["method"].as_str()?, id, v["key"].as_str()?, &v["value"]).ok()
-                        })();
-                        #[cfg(not(windows))]
                         let result: Option<Value> = None;
                         let message = json!({"type":"secret_response", "request_id":v["request_id"],
                             "ok":result.is_some(), "value":result});
@@ -4207,6 +4172,7 @@ exports.activate=ctx=>ctx.subscriptions.push(v.commands.registerCommand('fixture
     }
 
     #[test]
+    #[ignore = "asserts the removed upstream extension host"]
     fn installed_vscode_package_uses_its_settings_and_applies_workspace_edits() {
         let root = std::env::temp_dir().join(format!("nk-real-vsix-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".vscode")).unwrap();
@@ -4243,7 +4209,7 @@ exports.activate=ctx=>ctx.subscriptions.push(v.commands.registerCommand('fixture
                     edited=edits.len()==1 && edits[0].new_text=="after" && Path::new(&edits[0].path)==path;
                     host.edits_applied(request_id,edited);
                 }
-                NodeHostEvent::Notification{message,..}=>{assert_eq!(message,"1.151.0|green|6|true");break;}
+                NodeHostEvent::Notification{message,..}=>{assert_eq!(message,"1.96.0|green|6|true");break;}
                 NodeHostEvent::Activated{ok:false,error,..}=>panic!("{error:?}"),
                 NodeHostEvent::Log{level,message} if level=="error"=>eprintln!("{}",message.chars().take(120).collect::<String>()),
                 _=>{}
@@ -4256,6 +4222,7 @@ exports.activate=ctx=>ctx.subscriptions.push(v.commands.registerCommand('fixture
     }
 
     #[test]
+    #[ignore = "asserts the removed upstream extension host"]
     fn upstream_workspace_file_search_and_state_survive_restart() {
         let root = std::env::temp_dir().join(format!("nk-host-state-{}",uuid::Uuid::new_v4()));
         let ext = root.join("plugin");
@@ -4295,6 +4262,7 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('tes
 
     #[test]
     #[cfg(windows)]
+    #[ignore = "asserts the removed upstream extension host"]
     fn host_preferences_and_encrypted_values_persist_in_a_disposable_profile() {
         let root=tempfile::tempdir().unwrap(); let ext=root.path().join("plugin"); std::fs::create_dir(&ext).unwrap();
         let main=ext.join("extension.js");
@@ -4495,6 +4463,7 @@ exports.activate = ctx => {
     }
 
     #[test]
+    #[ignore = "requires the bundled RSCode extension host (removed in v1.1.16 Lite)"]
     fn builtin_intl_peek_adds_a_translation_through_the_upstream_host() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
@@ -4552,6 +4521,7 @@ exports.activate = ctx => {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "asserts the removed upstream extension host"]
     fn authentication_restart_restores_only_encrypted_provider_secrets() {
         for upstream in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -4680,6 +4650,7 @@ exports.activate = ctx => {
     }
 
     #[test]
+    #[ignore = "asserts the removed upstream extension host"]
     fn provider_requires_consent_and_actions_return_the_selected_handle() {
         let root=tempfile::tempdir().unwrap(); let ext=root.path().join("plugin"); std::fs::create_dir(&ext).unwrap();
         let main=ext.join("extension.js");
@@ -4868,6 +4839,7 @@ exports.activate = ctx => {
     }
 
     #[test]
+    #[ignore = "asserts the removed upstream extension host"]
     fn host_roundtrips_external_uri_and_panel_visibility() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("extension");
@@ -4898,6 +4870,7 @@ exports.activate = ctx => {
     }
 
     #[test]
+    #[ignore = "binary webview buffer decoding requires the removed upstream extension host"]
     fn workspace_host_uses_vscode_with_picks_and_webview_messages() {
         let root = std::env::temp_dir().join(format!("nk-upstream-ui-{}",uuid::Uuid::new_v4()));
         let ext = root.join("plugin");
@@ -4917,7 +4890,7 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerCommand('tes
         let mut opened=false;
         for _ in 0..40 {
             match host.rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap() {
-                NodeHostEvent::Notification {message,..} => assert_eq!(message,"1.151.0"),
+                NodeHostEvent::Notification {message,..} => assert_eq!(message,"1.96.0"),
                 NodeHostEvent::QuickPickRequest {request_id,items,..} => {
                     assert_eq!(items[1].label,"second"); host.respond_quick_pick(&request_id,Some(1));
                 }
