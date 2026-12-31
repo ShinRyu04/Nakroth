@@ -28,9 +28,11 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 install -m 755 "${ROOT}/target/release/nakroth" "${APP_BUNDLE}/Contents/MacOS/nakroth"
-cp -R "${ROOT}/third-party" "${APP_BUNDLE}/Contents/Resources/third-party"
-# v1.1.16 Lite: no bundled extension host; never ship the RSCode tree or its build artifacts.
-rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode"
+if [ -d "${ROOT}/third-party" ]; then
+  cp -R "${ROOT}/third-party" "${APP_BUNDLE}/Contents/Resources/third-party"
+  # v1.1.16 Lite: no bundled extension host; never ship the RSCode tree.
+  rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode"
+fi
 install -m 755 "${ROOT}/target/release/nakroth-cli" "${APP_BUNDLE}/Contents/MacOS/nakroth-cli"
 install -m 755 "${ROOT}/target/release/nakroth-remote-server" "${APP_BUNDLE}/Contents/MacOS/nakroth-remote-server"
 
