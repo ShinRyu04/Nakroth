@@ -160,12 +160,12 @@ Everything runs lazily on demand (0 MB until opened) inside native GPUI tabs:
 
 | Platform | Package | Install / Run |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | [Nakroth-Setup-1.1.12-x64.exe](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/Nakroth-Setup-1.1.12-x64.exe) | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
-| **Windows Portable (x64)** | [Nakroth-Windows-x64-Portable.zip](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/Nakroth-Windows-x64-Portable.zip) | Extract anywhere and run `nakroth.exe` |
-| **Linux — Ubuntu / Debian** | [nakroth_1.1.12_amd64.deb](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/nakroth_1.1.12_amd64.deb) | `sudo apt install ./nakroth_1.1.12_amd64.deb` |
-| **Linux — Fedora / openSUSE / RHEL** | [nakroth-1.1.12-1.x86_64.rpm](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/nakroth-1.1.12-1.x86_64.rpm) | `sudo dnf install ./nakroth-1.1.12-1.x86_64.rpm` |
-| **Linux — Universal** | [Nakroth-1.1.12-x86_64.AppImage](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/Nakroth-1.1.12-x86_64.AppImage) | `chmod +x Nakroth-1.1.12-x86_64.AppImage && ./Nakroth-1.1.12-x86_64.AppImage` |
-| **macOS (Apple Silicon M1–M4)** | [Nakroth-1.1.12-arm64.dmg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/Nakroth-1.1.12-arm64.dmg) / [Nakroth-1.1.12-arm64.pkg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.12/Nakroth-1.1.12-arm64.pkg) | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
+| **Windows 10/11 (x64)** | [Nakroth-Setup-1.1.15-x64.exe](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/Nakroth-Setup-1.1.15-x64.exe) | Double-click installer (adds `nakroth` / `nk` CLI, Explorer menu & optional code file associations) |
+| **Windows Portable (x64)** | [Nakroth-Windows-x64-Portable.zip](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/Nakroth-Windows-x64-Portable.zip) | Extract anywhere and run `nakroth.exe` |
+| **Linux — Ubuntu / Debian** | [nakroth_1.1.15_amd64.deb](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/nakroth_1.1.15_amd64.deb) | `sudo apt install ./nakroth_1.1.15_amd64.deb` |
+| **Linux — Fedora / openSUSE / RHEL** | [nakroth-1.1.15-1.x86_64.rpm](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/nakroth-1.1.15-1.x86_64.rpm) | `sudo dnf install ./nakroth-1.1.15-1.x86_64.rpm` |
+| **Linux — Universal** | [Nakroth-1.1.15-x86_64.AppImage](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/Nakroth-1.1.15-x86_64.AppImage) | `chmod +x Nakroth-1.1.15-x86_64.AppImage && ./Nakroth-1.1.15-x86_64.AppImage` |
+| **macOS (Intel + Apple Silicon via Rosetta 2)** | [Nakroth-1.1.15-x64.dmg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/Nakroth-1.1.15-x64.dmg) / [Nakroth-1.1.15-x64.pkg](https://github.com/ShinRyu04/Nakroth/releases/download/v1.1.15/Nakroth-1.1.15-x64.pkg) | Drag to Applications (or run `.pkg`); unsigned first launch: `xattr -cr /Applications/Nakroth.app` |
 
 Verify integrity using `SHA256SUMS.txt` and `latest.json` attached to every release.
 
