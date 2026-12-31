@@ -73,11 +73,24 @@ mkdir -p "${DMG_STAGE}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGE}/Nakroth.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 
-hdiutil create \
-  -volname "Nakroth ${VERSION}" \
-  -srcfolder "${DMG_STAGE}" \
-  -ov -format UDZO \
-  "${DMG_PATH}"
+DMG_TMP="${DIST_ROOT}/nakroth-rw.dmg"
+DMG_PATH="${DIST_ROOT}/Nakroth-${VERSION}-${ARCH_LABEL}.dmg"
+rm -rf "${DMG_STAGE}" "${DMG_PATH}" "${DMG_TMP}"
+mkdir -p "${DMG_STAGE}"
+ln -s /Applications "${DMG_STAGE}/Applications"
+
+# `hdiutil create -srcfolder` sizes the staging image from the source and can fail with
+# "No space left on device" on hosted runners. Build an explicitly sized read/write image,
+# populate it, then compress it.
+hdiutil create -size 4g -fs HFS+ -volname "Nakroth ${VERSION}" -ov "${DMG_TMP}"
+MOUNT_POINT="$(hdiutil attach "${DMG_TMP}" -nobrowse -readwrite | tail -n 1 | awk '{print $3}')"
+test -d "${MOUNT_POINT}"
+cp -R "${APP_BUNDLE}" "${MOUNT_POINT}/Nakroth.app"
+ln -s /Applications "${MOUNT_POINT}/Applications"
+sync
+hdiutil detach "${MOUNT_POINT}"
+hdiutil convert "${DMG_TMP}" -format UDZO -o "${DIST_ROOT}/Nakroth-${VERSION}-${ARCH_LABEL}" -ov
+rm -f "${DMG_TMP}"
 rm -rf "${DMG_STAGE}"
 echo "[Nakroth] .dmg created: ${DMG_PATH}"
 
