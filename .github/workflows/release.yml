@@ -86,9 +86,9 @@ jobs:
             dist/Nakroth-*-x86_64.AppImage
 
   build-macos:
-    name: macOS Apple Silicon (.dmg + .pkg)
+    name: macOS x64 (.dmg + .pkg)
     if: github.event_name != 'workflow_dispatch' || github.event.inputs.target_os == 'all' || github.event.inputs.target_os == 'macos'
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -102,14 +102,14 @@ jobs:
           if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
           if [ -z "$VER" ] || [ "$VER" = "main" ]; then VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"; fi
           chmod +x scripts/macos/*.sh
-          NAKROTH_VERSION="$VER" NAKROTH_MAC_ARCH="arm64" bash scripts/macos/build-macos-packages.sh
+          NAKROTH_VERSION="$VER" NAKROTH_MAC_ARCH="x64" bash scripts/macos/build-macos-packages.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: nakroth-macos-arm64
+          name: nakroth-macos-x64
           if-no-files-found: error
           path: |
-            dist/Nakroth-*-arm64.dmg
-            dist/Nakroth-*-arm64.pkg
+            dist/Nakroth-*-x64.dmg
+            dist/Nakroth-*-x64.pkg
 
   stage-release:
     name: Stage 11 verified release files

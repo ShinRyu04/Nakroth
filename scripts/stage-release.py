@@ -41,8 +41,8 @@ def main():
         "linux_deb": f"nakroth_{args.version}_amd64.deb",
         "linux_rpm": f"nakroth-{args.version}-1.x86_64.rpm",
         "linux_appimage": f"Nakroth-{args.version}-x86_64.AppImage",
-        "macos_dmg": f"Nakroth-{args.version}-arm64.dmg",
-        "macos_pkg": f"Nakroth-{args.version}-arm64.pkg",
+        "macos_dmg": f"Nakroth-{args.version}-x64.dmg",
+        "macos_pkg": f"Nakroth-{args.version}-x64.pkg",
     }
     assets = args.assets
     missing = [name for name in names.values() if not (assets / name).is_file()]
