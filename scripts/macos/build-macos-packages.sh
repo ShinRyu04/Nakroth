@@ -61,6 +61,8 @@ fi
 # ============================================================================
 # 1. macOS .dmg (Drag-to-Applications Disk Image)
 # ============================================================================
+# The hosted runner fills up with build intermediates; hdiutil needs free space for the image.
+rm -rf "${ROOT}/target/release/build" "${ROOT}/target/release/deps" "${ROOT}/target/release/incremental" 2>/dev/null || true
 DMG_STAGE="${DIST_ROOT}/dmg-stage"
 DMG_PATH="${DIST_ROOT}/Nakroth-${VERSION}-${ARCH_LABEL}.dmg"
 rm -rf "${DMG_STAGE}" "${DMG_PATH}"
