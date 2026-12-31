@@ -64,7 +64,7 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
     let rows = [
         (
             "v1.1.15",
-            "2026-12-30",
+            "2026-12-31",
             "RSCode-parity Source Control, real extension logos on tabs, and extension host hardening.",
             vec![
                 "Rebuilt Source Control in RSCode/VS Code style: Changes accordion, per-repo header with branch pill and stage-all/pull/push/refresh actions, one full-width commit input and primary button per repo, staged/working change trees with file icons, and an inline Graph section with commit lanes.",
@@ -74,16 +74,6 @@ pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogE
                 "Fixed two-way binary webview data delivery, real rail icon colors via resvg, 33 ms panel polling, sticky .vsix install, and persisted exthost stderr/extension Output logs.",
                 "Preserved declared enabledApiProposals in extension manifests (fixes ms-python.python terminalDataWriteEvent), added Installation/Marketplace/Resources detail cards, category badges on Marketplace list, and VS Code Marketplace/Open VSX paging with icon caching.",
                 "Improved editor wrapped-row caret, selection syntax colors, Unicode input, terminal and extension support; preserved performance panels, minimap and docking UI work.",
-            ],
-        ),
-        (
-            "v1.1.15",
-            "2026-12-24",
-            "Editor responsiveness, window dragging and explicit inline AI requests.",
-            vec![
-                "Request inline AI completion from the command palette. Typing no longer sends code to the first saved BYOK connection.",
-                "Queued desktop messages wait for Run Now. Duplicate tool calls are checked before execution.",
-                "Improved editor navigation, dock animations, Git refresh and extension activation inside Nakroth.",
             ],
         ),
         (
