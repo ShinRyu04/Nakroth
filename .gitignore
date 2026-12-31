@@ -19,3 +19,4 @@ Cargo.lock
 Thumbs.db
 third-party/rscode/native/target/
 third-party/rscode/native/.cargo/
+upstream/
