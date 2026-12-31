@@ -1,0 +1,19 @@
+name: Probe macOS runner labels
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-15, macos-15-intel, macos-14, macos-13]
+    runs-on: ${{ matrix.label }}
+    continue-on-error: true
+    steps:
+      - name: Report host
+        run: uname -a && uname -m
