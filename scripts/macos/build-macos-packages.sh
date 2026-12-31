@@ -90,7 +90,11 @@ hdiutil attach "${DMG_TMP}" -nobrowse -readwrite -mountpoint "${MOUNT_POINT}"
 cp -R "${APP_BUNDLE}" "${MOUNT_POINT}/Nakroth.app"
 ln -s /Applications "${MOUNT_POINT}/Applications"
 sync
-hdiutil detach "${MOUNT_POINT}"
+for attempt in 1 2 3 4 5; do
+  if hdiutil detach "${MOUNT_POINT}" 2>/dev/null; then break; fi
+  sleep 2
+  if [[ "${attempt}" == "5" ]]; then hdiutil detach "${MOUNT_POINT}" -force; fi
+done
 hdiutil convert "${DMG_TMP}" -format UDZO -o "${DIST_ROOT}/Nakroth-${VERSION}-${ARCH_LABEL}" -ov
 rm -f "${DMG_TMP}"
 rm -rf "${DMG_STAGE}"
