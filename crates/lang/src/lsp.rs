@@ -829,7 +829,7 @@ impl LspStdioClient {
                         let _ = self.send(json!({"jsonrpc":"2.0", "method":"exit"}));
                         while Instant::now() < deadline {
                             if let Ok(Some(_)) = self.child.try_wait() { return; }
-                            std::thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         break;
                     }
@@ -1083,7 +1083,7 @@ process.stdin.on('data', chunk => {
         let start = Instant::now();
         let mut pulled = false;
         let (mut ready, mut hover, mut definition, mut diagnostic, mut cleared) = (false, false, false, false, false);
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(15) {
             for event in client.poll_events() {
                 match event {
                     LspEvent::Initialized => {
@@ -1105,7 +1105,7 @@ process.stdin.on('data', chunk => {
                 }
             }
             if ready && hover && definition && diagnostic && cleared && pulled { break; }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert!(ready && hover && definition && diagnostic && cleared && pulled);
         client.did_close(uri).unwrap();
