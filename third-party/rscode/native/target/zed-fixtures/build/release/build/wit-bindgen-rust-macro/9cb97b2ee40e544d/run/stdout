@@ -1,2 +1,0 @@
-cargo:rerun-if-changed=build.rs
-cargo:rustc-env=DEBUG_OUTPUT_DIR=D:/Nakroth/App/third-party/rscode/native/target/zed-fixtures/build\release\build\wit-bindgen-rust-macro/9cb97b2ee40e544d\out

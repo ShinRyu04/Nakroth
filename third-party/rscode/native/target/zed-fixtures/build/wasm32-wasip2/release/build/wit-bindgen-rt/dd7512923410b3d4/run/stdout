@@ -1,2 +1,0 @@
-cargo:rustc-link-lib=static=wit_bindgen_cabi_realloc0_41_0
-cargo:rustc-link-search=native=D:/Nakroth/App/third-party/rscode/native/target/zed-fixtures/build\wasm32-wasip2\release\build\wit-bindgen-rt/dd7512923410b3d4\out

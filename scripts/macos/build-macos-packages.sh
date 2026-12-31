@@ -29,6 +29,9 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 install -m 755 "${ROOT}/target/release/nakroth" "${APP_BUNDLE}/Contents/MacOS/nakroth"
 cp -R "${ROOT}/third-party" "${APP_BUNDLE}/Contents/Resources/third-party"
+# Extension-host build artifacts are not runtime payload; keep the bundle small.
+rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode/native/target"
+rm -rf "${APP_BUNDLE}/Contents/Resources/third-party/rscode/native/.cargo"
 install -m 755 "${ROOT}/target/release/nakroth-cli" "${APP_BUNDLE}/Contents/MacOS/nakroth-cli"
 install -m 755 "${ROOT}/target/release/nakroth-remote-server" "${APP_BUNDLE}/Contents/MacOS/nakroth-remote-server"
 

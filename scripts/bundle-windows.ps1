@@ -25,6 +25,9 @@ Copy-Item (Join-Path $Root "scripts\windows\nk.cmd") (Join-Path $BinDir "nakroth
 
 Copy-Item (Join-Path $Root 'LICENSE') $Dist -Force
 Copy-Item (Join-Path $Root 'third-party') $Dist -Recurse -Force
+# Extension-host build artifacts are not runtime payload; keep the installer small.
+Remove-Item (Join-Path $Dist 'third-party\rscode\native\target') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $Dist 'third-party\rscode\native\.cargo') -Recurse -Force -ErrorAction SilentlyContinue
 
 # Optional Authenticode Code Signing when NAKROTH_WIN_CERT_PFX is configured
 $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
