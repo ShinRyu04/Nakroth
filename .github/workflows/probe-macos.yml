@@ -1,6 +1,9 @@
 name: Probe macOS runner labels
 
 on:
+  push:
+    branches: [scm-rscode-parity]
+    paths: [".github/workflows/probe-macos.yml"]
   workflow_dispatch:
 
 permissions:
