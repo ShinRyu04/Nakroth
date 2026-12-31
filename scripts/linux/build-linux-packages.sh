@@ -53,6 +53,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 
   install -m 755 "${BIN_APP}" "${DEB_STAGE}/opt/nakroth/nakroth"
   cp -R "${ROOT}/third-party" "${DEB_STAGE}/opt/nakroth/third-party"
+  rm -rf "${DEB_STAGE}/opt/nakroth/third-party/rscode/native/target"
+  rm -rf "${DEB_STAGE}/opt/nakroth/third-party/rscode/native/.cargo"
   install -m 755 "${BIN_CLI}" "${DEB_STAGE}/opt/nakroth/bin/nakroth-cli"
   install -m 755 "${BIN_SRV}" "${DEB_STAGE}/opt/nakroth/bin/nakroth-remote-server"
   ln -s /opt/nakroth/nakroth "${DEB_STAGE}/usr/bin/nakroth"
@@ -122,6 +124,8 @@ mkdir -p %{buildroot}/usr/share/applications
 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
 install -m 755 "${BIN_APP}" %{buildroot}/opt/nakroth/nakroth
 cp -R "${ROOT}/third-party" %{buildroot}/opt/nakroth/third-party
+rm -rf %{buildroot}/opt/nakroth/third-party/rscode/native/target
+rm -rf %{buildroot}/opt/nakroth/third-party/rscode/native/.cargo
 install -m 755 "${BIN_CLI}" %{buildroot}/opt/nakroth/bin/nakroth-cli
 install -m 755 "${BIN_SRV}" %{buildroot}/opt/nakroth/bin/nakroth-remote-server
 ln -s /opt/nakroth/nakroth %{buildroot}/usr/bin/nakroth
@@ -166,6 +170,8 @@ if [[ -n "${APPIMAGETOOL_BIN}" ]]; then
   mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
   install -m 755 "${BIN_APP}" "${APPDIR}/usr/bin/nakroth"
   cp -R "${ROOT}/third-party" "${APPDIR}/usr/bin/third-party"
+  rm -rf "${APPDIR}/usr/bin/third-party/rscode/native/target"
+  rm -rf "${APPDIR}/usr/bin/third-party/rscode/native/.cargo"
   install -m 755 "${BIN_CLI}" "${APPDIR}/usr/bin/nakroth-cli"
   install -m 755 "${BIN_SRV}" "${APPDIR}/usr/bin/nakroth-remote-server"
   ln -s nakroth-cli "${APPDIR}/usr/bin/nk"
