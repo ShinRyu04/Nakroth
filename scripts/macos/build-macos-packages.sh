@@ -83,8 +83,10 @@ ln -s /Applications "${DMG_STAGE}/Applications"
 # "No space left on device" on hosted runners. Build an explicitly sized read/write image,
 # populate it, then compress it.
 hdiutil create -size 4g -fs HFS+ -volname "Nakroth ${VERSION}" -ov "${DMG_TMP}"
-MOUNT_POINT="$(hdiutil attach "${DMG_TMP}" -nobrowse -readwrite | tail -n 1 | awk '{print $3}')"
-test -d "${MOUNT_POINT}"
+MOUNT_POINT="${DIST_ROOT}/dmg-mount"
+rm -rf "${MOUNT_POINT}"
+mkdir -p "${MOUNT_POINT}"
+hdiutil attach "${DMG_TMP}" -nobrowse -readwrite -mountpoint "${MOUNT_POINT}"
 cp -R "${APP_BUNDLE}" "${MOUNT_POINT}/Nakroth.app"
 ln -s /Applications "${MOUNT_POINT}/Applications"
 sync
