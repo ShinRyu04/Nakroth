@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/ShinRyu04/Nakroth/releases/latest/download/latest.json";
 
-pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.16
+pub const WHATS_NEW_FLUX: &str = r#"# What's New in Nakroth v1.1.17
 > [!IMPORTANT]
-> Lite build: the bundled RSCode extension host is gone, so the app is small again (installer ~35 MB). VS Code extensions still install and run with a limited API set; Nakroth's native AI panel is unaffected. Need the full extension host? Install v1.1.15 from Nakroth Ledger.
+> Terminal IME composition, terminal docked on the right, and extension-host children are now reaped with Nakroth through a Windows job object.
 
-::: Lite release | Smaller installer | Limited extension API | Native AI unchanged
-- Installer and install size return to the v1.1.14 range; no bundled extension-host binaries or build artifacts.
-- `.vsix` install, theme/icon/language contributions, commands, status bar, quick pick, hover/completion/definition and basic webview panels keep working.
-- Heavy VS Code extensions that need the upstream host (Copilot, Claude Code extension, full Pylance, upstream debugger/tasks/decoration providers, Git Graph webview) need v1.1.15.
+::: Terminal | IME | Terminal right | Leak-free hosts
+- Text being composed with an IME (Japanese/Chinese/Korean) is drawn at the terminal cursor with an underline, then committed as one write to the PTY.
+- Settings → Terminal → Position switches the terminal between Bottom and Right; drag the divider to resize.
+- Extension-host `node` processes (and anything they spawn, like Python language servers) are tied to a kill-on-close job object so they cannot outlive Nakroth.
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +64,16 @@ pub struct AvailableUpdate {
 pub fn builtin_release_changelog(current_version: &str) -> Vec<ReleaseChangelogEntry> {
     let cur_norm = current_version.trim_start_matches('v');
     let rows = [
+        (
+            "v1.1.17",
+            "2027-01-02",
+            "Terminal IME preedit, terminal docked on the right, and child-process cleanup.",
+            vec![
+                "IME composition is shown underlined at the terminal cursor and committed as a single write to the PTY instead of disappearing until confirmation.",
+                "Settings → Terminal → Position adds Bottom / Right placement; the divider is draggable and the width persists with the dock layout.",
+                "Extension hosts are spawned through one shared helper and attached to a Windows kill-on-close job object, so node and its children (python, LSPs) cannot become orphans when Nakroth exits.",
+            ],
+        ),
         (
             "v1.1.16",
             "2026-12-31",

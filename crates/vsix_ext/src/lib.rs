@@ -9,6 +9,7 @@ pub mod launch;
 pub mod icon_theme;
 pub mod market;
 pub mod node_host;
+pub mod process;
 pub mod runtime;
 pub mod tasks_runner;
 pub mod test_explorer;

@@ -146,6 +146,9 @@ pub struct NakrothSettings {
     pub terminal_font_size: f32,
     #[serde(default = "default_terminal_cursor")]
     pub terminal_cursor_style: String,
+    /// Terminal panel placement: `"bottom"` (default) or `"right"`.
+    #[serde(default = "default_terminal_position")]
+    pub terminal_position: String,
     #[serde(default = "default_terminal_scrollback")]
     pub terminal_scrollback: usize,
     #[serde(default)]
@@ -434,6 +437,10 @@ fn default_terminal_font_size() -> f32 {
     12.5
 }
 
+fn default_terminal_position() -> String {
+    "bottom".to_string()
+}
+
 fn default_terminal_cursor() -> String {
     "block".to_string()
 }
@@ -542,6 +549,7 @@ impl Default for NakrothSettings {
             terminal_font_family: default_terminal_font(),
             terminal_font_size: default_terminal_font_size(),
             terminal_cursor_style: default_terminal_cursor(),
+            terminal_position: default_terminal_position(),
             terminal_scrollback: default_terminal_scrollback(),
             terminal_copy_on_select: false,
             terminal_bg_image: String::new(),

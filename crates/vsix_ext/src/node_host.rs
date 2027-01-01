@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
 const NODE_HOST_SCRIPT: &str = r#"
@@ -3173,6 +3173,7 @@ impl HostRequest {
 
 pub struct NodeExtensionHost {
     child: Option<Child>,
+    job: Option<crate::process::KillOnCloseJob>,
     starting: Option<Receiver<Child>>,
     outgoing: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<HostRequest>>>,
     wake: mpsc::SyncSender<()>,
@@ -3223,19 +3224,15 @@ impl NodeExtensionHost {
         let script_path = host_dir.join("host.cjs");
         std::fs::write(&script_path, NODE_HOST_SCRIPT)?;
 
-        let mut cmd = Command::new("node");
+        let mut cmd = crate::process::command("node");
         cmd.arg(&script_path)
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
 
         let mut child = cmd.spawn()?;
+        let job = crate::process::KillOnCloseJob::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -3566,7 +3563,7 @@ impl NodeExtensionHost {
                 }
             }
         });
-        let host = Self { child: Some(child), starting:None, outgoing, wake, rx, decorations: Default::default() };
+        let host = Self { child: Some(child), job, starting:None, outgoing, wake, rx, decorations: Default::default() };
 
         let ext_payload: Vec<Value> = extensions
             .iter()
@@ -3989,22 +3986,25 @@ impl NodeExtensionHost {
 impl Drop for NodeExtensionHost {
     fn drop(&mut self) {
         let child=self.child.take();
+        let job=self.job.take();
         let starting=self.starting.take();
         self.outgoing.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.send_json(json!({ "type": "shutdown" }));
         // RSCode exthost/src/lib.rs gives deactivate five seconds and reaps the host after six.
         std::thread::spawn(move || {
-            let Some(mut child)=child.or_else(||starting.and_then(|rx|rx.recv().ok())) else {return};
+            let Some(mut child)=child.or_else(||starting.and_then(|rx|rx.recv().ok())) else { drop(job); return };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
             while std::time::Instant::now() < deadline {
                 match child.try_wait() {
-                    Ok(Some(_)) => return,
+                    Ok(Some(_)) => { drop(job); return },
                     Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
                     Err(_) => break,
                 }
             }
             let _ = child.kill();
             let _ = child.wait();
+            // Closing the job kills any grandchild the host spawned (python, LSPs).
+            drop(job);
         });
     }
 }
@@ -5140,7 +5140,7 @@ exports.activate = ctx => ctx.subscriptions.push(v.commands.registerTextEditorCo
 
     #[test]
     fn node_host_executes_real_completion_and_hover_providers() {
-        if Command::new("node").arg("--version").output().is_err() {
+        if crate::process::command("node").arg("--version").output().is_err() {
             return;
         }
         let tmp = std::env::temp_dir().join(format!(

@@ -4903,6 +4903,39 @@ fn render_settings_ssh_wsl(
         );
     }
 
+    let mut position_row = h_flex()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(6.0))
+        .bg(t.bg_editor)
+        .border_1()
+        .border_color(t.border_hairline)
+        .items_center();
+    for (pos, lbl) in [("bottom", "Bottom"), ("right", "Right")] {
+        let active = ws.settings.terminal_position.eq_ignore_ascii_case(pos);
+        position_row = position_row.child(
+            div()
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .bg(if active { palette.subtle_bg } else { Rgba { a: 0.0, ..t.bg_editor } })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
+                .text_color(if active { t.text_primary } else { t.text_muted })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        this.settings.terminal_position = pos.to_string();
+                        let _ = this.settings.save_to(&paths::settings_file());
+                        cx.notify();
+                    }),
+                )
+                .child(lbl),
+        );
+    }
+
     let mut ssh_card = v_flex()
         .w_full()
         .p(px(14.0))
@@ -5809,6 +5842,13 @@ fn render_settings_ssh_wsl(
                                 .items_center()
                                 .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(i18n::tr("Cursor")))
                                 .child(cursor_row),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .items_center()
+                                .child(div().text_size(px(11.5)).text_color(t.text_secondary).child(i18n::tr("Position")))
+                                .child(position_row),
                         )
                         .child({
                             let sb_now = ws.settings.terminal_scrollback;

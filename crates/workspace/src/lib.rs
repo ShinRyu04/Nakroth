@@ -129,6 +129,7 @@ pub enum ResizeDragTarget {
     StandaloneExtensionsSidebar,
     RightAiPanel,
     BottomPanel,
+    BottomPanelRight,
     FleetLeftSidebar,
     FleetRightPane,
     FleetBottomDrawer,
@@ -694,6 +695,8 @@ pub struct NakrothRootWindow {
 
     pub project_menu_open: bool,
     pub input_target: InputTarget,
+    /// Text currently being composed by an IME (not yet committed to the PTY).
+    pub terminal_preedit: String,
     pub active_thread: AgentThread,
     pub mascot_animator: MascotAnimator,
     pub mascot_typing_until: Option<std::time::Instant>,
@@ -1927,6 +1930,7 @@ impl NakrothRootWindow {
             focus_handle,
             project_menu_open: false,
             input_target: InputTarget::None,
+            terminal_preedit: String::new(),
             active_thread: initial_thread.clone(),
             mascot_animator,
             mascot_typing_until: None,
@@ -19817,6 +19821,11 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             && self.standalone_page == StandalonePage::None && !self.settings_open
             && (self.interactive_pty.is_some() || self.split_interactive_pty.is_some() || fleet_pty_active)
         {
+            if !self.terminal_preedit.is_empty() && key == "escape" {
+                self.terminal_preedit.clear();
+                cx.notify();
+                return;
+            }
             if ctrl && !shift && key == "`" {
                 self.docks.bottom_visible = !self.docks.bottom_visible;
                 cx.notify();
@@ -22730,9 +22739,36 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
                 }
 
                 let mut center = v_flex().flex_1().h_full().min_h_0().overflow_hidden();
+                let right_docked = self.settings.terminal_position.eq_ignore_ascii_case("right");
                 if self.docks.bottom_visible && self.terminal_maximized {
                     // Exact VS Code Maximize Panel behavior: bottom panel fills 100% of center stage height!
                     center = center.child(center_views::render_bottom_panel(self, cx));
+                } else if right_docked && self.bottom_slide.progress > 0.0 {
+                    let mut split = h_flex().w_full().flex_1().min_h_0().overflow_hidden();
+                    split = split.child(
+                        div().flex_1().min_w_0().h_full()
+                            .child(center_views::render_editor_center(self, cx)),
+                    );
+                    split = split.child(
+                        div()
+                            .w(px(4.0 * self.bottom_slide.progress)).flex_shrink_0().h_full()
+                            .cursor_col_resize()
+                            .hover(|s| s.bg(palette.primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                                    let x: f32 = ev.position.x.into();
+                                    this.active_resize = Some((
+                                        ResizeDragTarget::BottomPanelRight,
+                                        x,
+                                        this.docks.bottom_height,
+                                    ));
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                    split = split.child(center_views::render_bottom_panel(self, cx));
+                    center = center.child(split);
                 } else {
                     center = center.child(center_views::render_editor_center(self, cx));
                     if self.bottom_slide.progress > 0.0 {
@@ -22811,6 +22847,146 @@ Do NOT inspect or edit any code repository outside this chat folder. Treat any a
             WorkspaceMode::Chat => modes_views::render_chat_mode(self, cx),
             WorkspaceMode::Creator => creator_labs::render_creator_mode(self, cx),
         }
+    }
+}
+
+impl NakrothRootWindow {
+    fn terminal_ime_write(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(tid) = self.fleet_active_terminal_task_id.clone() {
+            if let Some(pty) = self.fleet_task_ptys.get_mut(&tid) {
+                if let Err(error) = pty.write_input(text) {
+                    self.settings_status_toast = format!("Terminal input failed: {error}");
+                }
+                return;
+            }
+        }
+        let target = if self.terminal_split_focused && self.split_interactive_pty.is_some() {
+            &mut self.split_interactive_pty
+        } else {
+            &mut self.interactive_pty
+        };
+        if let Some(pty) = target {
+            if let Err(error) = pty.write_input(text) {
+                self.settings_status_toast = format!("Terminal input failed: {error}");
+            }
+        }
+    }
+}
+
+impl gpui::EntityInputHandler for NakrothRootWindow {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.input_target != InputTarget::TerminalInput || self.terminal_preedit.is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = self.terminal_preedit.encode_utf16().collect();
+        let start = range.start.min(units.len());
+        let end = range.end.min(units.len()).max(start);
+        *adjusted_range = Some(start..end);
+        Some(String::from_utf16_lossy(&units[start..end]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        if self.input_target != InputTarget::TerminalInput {
+            return None;
+        }
+        let len = self.terminal_preedit.encode_utf16().count();
+        Some(gpui::UTF16Selection { range: len..len, reversed: false })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        if self.input_target != InputTarget::TerminalInput || self.terminal_preedit.is_empty() {
+            return None;
+        }
+        Some(0..self.terminal_preedit.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_target != InputTarget::TerminalInput {
+            return;
+        }
+        let text = std::mem::take(&mut self.terminal_preedit);
+        self.terminal_ime_write(&text);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input_target != InputTarget::TerminalInput {
+            return;
+        }
+        // Plain key presses reach the PTY through `on_key_down`; only handle a
+        // replacement here when an IME composition is being committed.
+        if range.is_some() || !self.terminal_preedit.is_empty() {
+            self.terminal_preedit.clear();
+            self.terminal_ime_write(text);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input_target != InputTarget::TerminalInput {
+            return;
+        }
+        self.terminal_preedit = new_text.to_owned();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        if self.input_target != InputTarget::TerminalInput {
+            return None;
+        }
+        Some(gpui::Bounds::new(
+            element_bounds.origin,
+            gpui::size(px(8.0), element_bounds.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.input_target != InputTarget::TerminalInput {
+            return None;
+        }
+        Some(self.terminal_preedit.encode_utf16().count())
     }
 }
 
@@ -23053,6 +23229,10 @@ impl Render for NakrothRootWindow {
                     ResizeDragTarget::RightAiPanel => {
                         let cur_x: f32 = ev.position.x.into();
                         this.docks.right_width = (start_size - (cur_x - start_coord)).clamp(280.0, 680.0);
+                    }
+                    ResizeDragTarget::BottomPanelRight => {
+                        let cur_x: f32 = ev.position.x.into();
+                        this.docks.bottom_height = (start_size - (cur_x - start_coord)).clamp(200.0, 720.0);
                     }
                     ResizeDragTarget::BottomPanel => {
                         let cur_y: f32 = ev.position.y.into();

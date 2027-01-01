@@ -5214,6 +5214,8 @@ fn render_empty_welcome(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWind
 
 /// Live Bottom Panel (`Terminal` | `Problems` | `Output` | `Ports`) with real command execution & clickable links!
 pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootWindow>) -> Div {
+    let input_entity = cx.entity();
+    let input_focus = ws.focus_handle.clone();
     let t = &ws.theme;
     let palette = ws.project_palette();
     let active_tab = ws.docks.active_bottom_tab;
@@ -5823,6 +5825,12 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                     let grid_rows_len = grid_rows.len().max(1);
                     let grid_rows = std::sync::Arc::new(grid_rows);
                     let paint_rows = grid_rows.clone();
+                    let (cursor_row, cursor_col) = pty.cursor_position();
+                    let preedit = if pane_focused && scrollback_lines == 0 {
+                        ws.terminal_preedit.clone()
+                    } else {
+                        String::new()
+                    };
                     let paint_config = TerminalPaintConfig {
                         cell_width: char_w,
                         line_height: row_h,
@@ -5840,10 +5848,21 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
                         selection: sel_bounds,
                         search_color: t.accent_secondary,
                         active_color: palette.primary,
+                        preedit,
+                        preedit_cursor: (cursor_row as usize, cursor_col as usize),
                     };
+                    let paint_input_entity = input_entity.clone();
+                    let paint_input_focus = input_focus.clone();
                     pane = pane.child(gpui::canvas(
                         |_, _, _| (),
                         move |bounds, (), window, cx| {
+                            if pane_focused {
+                                window.handle_input(
+                                    &paint_input_focus,
+                                    gpui::ElementInputHandler::new(bounds, paint_input_entity.clone()),
+                                    cx,
+                                );
+                            }
                             paint_terminal_grid(&paint_rows, bounds, &paint_config, window, cx);
                         },
                     ).absolute().top(px(6.0)).left(px(10.0)).right(px(10.0)).bottom(px(6.0)));
@@ -7030,16 +7049,19 @@ pub fn render_bottom_panel(ws: &NakrothRootWindow, cx: &mut Context<NakrothRootW
         }
     };
 
+    let right_docked = ws.settings.terminal_position.eq_ignore_ascii_case("right");
     let mut panel = v_flex()
         .relative()
-        .w_full()
         .bg(t.bg_panel)
         .border_t_1()
         .border_color(t.border_hairline)
+        .when(!right_docked, |el| el.w_full())
         .child(header)
         .child(body);
     panel = if ws.terminal_maximized {
         panel.flex_1().h_full().min_h_0()
+    } else if right_docked {
+        panel.w(px(ws.docks.bottom_height * ws.bottom_slide.progress)).h_full().min_w_0().overflow_hidden()
     } else {
         panel.h(px(ws.docks.bottom_height * ws.bottom_slide.progress)).min_h_0().overflow_hidden()
     };
@@ -7215,6 +7237,8 @@ struct TerminalPaintConfig {
     selection: Option<((usize, usize), (usize, usize))>,
     search_color: Rgba,
     active_color: Rgba,
+    preedit: String,
+    preedit_cursor: (usize, usize),
 }
 
 fn terminal_cell_bounds(
@@ -7387,6 +7411,31 @@ fn paint_terminal_grid(
             }
             column += width;
         }
+    }
+    if config.focused && !config.preedit.is_empty() {
+        let (row, col) = config.preedit_cursor;
+        let width = config.preedit.chars().map(terminal_char_display_width).sum::<usize>().max(1);
+        let rect = terminal_cell_bounds(origin, cell, col, row, width, 1, scale);
+        paint_terminal_rect(window, scale, rect, Rgba { a: 0.22, ..config.cursor });
+        paint_terminal_rect(window, scale, [rect[0], rect[3] - 2, rect[2], rect[3] - 1], config.cursor);
+        let run = gpui::TextRun {
+            len: config.preedit.len(),
+            font,
+            color: config.foreground.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            gpui::SharedString::from(config.preedit.clone()),
+            px(config.font_size),
+            &[run],
+            Some(px(config.cell_width * width as f32)),
+        );
+        let _ = shaped.paint(
+            gpui::point(px(rect[0] as f32 / scale), px(rect[1] as f32 / scale)),
+            px(config.line_height), window, cx,
+        );
     }
 }
 fn terminal_edge(origin: f32, col: usize, step: f32, scale: f32) -> i32 {
